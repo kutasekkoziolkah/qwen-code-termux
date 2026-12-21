@@ -111,6 +111,7 @@ export const AGENT_TOOL_CLASSIFICATION = {
   // The deferred-tool bridge can invoke any registered tool, so it is denied
   // for the same reason as exec.
   [ToolNames.TOOL_CALL]: 'deny',
+  [ToolNames.TTS_NOTIFICATION]: 'deny',
 } as const satisfies Record<CoreToolName, AgentToolClassification>;
 
 export function classifyAgentTool(name: string): AgentToolClassification {

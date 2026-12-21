@@ -262,6 +262,7 @@ export interface ShellExecutionResult {
   /** The method used to execute the shell command. */
   executionMethod:
     | 'lydell-node-pty'
+    | 'mmmbuto-android-arm64'
     | 'node-pty'
     | 'qwen-bun-pty'
     | 'child_process'

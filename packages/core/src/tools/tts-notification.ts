@@ -55,7 +55,7 @@ export class TtsNotificationTool extends BaseDeclarativeTool<
     );
   }
 
-  protected validateToolParamValues(
+  protected override validateToolParamValues(
     params: TtsNotificationParams,
   ): string | null {
     return params.message?.trim() ? null : 'message must not be empty';
