@@ -7,7 +7,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { writeFileSync, rmSync } from 'node:fs';
+import { writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { wasmLoader } from 'esbuild-plugin-wasm';
 import { isStubbedSdkNodeExporterImport } from './scripts/sdk-node-exporter-stub.js';
 import { createWasmBinaryPlugin } from './scripts/esbuild-wasm-binary-plugin.js';
