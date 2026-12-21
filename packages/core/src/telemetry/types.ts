@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  getToolOutputProvenance,
+  measureToolOutput,
+  type ToolOutputBudgetSource,
+} from '../tools/tool-output-size.js';
 import type { GenerateContentResponseUsageMetadata } from '@google/genai';
 import type { Config } from '../config/config.js';
 import type { ApprovalMode } from '../config/config.js';
@@ -24,7 +29,16 @@ import { ToolNames } from '../tools/tool-names.js';
 import { STRUCTURED_OUTPUT_REDACTED_ARGS } from '../tools/syntheticOutput.js';
 import type { SkillTool } from '../tools/skill.js';
 import type { AgentTool } from '../tools/agent/agent.js';
-import type { ToolErrorType } from '../tools/tool-error.js';
+import type {
+  GoalLimitKind,
+  GoalStateCause,
+  GoalStatus,
+} from '../goals/goal-protocol.js';
+import {
+  sanitizeModelFailureReason,
+  type ModelFailureReason,
+} from './constants.js';
+import { classifyModelFailureReason } from './model-failure-reason.js';
 
 export interface BaseTelemetryEvent {
   'event.name': string;
@@ -178,9 +192,23 @@ export class ToolCallEvent implements BaseTelemetryEvent {
   'event.name': 'tool_call';
   'event.timestamp': string;
   call_id?: string;
+  parent_call_id?: string;
+  source?: 'model' | 'code_mode';
   function_name: string;
   function_args: Record<string, unknown>;
   duration_ms: number;
+  /** Measured duration that is not recorded elsewhere. */
+  duration_attributed_ms?: number;
+  /** Part of duration_ms already measured by nested tool or API calls. */
+  duration_overlap_ms?: number;
+  /**
+   * Epoch ms at which `duration_ms` started counting: when the call was
+   * scheduled, before any approval wait. Set only when the producer measured
+   * it. Readers must not derive it from `event.timestamp` instead — that is
+   * when the event was logged, which for a scheduled batch is after every
+   * call in the batch has settled.
+   */
+  started_at_ms?: number;
   status: 'success' | 'error' | 'cancelled';
   execution_status?: ToolExecutionStatus | 'unknown';
   success: boolean; // Keep for backward compatibility
@@ -191,14 +219,26 @@ export class ToolCallEvent implements BaseTelemetryEvent {
   response_id?: string;
   tool_type: 'native' | 'mcp';
   content_length?: number;
+  raw_content_length?: number;
+  raw_estimated_tokens?: number;
+  processed_estimated_tokens?: number;
+  truncated?: boolean;
+  applied_budget?: number;
+  budget_source?: ToolOutputBudgetSource;
   mcp_server_name?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   metadata?: { [key: string]: any };
 
-  constructor(call: CompletedToolCall) {
+  constructor(
+    call: CompletedToolCall,
+    config?: Pick<Config, 'getChatCompression'>,
+  ) {
     this['event.name'] = 'tool_call';
     this['event.timestamp'] = new Date().toISOString();
     this.call_id = call.request.callId;
+    if (call.request.parentCallId)
+      this.parent_call_id = call.request.parentCallId;
+    if (call.request.source) this.source = call.request.source;
     this.function_name = call.request.name;
     // structured_output args ARE the user's final structured payload (the
     // command's actual answer, already emitted in stdout `result` /
@@ -209,13 +249,16 @@ export class ToolCallEvent implements BaseTelemetryEvent {
     // placeholder constant so consumers still see the call happened —
     // duration, success, decision metrics are preserved — but the
     // payload itself doesn't ride along. The same constant is used by
-    // `redactStructuredOutputArgsForRecording` in `core/geminiChat.ts`
+    // `redactStructuredOutputArgsForRecording` in `core/llm-chat.ts`
     // for the on-disk JSONL surface so neither side can silently drift.
     this.function_args =
       call.request.name === ToolNames.STRUCTURED_OUTPUT
         ? { ...STRUCTURED_OUTPUT_REDACTED_ARGS }
         : call.request.args;
     this.duration_ms = call.durationMs ?? 0;
+    const attributed = call.invocation?.getAttributedDurationMs?.();
+    if (attributed !== undefined) this.duration_attributed_ms = attributed;
+    if (call.startTime !== undefined) this.started_at_ms = call.startTime;
     this.status = call.status;
     this.execution_status = call.response.executionStatus;
     this.success = call.status === 'success'; // Keep for backward compatibility
@@ -225,7 +268,21 @@ export class ToolCallEvent implements BaseTelemetryEvent {
     this.error = call.response.error?.message;
     this.error_type = call.response.errorType;
     this.prompt_id = call.request.prompt_id;
+    const processed = measureToolOutput(call.response.responseParts, config);
+    const provenance = call.response.responseParts
+      .map(getToolOutputProvenance)
+      .find(Boolean);
+    // content_length keeps the meaning it already ships with on OTLP and RUM;
+    // the new measurement rides processed_estimated_tokens and the size events.
     this.content_length = call.response.contentLength;
+    this.processed_estimated_tokens = processed.estimatedTokens;
+    this.raw_content_length = provenance?.rawSize?.chars;
+    this.raw_estimated_tokens = provenance?.rawSize?.estimatedTokens;
+    this.truncated = provenance?.truncated;
+    this.applied_budget = Number.isFinite(provenance?.budget)
+      ? provenance?.budget
+      : undefined;
+    this.budget_source = provenance?.budgetSource;
     if (
       typeof call.tool !== 'undefined' &&
       call.tool instanceof DiscoveredMCPTool
@@ -263,6 +320,7 @@ export class ToolCallEvent implements BaseTelemetryEvent {
 export class ApiRequestEvent implements BaseTelemetryEvent {
   'event.name': 'api_request';
   'event.timestamp': string;
+  execution_id?: string;
   model: string;
   prompt_id: string;
   request_text?: string;
@@ -277,9 +335,11 @@ export class ApiRequestEvent implements BaseTelemetryEvent {
     prompt_id: string,
     request_text?: string,
     subagent_name?: string,
+    execution_id?: string,
   ) {
     this['event.name'] = 'api_request';
     this['event.timestamp'] = new Date().toISOString();
+    this.execution_id = execution_id;
     this.model = model;
     this.prompt_id = prompt_id;
     this.request_text = request_text;
@@ -291,6 +351,7 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
   'event.name': 'api_error';
   'event.timestamp': string; // ISO 8601
   response_id?: string;
+  execution_id?: string;
   model: string;
   duration_ms: number;
   prompt_id: string;
@@ -301,6 +362,8 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
   error_type?: string;
   // HTTP status code from the API response (e.g. 429, 500)
   status_code?: number | string;
+  // Documented, display-safe failure reason code (survives default redaction)
+  failure_reason?: ModelFailureReason;
   /**
    * Name of the subagent that issued this request, or undefined when the
    * request originates from the main conversation.
@@ -308,6 +371,7 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
   subagent_name?: string;
 
   constructor(opts: {
+    executionId?: string;
     responseId?: string;
     model: string;
     durationMs: number;
@@ -316,11 +380,13 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
     errorMessage: string;
     errorType?: string;
     statusCode?: number | string;
+    failureReason?: ModelFailureReason;
     subagentName?: string;
   }) {
     this['event.name'] = 'api_error';
     this['event.timestamp'] = new Date().toISOString();
     this.response_id = opts.responseId;
+    this.execution_id = opts.executionId;
     this.model = opts.model;
     this.duration_ms = opts.durationMs;
     this.prompt_id = opts.promptId;
@@ -328,6 +394,9 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
     this.error_message = opts.errorMessage;
     this.error_type = opts.errorType;
     this.status_code = opts.statusCode;
+    if (opts.failureReason !== undefined) {
+      this.failure_reason = sanitizeModelFailureReason(opts.failureReason);
+    }
     this.subagent_name = opts.subagentName;
   }
 }
@@ -363,6 +432,7 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
   'event.name': 'api_response';
   'event.timestamp': string; // ISO 8601
   response_id: string;
+  execution_id?: string;
   model: string;
   status_code?: number | string;
   duration_ms: number;
@@ -376,6 +446,19 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
   auth_type?: string;
   /** Time from stream dispatch to first user-visible content. */
   ttft_ms?: number;
+  /**
+   * Time from the first to the last chunk with user-visible content; 0 when
+   * all of it arrived in one chunk.
+   */
+  generation_ms?: number;
+  /** Time from request start to first user-visible content, for local replay. */
+  first_visible_offset_ms?: number;
+  /**
+   * True for auxiliary requests (for example context compaction) whose token
+   * and request counts stay in totals while their timing stays out of
+   * conversation speed and TTFT statistics.
+   */
+  timing_excluded?: boolean;
   /**
    * Name of the subagent that issued this request, or undefined when the
    * request originates from the main conversation.
@@ -392,10 +475,14 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
     response_text?: string,
     subagent_name?: string,
     ttft_ms?: number,
+    execution_id?: string,
+    generation_ms?: number,
+    first_visible_offset_ms?: number,
   ) {
     this['event.name'] = 'api_response';
     this['event.timestamp'] = new Date().toISOString();
     this.response_id = response_id;
+    this.execution_id = execution_id;
     this.model = model;
     this.duration_ms = duration_ms;
     this.status_code = 200;
@@ -409,6 +496,8 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
     this.auth_type = auth_type;
     this.subagent_name = subagent_name;
     this.ttft_ms = ttft_ms;
+    this.generation_ms = generation_ms;
+    this.first_visible_offset_ms = first_visible_offset_ms;
   }
 }
 
@@ -472,23 +561,38 @@ export class RipgrepRuntimeRecoveryEvent implements BaseTelemetryEvent {
 }
 
 export enum LoopType {
-  CONSECUTIVE_IDENTICAL_TOOL_CALLS = 'consecutive_identical_tool_calls',
-  CHANTING_IDENTICAL_SENTENCES = 'chanting_identical_sentences',
-  REPETITIVE_THOUGHTS = 'repetitive_thoughts',
-  READ_FILE_LOOP = 'read_file_loop',
-  ACTION_STAGNATION = 'action_stagnation',
-  /** Similar read-only shell inspection commands repeat with varied args. */
-  SHELL_COMMAND_STAGNATION = 'shell_command_stagnation',
-  /** Same (tool, args) pair appears N times across the entire turn, not necessarily consecutively. */
+  /**
+   * A provider replayed an executed tool-call id
+   * (LoopReason.PROVIDER_DUPLICATE_ID).
+   */
   GLOBAL_TOOL_CALL_DUPLICATE = 'global_tool_call_duplicate',
-  /** Two tools alternating in a fixed pattern (A B A B A B ...). */
-  ALTERNATING_TOOL_CALL_PATTERN = 'alternating_tool_call_pattern',
-  /** Total tool calls in a single turn exceeded the always-on hard cap, regardless of pattern. */
+  /** An explicit `model.maxToolCallsPerTurn` was exceeded. */
   TURN_TOOL_CALL_CAP = 'turn_tool_call_cap',
-  /** The same tool repeatedly failed schema validation with fresh tool-call ids. */
-  INVALID_TOOL_PARAMS_STAGNATION = 'invalid_tool_params_stagnation',
-  /** The same tool execution failure continued after a corrective reminder. */
-  REPEATED_TOOL_EXECUTION_FAILURE = 'repeated_tool_execution_failure',
+  /** No progress after a scoped tool-loop recovery. */
+  STALLED_TOOL_CALLS = 'stalled_tool_calls',
+  /** Repeated identical `task_list` calls returning an empty task list. */
+  EMPTY_TASK_LIST_LOOP = 'empty_task_list_loop',
+}
+
+/**
+ * Which cause stopped a turn (#14828).
+ * Only TURN_TOOL_CALL_CAP and GLOBAL_TOOL_CALL_DUPLICATE carry a reason.
+ */
+export enum LoopReason {
+  /** An explicit model.maxToolCallsPerTurn was exceeded. */
+  EXPLICIT_CAP = 'explicit_cap',
+  /** The duplicate provider tool-call id breaker. */
+  PROVIDER_DUPLICATE_ID = 'provider_duplicate_id',
+}
+
+/**
+ * Detail of a loop stop beyond its LoopType. The tool-call numbers are set
+ * only for TURN_TOOL_CALL_CAP: the calls counted when it fired and the cap.
+ */
+export interface LoopStopDetail {
+  loopReason?: LoopReason;
+  toolCallCount?: number;
+  toolCallLimit?: number;
 }
 
 export class LoopDetectedEvent implements BaseTelemetryEvent {
@@ -496,113 +600,22 @@ export class LoopDetectedEvent implements BaseTelemetryEvent {
   'event.timestamp': string;
   loop_type: LoopType;
   prompt_id: string;
+  declare loop_reason?: LoopReason;
+  declare tool_call_count?: number;
+  declare tool_call_limit?: number;
 
-  constructor(loop_type: LoopType, prompt_id: string) {
+  constructor(loop_type: LoopType, prompt_id: string, detail?: LoopStopDetail) {
     this['event.name'] = 'loop_detected';
     this['event.timestamp'] = new Date().toISOString();
     this.loop_type = loop_type;
     this.prompt_id = prompt_id;
-  }
-}
-
-export type RepeatedToolFailureGuardTelemetryMode =
-  | 'shadow'
-  | 'warn'
-  | 'enforce';
-export type RepeatedToolFailureGuardTelemetryPhase =
-  | 'idle'
-  | 'tracking'
-  | 'warned'
-  | 'latched';
-export type RepeatedToolFailureGuardTelemetryDecision =
-  | 'reset'
-  | 'tracked'
-  | 'would_warn'
-  | 'warned'
-  | 'would_stop'
-  | 'stopped';
-export type RepeatedToolFailureGuardCountBucket =
-  | '0'
-  | '1-2'
-  | '3-4'
-  | '5-7'
-  | '8+';
-export type RepeatedToolFailureGuardBatchBucket = '0' | '1' | '2' | '3+';
-export type RepeatedToolFailureGuardResetReason =
-  | 'success'
-  | 'cancelled'
-  | 'not_started'
-  | 'post_execution_failure'
-  | 'unknown'
-  | 'mixed'
-  | 'incomplete'
-  | 'external_input'
-  | 'queued_prompt'
-  | 'unreliable_input'
-  | 'contract_violation';
-
-export class RepeatedToolFailureGuardEvent implements BaseTelemetryEvent {
-  'event.name': 'repeated_tool_failure_guard';
-  'event.timestamp': string;
-  prompt_id: string;
-  route: 'acp_foreground';
-  mode: RepeatedToolFailureGuardTelemetryMode;
-  phase_before: RepeatedToolFailureGuardTelemetryPhase;
-  phase_after: RepeatedToolFailureGuardTelemetryPhase;
-  decision: RepeatedToolFailureGuardTelemetryDecision;
-  failure_count_bucket: RepeatedToolFailureGuardCountBucket;
-  batch_count_bucket: RepeatedToolFailureGuardBatchBucket;
-  candidate_ordinal: number;
-  declare reset_reason?: RepeatedToolFailureGuardResetReason;
-  declare terminal_status?: 'error';
-  declare execution_status?: 'error';
-  declare execution_error_type?: ToolErrorType;
-  declare tool_type?: 'native' | 'mcp';
-
-  constructor(
-    params: Omit<
-      RepeatedToolFailureGuardEvent,
-      'event.name' | 'event.timestamp'
-    >,
-  ) {
-    this['event.name'] = 'repeated_tool_failure_guard';
-    this['event.timestamp'] = new Date().toISOString();
-    this.prompt_id = params.prompt_id;
-    this.route = params.route;
-    this.mode = params.mode;
-    this.phase_before = params.phase_before;
-    this.phase_after = params.phase_after;
-    this.decision = params.decision;
-    this.failure_count_bucket = params.failure_count_bucket;
-    this.batch_count_bucket = params.batch_count_bucket;
-    this.candidate_ordinal = params.candidate_ordinal;
-    if (params.reset_reason !== undefined) {
-      this.reset_reason = params.reset_reason;
+    if (detail?.loopReason !== undefined) this.loop_reason = detail.loopReason;
+    if (detail?.toolCallCount !== undefined) {
+      this.tool_call_count = detail.toolCallCount;
     }
-    if (params.terminal_status !== undefined) {
-      this.terminal_status = params.terminal_status;
+    if (detail?.toolCallLimit !== undefined) {
+      this.tool_call_limit = detail.toolCallLimit;
     }
-    if (params.execution_status !== undefined) {
-      this.execution_status = params.execution_status;
-    }
-    if (params.execution_error_type !== undefined) {
-      this.execution_error_type = params.execution_error_type;
-    }
-    if (params.tool_type !== undefined) {
-      this.tool_type = params.tool_type;
-    }
-  }
-}
-
-export class LoopDetectionDisabledEvent implements BaseTelemetryEvent {
-  'event.name': 'loop_detection_disabled';
-  'event.timestamp': string;
-  prompt_id: string;
-
-  constructor(prompt_id: string) {
-    this['event.name'] = 'loop_detection_disabled';
-    this['event.timestamp'] = new Date().toISOString();
-    this.prompt_id = prompt_id;
   }
 }
 
@@ -792,12 +805,14 @@ export class ContentRetryEvent implements BaseTelemetryEvent {
   error_type: string; // e.g., 'EmptyStreamError'
   retry_delay_ms: number;
   model: string;
+  prompt_id?: string;
 
   constructor(
     attempt_number: number,
     error_type: string,
     retry_delay_ms: number,
     model: string,
+    prompt_id?: string,
   ) {
     this['event.name'] = 'content_retry';
     this['event.timestamp'] = new Date().toISOString();
@@ -805,6 +820,9 @@ export class ContentRetryEvent implements BaseTelemetryEvent {
     this.error_type = error_type;
     this.retry_delay_ms = retry_delay_ms;
     this.model = model;
+    if (prompt_id !== undefined) {
+      this.prompt_id = prompt_id;
+    }
   }
 }
 
@@ -838,7 +856,7 @@ export class ProtocolTagSanitizedEvent implements BaseTelemetryEvent {
  * Phase 4b — HTTP-status retry telemetry. Emitted by `retryWithBackoff` (via
  * the `onRetry` callback opt-in) for HTTP 429 / 5xx retries at LLM call sites.
  *
- * Distinct from {@link ContentRetryEvent}, which is emitted by `geminiChat`'s
+ * Distinct from {@link ContentRetryEvent}, which is emitted by `llmChat`'s
  * for-loop for `InvalidStreamError` retries that use
  * `INVALID_STREAM_RETRY_CONFIG`, not `retryWithBackoff`. A single user prompt
  * may fire BOTH event types; sum across event types to count total retries per
@@ -853,6 +871,7 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
   error_type?: string;
   error_message: string;
   status_code?: number | string;
+  failure_reason: ModelFailureReason;
   retry_delay_ms: number;
   /**
    * Reports the backoff delay following this failed attempt (NOT the attempt's
@@ -891,6 +910,15 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
     this.error_type =
       opts.error instanceof Error ? opts.error.constructor.name : undefined;
     this.status_code = opts.statusCode;
+    const numericStatus =
+      typeof opts.statusCode === 'number'
+        ? opts.statusCode
+        : typeof opts.statusCode === 'string' && /^\d{3}$/.test(opts.statusCode)
+          ? Number(opts.statusCode)
+          : undefined;
+    this.failure_reason = classifyModelFailureReason(opts.error, {
+      statusCode: numericStatus,
+    });
     this.retry_delay_ms = opts.retryDelayMs;
     this.duration_ms = opts.retryDelayMs;
     this.subagent_name = opts.subagentName;
@@ -971,6 +999,34 @@ export class ToolOutputTruncatedEvent implements BaseTelemetryEvent {
     this.truncated_content_length = details.truncatedContentLength;
     this.threshold = details.threshold;
     this.lines = details.lines;
+  }
+}
+
+export class ToolResultSizeEvent implements BaseTelemetryEvent {
+  readonly 'event.timestamp' = new Date().toISOString();
+  readonly 'event.name': string;
+  constructor(
+    readonly function_name: string,
+    readonly tool_type: 'native' | 'mcp',
+    readonly layer:
+      | 'producer'
+      | 'persistence'
+      | 'per_tool'
+      | 'combined'
+      | 'batch'
+      | 'injection',
+    readonly raw_content_length: number | undefined,
+    readonly injected_content_length: number,
+    readonly raw_estimated_tokens: number | undefined,
+    readonly injected_estimated_tokens: number,
+    readonly truncated: boolean | undefined,
+    readonly applied_budget?: number,
+    readonly budget_source?: ToolOutputBudgetSource,
+    readonly call_id?: string,
+    readonly prompt_id?: string,
+  ) {
+    this['event.name'] =
+      layer === 'injection' ? 'tool_result_injected' : 'tool_result_size';
   }
 }
 
@@ -1076,6 +1132,7 @@ export class SubagentExecutionEvent implements BaseTelemetryEvent {
   terminate_reason?: string;
   result?: string;
   execution_summary?: string;
+  loop_type?: string;
 
   constructor(
     subagent_name: string,
@@ -1084,6 +1141,7 @@ export class SubagentExecutionEvent implements BaseTelemetryEvent {
       terminate_reason?: string;
       result?: string;
       execution_summary?: string;
+      loop_type?: string;
     },
   ) {
     this['event.name'] = 'subagent_execution';
@@ -1093,7 +1151,71 @@ export class SubagentExecutionEvent implements BaseTelemetryEvent {
     this.terminate_reason = options?.terminate_reason;
     this.result = options?.result;
     this.execution_summary = options?.execution_summary;
+    this.loop_type = options?.loop_type;
   }
+}
+
+/**
+ * The Goal state causes a {@link GoalStateEvent} reports: the user's controls
+ * and the stops a user acts on. Per-turn `turn_finished` and `checkpoint`, the
+ * one-off `migrated`, and `verifier_accept` (always followed by the `complete`
+ * or `blocked` it accepted) are left out.
+ */
+export const GOAL_STATE_EVENT_CAUSES = [
+  'create',
+  'replace',
+  'edit',
+  'pause',
+  'resume',
+  'clear',
+  'complete',
+  'blocked',
+  'usage_limited',
+  'verifier_reject',
+] as const satisfies readonly GoalStateCause[];
+
+export type GoalStateEventCause = (typeof GOAL_STATE_EVENT_CAUSES)[number];
+
+/**
+ * A committed Goal state transition.
+ *
+ * Numbers and enums only. The objective, the stop reason and the checkpoint
+ * failure are free text a user or a model wrote, and `telemetry.logPrompts`
+ * defaults to on, so none of them is carried under any setting; the objective
+ * contributes its length.
+ */
+export interface GoalStateEvent extends BaseTelemetryEvent {
+  'event.name': 'goal_state';
+  cause: GoalStateEventCause;
+  goal_id: string;
+  revision: number;
+  /** Absent on `clear`, which leaves no Goal to describe. */
+  status?: GoalStatus;
+  limit_kind?: GoalLimitKind;
+  turn_count?: number;
+  tokens_used?: number;
+  no_progress_turns?: number;
+  token_budget?: number;
+  turn_budget?: number;
+  active_time_ms?: number;
+  active_time_budget_ms?: number;
+  /** Code points in the objective. */
+  objective_length?: number;
+}
+
+export function makeGoalStateEvent(
+  fields: Omit<GoalStateEvent, CommonFields>,
+): GoalStateEvent {
+  // Absent stays absent: a key holding `undefined` would still reach the log
+  // record's attributes and the analytics sink as an empty field.
+  const present = Object.fromEntries(
+    Object.entries(fields).filter(([, value]) => value !== undefined),
+  ) as Omit<GoalStateEvent, CommonFields>;
+  return {
+    ...present,
+    'event.name': 'goal_state',
+    'event.timestamp': new Date().toISOString(),
+  };
 }
 
 export class AuthEvent implements BaseTelemetryEvent {
@@ -1229,8 +1351,6 @@ export type TelemetryEvent =
   | FlashFallbackEvent
   | RipgrepRuntimeRecoveryEvent
   | LoopDetectedEvent
-  | RepeatedToolFailureGuardEvent
-  | LoopDetectionDisabledEvent
   | NextSpeakerCheckEvent
   | KittySequenceOverflowEvent
   | MalformedJsonResponseEvent
@@ -1244,10 +1364,12 @@ export type TelemetryEvent =
   | ContentRetryFailureEvent
   | ApiRetryEvent
   | SubagentExecutionEvent
+  | GoalStateEvent
   | ExtensionEnableEvent
   | ExtensionInstallEvent
   | ExtensionUninstallEvent
   | ToolOutputTruncatedEvent
+  | ToolResultSizeEvent
   | ToolResultPersistedEvent
   | ModelSlashCommandEvent
   | AuthEvent
@@ -1393,7 +1515,9 @@ export class ExtensionDisableEvent implements BaseTelemetryEvent {
 export class PromptSuggestionEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.prompt_suggestion';
   'event.timestamp': string;
-  outcome: 'accepted' | 'ignored' | 'suppressed';
+  outcome: 'accepted' | 'ignored' | 'suppressed' | 'generated';
+  generation_ms?: number;
+  generated_count?: number;
   prompt_id?: string;
   accept_method?: 'tab' | 'enter' | 'right';
   accept_source?: 'live' | 'fallback';
@@ -1406,7 +1530,9 @@ export class PromptSuggestionEvent implements BaseTelemetryEvent {
   reason?: string;
 
   constructor(params: {
-    outcome: 'accepted' | 'ignored' | 'suppressed';
+    outcome: 'accepted' | 'ignored' | 'suppressed' | 'generated';
+    generation_ms?: number;
+    generated_count?: number;
     prompt_id?: string;
     accept_method?: 'tab' | 'enter' | 'right';
     accept_source?: 'live' | 'fallback';
@@ -1424,6 +1550,8 @@ export class PromptSuggestionEvent implements BaseTelemetryEvent {
     this.prompt_id = params.prompt_id ?? 'user_intent';
     this.accept_method = params.accept_method;
     this.accept_source = params.accept_source;
+    this.generation_ms = params.generation_ms;
+    this.generated_count = params.generated_count;
     this.time_to_accept_ms = params.time_to_accept_ms;
     this.time_to_ignore_ms = params.time_to_ignore_ms;
     this.time_to_first_keystroke_ms = params.time_to_first_keystroke_ms;
@@ -1483,7 +1611,14 @@ export class WorkflowRunEvent implements BaseTelemetryEvent {
   'event.timestamp': string;
   status: string;
   agents_dispatched: number;
+  /** All settled dispatches; failed and cached are contained in this count. */
   agents_completed: number;
+  /** Settled dispatch traces whose terminal status is failed. */
+  agents_failed: number;
+  /** Settled dispatches served from a prior run's journal. */
+  agents_cached: number;
+  /** Dispatched calls re-run from a prior failed or interrupted attempt. */
+  agents_respawned: number;
   phase_count: number;
   tokens_spent: number;
   duration_ms: number;
@@ -1492,6 +1627,9 @@ export class WorkflowRunEvent implements BaseTelemetryEvent {
     status: string;
     agents_dispatched: number;
     agents_completed: number;
+    agents_failed?: number;
+    agents_cached?: number;
+    agents_respawned?: number;
     phase_count: number;
     tokens_spent: number;
     duration_ms: number;
@@ -1501,9 +1639,48 @@ export class WorkflowRunEvent implements BaseTelemetryEvent {
     this.status = params.status;
     this.agents_dispatched = params.agents_dispatched;
     this.agents_completed = params.agents_completed;
+    this.agents_failed = params.agents_failed ?? 0;
+    this.agents_cached = params.agents_cached ?? 0;
+    this.agents_respawned = params.agents_respawned ?? 0;
     this.phase_count = params.phase_count;
     this.tokens_spent = params.tokens_spent;
     this.duration_ms = params.duration_ms;
+  }
+}
+
+/** A running workflow crossed its large-run threshold (at most once per run). */
+export class WorkflowSizeWarningEvent implements BaseTelemetryEvent {
+  'event.name': 'qwen-code.workflow_size_warning';
+  'event.timestamp': string;
+  /** The threshold crossed first. */
+  axis: 'agents' | 'tokens';
+  /** Dispatches issued by the run, excluding journal replays. */
+  scheduled_agents: number;
+  total_tokens: number;
+  projected_tokens: number;
+  agent_cap: number;
+  token_cap: number;
+  /** Whether the agent threshold came from the size guideline setting. */
+  cap_from_guideline: boolean;
+
+  constructor(warning: {
+    axis: 'agents' | 'tokens';
+    scheduledAgents: number;
+    totalTokens: number;
+    projectedTokens: number;
+    agentCap: number;
+    tokenCap: number;
+    capFromGuideline: boolean;
+  }) {
+    this['event.name'] = 'qwen-code.workflow_size_warning';
+    this['event.timestamp'] = new Date().toISOString();
+    this.axis = warning.axis;
+    this.scheduled_agents = warning.scheduledAgents;
+    this.total_tokens = warning.totalTokens;
+    this.projected_tokens = warning.projectedTokens;
+    this.agent_cap = warning.agentCap;
+    this.token_cap = warning.tokenCap;
+    this.cap_from_guideline = warning.capFromGuideline;
   }
 }
 
@@ -1522,7 +1699,8 @@ export class MemoryExtractEvent implements BaseTelemetryEvent {
     | 'queued'
     | 'memory_tool'
     | 'memory_pressure'
-    | 'session_mismatch';
+    | 'session_mismatch'
+    | 'cadence';
   patches_count: number;
   touched_topics: string;
   duration_ms: number;
@@ -1535,7 +1713,8 @@ export class MemoryExtractEvent implements BaseTelemetryEvent {
       | 'queued'
       | 'memory_tool'
       | 'memory_pressure'
-      | 'session_mismatch';
+      | 'session_mismatch'
+      | 'cadence';
     patches_count: number;
     touched_topics: string[];
     duration_ms: number;
@@ -1556,29 +1735,55 @@ export class MemoryDreamEvent implements BaseTelemetryEvent {
   'event.timestamp': string;
   /** 'auto' = scheduler-triggered; 'manual' = user ran /dream */
   trigger: 'auto' | 'manual';
+  scope: 'project' | 'user';
   status: 'updated' | 'noop' | 'failed' | 'cancelled';
+  created_entries: number;
+  updated_entries: number;
+  deleted_entries: number;
   deduped_entries: number;
+  split_entries: number;
+  keyword_backfilled: number;
+  dirty_mutations: number;
+  scheduling_reason: string;
   touched_topics_count: number;
   touched_topics: string;
   duration_ms: number;
 
   constructor(params: {
     trigger: 'auto' | 'manual';
+    scope?: 'project' | 'user';
     status: 'updated' | 'noop' | 'failed' | 'cancelled';
+    created_entries?: number;
+    updated_entries?: number;
+    deleted_entries?: number;
     deduped_entries: number;
+    split_entries?: number;
+    keyword_backfilled?: number;
+    dirty_mutations?: number;
+    scheduling_reason?: string;
     touched_topics: string[];
     duration_ms: number;
   }) {
     this['event.name'] = 'qwen-code.memory.dream';
     this['event.timestamp'] = new Date().toISOString();
     this.trigger = params.trigger;
+    this.scope = params.scope ?? 'project';
     this.status = params.status;
+    this.created_entries = params.created_entries ?? 0;
+    this.updated_entries = params.updated_entries ?? 0;
+    this.deleted_entries = params.deleted_entries ?? 0;
     this.deduped_entries = params.deduped_entries;
+    this.split_entries = params.split_entries ?? 0;
+    this.keyword_backfilled = params.keyword_backfilled ?? 0;
+    this.dirty_mutations = params.dirty_mutations ?? 0;
+    this.scheduling_reason = params.scheduling_reason ?? '';
     this.touched_topics_count = params.touched_topics.length;
     this.touched_topics = params.touched_topics.join(',');
     this.duration_ms = params.duration_ms;
   }
 }
+
+export type MemoryRecallStrategy = 'none' | 'heuristic' | 'model';
 
 export class MemoryRecallEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.recall';
@@ -1586,15 +1791,34 @@ export class MemoryRecallEvent implements BaseTelemetryEvent {
   query_length: number;
   docs_scanned: number;
   docs_selected: number;
-  strategy: 'none' | 'heuristic' | 'model';
+  strategy: MemoryRecallStrategy;
   duration_ms: number;
+  scan_duration_ms: number;
+  fast_duration_ms: number;
+  selector_duration_ms: number;
+  /**
+   * True only when the model selector was skipped because the deterministic
+   * fast result matched a title/keyword and its body was absent (#13003). Keeps a
+   * deliberate skip apart from a selector failure, which also reports
+   * `strategy: 'heuristic'`. Undefined when the recall had no skip decision to
+   * make — legacy mode, or a structured recall that returned before the
+   * selector was reached (empty query, empty corpus, non-positive limit) — so
+   * the metric dimension stays off a series the experiment cannot move, and
+   * `false` keeps meaning "the selector ran and was not skipped" instead of
+   * absorbing trivially fast recalls into the ablation's control arm.
+   */
+  selector_skipped: boolean | undefined;
 
   constructor(params: {
     query_length: number;
     docs_scanned: number;
     docs_selected: number;
-    strategy: 'none' | 'heuristic' | 'model';
+    strategy: MemoryRecallStrategy;
     duration_ms: number;
+    scan_duration_ms?: number;
+    fast_duration_ms?: number;
+    selector_duration_ms?: number;
+    selector_skipped?: boolean;
   }) {
     this['event.name'] = 'qwen-code.memory.recall';
     this['event.timestamp'] = new Date().toISOString();
@@ -1603,17 +1827,19 @@ export class MemoryRecallEvent implements BaseTelemetryEvent {
     this.docs_selected = params.docs_selected;
     this.strategy = params.strategy;
     this.duration_ms = params.duration_ms;
+    this.scan_duration_ms = params.scan_duration_ms ?? 0;
+    this.fast_duration_ms = params.fast_duration_ms ?? 0;
+    this.selector_duration_ms = params.selector_duration_ms ?? 0;
+    this.selector_skipped = params.selector_skipped;
   }
 }
 
 /**
- * Delivery stage, orthogonal to `strategy`. `phase` says *when* a result
- * reached the model — `fast` is the deterministic result injected on the
- * initial turn when the model selector had not settled inside the initial
- * budget, `refined` is the model-selected result. `strategy` separately says
- * *how* the documents were chosen. Both dimensions are needed: a `fast`
- * delivery is always `heuristic`, but a `refined` delivery may be `model` or,
- * when the selector failed, `heuristic`.
+ * Result stage, independent of `strategy` and `delivery_point`. `fast` is a
+ * deterministic result, including a skipped selector; `refined` is a
+ * selector-stage result or its fallback. Either can be delivered on the
+ * initial turn or a later tool result. `strategy` describes document
+ * selection; a router-only fast result can be `none`.
  */
 export type MemoryRecallDeliveryPhase = 'fast' | 'refined';
 export type MemoryRecallDeliveryPoint = 'initial' | 'tool_result' | 'discarded';
@@ -1624,7 +1850,7 @@ export type MemoryRecallDiscardReason =
   | 'abort'
   | 'shutdown'
   | 'no_relevant_results'
-  /** Every document the refined result selected was already delivered by the fast phase. */
+  /** Every selected document was already delivered. */
   | 'already_delivered';
 
 export class MemoryRecallDeliveryEvent implements BaseTelemetryEvent {
@@ -1636,6 +1862,7 @@ export class MemoryRecallDeliveryEvent implements BaseTelemetryEvent {
   strategy: 'none' | 'heuristic' | 'model';
   docs_selected: number;
   latency_ms: number;
+  router_delivered: boolean;
 
   constructor(params: {
     phase: MemoryRecallDeliveryPhase;
@@ -1644,6 +1871,7 @@ export class MemoryRecallDeliveryEvent implements BaseTelemetryEvent {
     strategy: 'none' | 'heuristic' | 'model';
     docs_selected: number;
     latency_ms: number;
+    router_delivered?: boolean;
   }) {
     this['event.name'] = 'qwen-code.memory.recall.delivery';
     this['event.timestamp'] = new Date().toISOString();
@@ -1653,5 +1881,95 @@ export class MemoryRecallDeliveryEvent implements BaseTelemetryEvent {
     this.strategy = params.strategy;
     this.docs_selected = params.docs_selected;
     this.latency_ms = params.latency_ms;
+    this.router_delivered = params.router_delivered ?? false;
+  }
+}
+
+export class MemorySearchEvent implements BaseTelemetryEvent {
+  'event.name': 'qwen-code.memory.search';
+  'event.timestamp': string;
+  mode: 'fetch' | 'search' | 'explore';
+  docs_scanned: number;
+  results_returned: number;
+  duration_ms: number;
+
+  constructor(params: {
+    mode: 'fetch' | 'search' | 'explore';
+    docs_scanned: number;
+    results_returned: number;
+    duration_ms: number;
+  }) {
+    this['event.name'] = 'qwen-code.memory.search';
+    this['event.timestamp'] = new Date().toISOString();
+    this.mode = params.mode;
+    this.docs_scanned = params.docs_scanned;
+    this.results_returned = params.results_returned;
+    this.duration_ms = params.duration_ms;
+  }
+}
+
+export class MemoryMigrationEvent implements BaseTelemetryEvent {
+  'event.name': 'qwen-code.memory.migration';
+  'event.timestamp': string;
+  scope: 'project' | 'user' | 'team';
+  status: 'completed' | 'failed' | 'cancelled';
+  files_scanned: number;
+  legacy_files: number;
+  remaining_legacy_files: number;
+  batch_files: number;
+  committed: number;
+  conflicts: number;
+  failed: number;
+  agent_duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  duration_ms: number;
+  /** Optional: why a failed run failed (index rebuild error message, 'stalled'). */
+  failure_reason?: string;
+
+  constructor(
+    params: Omit<MemoryMigrationEvent, 'event.name' | 'event.timestamp'>,
+  ) {
+    this['event.name'] = 'qwen-code.memory.migration';
+    this['event.timestamp'] = new Date().toISOString();
+    this.scope = params.scope;
+    this.status = params.status;
+    this.files_scanned = params.files_scanned;
+    this.legacy_files = params.legacy_files;
+    this.remaining_legacy_files = params.remaining_legacy_files;
+    this.batch_files = params.batch_files;
+    this.committed = params.committed;
+    this.conflicts = params.conflicts;
+    this.failed = params.failed;
+    this.agent_duration_ms = params.agent_duration_ms;
+    this.input_tokens = params.input_tokens;
+    this.output_tokens = params.output_tokens;
+    this.total_tokens = params.total_tokens;
+    this.duration_ms = params.duration_ms;
+    this.failure_reason = params.failure_reason;
+  }
+}
+
+export class MemoryRecallModeTransitionEvent implements BaseTelemetryEvent {
+  'event.name': 'qwen-code.memory.recall_mode_transition';
+  'event.timestamp': string;
+  from_mode: 'legacy' | 'structured';
+  to_mode: 'legacy' | 'structured';
+  status: 'ready' | 'committed' | 'stale' | 'rollback' | 'recall_exit_timeout';
+  duration_ms: number;
+
+  constructor(
+    params: Omit<
+      MemoryRecallModeTransitionEvent,
+      'event.name' | 'event.timestamp'
+    >,
+  ) {
+    this['event.name'] = 'qwen-code.memory.recall_mode_transition';
+    this['event.timestamp'] = new Date().toISOString();
+    this.from_mode = params.from_mode;
+    this.to_mode = params.to_mode;
+    this.status = params.status;
+    this.duration_ms = params.duration_ms;
   }
 }

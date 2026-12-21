@@ -14,15 +14,51 @@
 import type {
   ApprovalMode,
   DaemonBridgeTelemetryMetrics,
+  SubSessionWorkspaceBinding,
 } from '@qwen-code/qwen-code-core';
-import { MAX_SUB_SESSION_PROMPT_CHARS } from '@qwen-code/qwen-code-core/subSessionConstants';
+import {
+  MAX_SUB_SESSION_DEPENDENCIES,
+  MAX_SUB_SESSION_PROMPT_CHARS,
+  MAX_SUB_SESSION_WORKSPACE_CHARS,
+} from '@qwen-code/qwen-code-core/subSessionConstants';
+import type { SubSessionQuery } from '@qwen-code/qwen-code-core/subSessionConstants';
+import type { SessionExecutionEngine } from '@qwen-code/qwen-code-core/services/session-execution-engine.js';
 import type { ChannelFactory } from './channel.js';
 import type { PermissionPolicy } from './permission.js';
 import type { PermissionAuditPublisher } from './permissionMediator.js';
-import type { ServePreflightCell, ServeWorkspaceEnvStatus } from './status.js';
+import type {
+  ServePreflightCell,
+  ServeSessionWorkflowTaskStatus,
+  ServeWorkspaceEnvStatus,
+} from './status.js';
 import type { BridgeFileSystem } from './bridgeFileSystem.js';
 import type { JournalGrowthSessionLimit } from './replayWindowLimits.js';
 import type { PromptLedgerRecord } from './prompt-ledger.js';
+import type { SharedSessionReaper } from './shared-session-reaper.js';
+import type {
+  BridgeSpawnRequest,
+  BridgeRestoreSessionRequest,
+  BridgeSessionTranscriptPage,
+  BridgeSessionTranscriptPageRequest,
+} from './bridgeTypes.js';
+import type { WorkflowAncestorTrustHandler } from './workflow-ancestor-trust.js';
+
+export type BridgeExecutionEngine = SessionExecutionEngine;
+// The ACP host writes this receipt and the Bridge checks it: one definition.
+export { SESSION_EXECUTION_ENGINE_META_KEY } from '@qwen-code/qwen-code-core/services/session-execution-engine.js';
+
+export type BridgeExecutionSelection = {
+  readonly daemonOwnedStandalone: boolean;
+} & (
+  | {
+      readonly operation: 'spawn';
+      readonly request: Readonly<BridgeSpawnRequest>;
+    }
+  | {
+      readonly operation: 'load' | 'resume';
+      readonly request: Readonly<BridgeRestoreSessionRequest>;
+    }
+);
 
 /**
  * Sink for serve-level diagnostic lines (set by the cli daemon logger).
@@ -90,6 +126,21 @@ export type BridgeSessionLifecycle = (
 ) => void;
 
 /**
+ * Allocates monotonically increasing Channel epochs for one canonical
+ * workspace. Daemon hosts reuse the same source across runtime replacement;
+ * standalone Bridge users may omit it and receive a Bridge-local source.
+ */
+export interface BridgeRuntimeEpochSource {
+  current(): number;
+  allocate(): number;
+}
+
+export type BridgeMcpAuthenticationAdmission = (
+  workspaceCwd: string,
+  serverName: string,
+) => (() => void) | undefined;
+
+/**
  * Trusted child-to-daemon request made immediately before a tool executor.
  * `sessionId` and `promptId` are revalidated by BridgeClient against its
  * runtime-owned active entry before this reaches the host handler.
@@ -107,6 +158,8 @@ export interface ExternalToolGuardPrepareRequest {
   readonly toolCallId: string;
   readonly toolName: string;
   readonly arguments: Readonly<Record<string, unknown>>;
+  /** Child-runtime provenance, not a model argument or an OS credential. */
+  readonly permissionChecked?: boolean;
   /** Daemon-owned current session working directory. */
   readonly effectiveCwd?: string;
   /**
@@ -214,12 +267,28 @@ export interface BridgeTelemetry {
  * strictly-required field. See per-field JSDoc for caller contract.
  */
 export interface BridgeOptions {
+  /** Captured owner runtime for saved webpage bytes and references. */
+  artifactSnapshotRuntimeBaseDir?: string;
+  /**
+   * Optional lazy resolver for the workspace's configured `worktree.root`
+   * setting, forwarded to `SessionArtifactStore` so custom dot-prefixed
+   * worktree roots do not trip the skipped-directory gate.
+   */
+  resolveWorktreeRoot?: () => string | undefined | Promise<string | undefined>;
   /**
    * Runtime-owned directory for persistent session attachment bytes. Daemon
    * callers provide a workspace-scoped directory under the Qwen runtime temp
    * root. Direct embedded callers may omit it for process-local storage.
    */
   sessionAttachmentsRoot?: string;
+  /**
+   * Fallback root for reading session attachments stored before
+   * `sessionAttachmentsRoot` was reconfigured (e.g. the previous default
+   * directory). Writes always go to `sessionAttachmentsRoot`; reads and
+   * removes that miss there consult this root so existing attachments
+   * survive a root switch.
+   */
+  sessionAttachmentsFallbackRoot?: string;
   /**
    * `single` shares one session per workspace across HTTP
    * clients (live-collaboration default); `thread` gives each `spawnOrAttach`
@@ -236,6 +305,25 @@ export interface BridgeOptions {
   sessionScope?: 'single' | 'thread';
   /** Channel factory; defaults to spawning `qwen --acp` as a child process. */
   channelFactory?: ChannelFactory;
+  /** Server-owned selection; restore must use verified durable ownership. */
+  executionEngines?: {
+    legacy: ChannelFactory;
+    managed: ChannelFactory;
+    select(
+      context: BridgeExecutionSelection,
+    ): BridgeExecutionEngine | Promise<BridgeExecutionEngine>;
+  };
+  /**
+   * How long a quarantined channel may drain before its running turns are
+   * cancelled and it is terminated. Measured once from the start of the
+   * quarantine and never extended by activity. Defaults to five minutes.
+   * Applies to both paired and single-factory (`http-bridge`) Bridges.
+   */
+  quarantineDrainTimeoutMs?: number;
+  /** Workspace-scoped epoch source shared across Bridge replacement. */
+  runtimeEpochSource?: BridgeRuntimeEpochSource;
+  /** Daemon-global admission for the process-wide MCP OAuth callback port. */
+  acquireMcpAuthentication?: BridgeMcpAuthenticationAdmission;
   /** How long to wait for the child's `initialize` reply before giving up. */
   initializeTimeoutMs?: number;
   /**
@@ -248,7 +336,7 @@ export interface BridgeOptions {
    * Cap on concurrent live sessions. `spawnOrAttach` calls that would
    * cross this throw `SessionLimitExceededError`; attaches to an
    * existing session (same workspace under `single` scope) are not
-   * counted. `0` / `Infinity` disable the cap. Defaults to 32 — see
+   * counted. `0` / `Infinity` disable the cap. Defaults to 128 — see
    * `ServeOptions.maxSessions` for the rationale.
    */
   maxSessions?: number;
@@ -266,6 +354,11 @@ export interface BridgeOptions {
    */
   sessionLifecycle?: BridgeSessionLifecycle;
   /**
+   * Optional diagnostic callback invoked when an ACP control-plane status/RPC
+   * call settles or times out. Callback errors are ignored.
+   */
+  onControlRpcOutcome?: (outcome: { timedOut: boolean }) => void;
+  /**
    * Per-session SSE replay ring depth. Sets `ringSize` on every
    * `new EventBus(...)` the bridge constructs (both fresh sessions
    * and restored sessions). Defaults to `DEFAULT_RING_SIZE` (8000,
@@ -281,6 +374,12 @@ export interface BridgeOptions {
    * `ringSize × average-event-size` held until the session ends.
    */
   eventRingSize?: number;
+  /**
+   * Per-session retained SSE ring byte cap, including the latest full commands
+   * snapshot. Defaults to 8 MiB. Must be a positive safe integer up to 256 MiB;
+   * there is no unlimited sentinel.
+   */
+  eventRingMaxBytes?: number;
   /**
    * Per-session cap, in serialized bytes, for the in-memory compacted replay
    * snapshot returned by `session/load` late attach. This bounds daemon heap
@@ -358,8 +457,9 @@ export interface BridgeOptions {
   restoreAskUserQuestion?: boolean;
   /**
    * Enables direct daemon shell execution through session shell APIs.
-   * Defaults to false. Callers should turn this on only after the daemon has
-   * bearer auth configured and route layers require a session-bound client id.
+   * Defaults to false. Callers should turn this on only when the daemon has
+   * bearer auth or trusted-loopback operator authority and route layers require
+   * a session-bound client id.
    */
   sessionShellCommandEnabled?: boolean;
   /**
@@ -505,6 +605,33 @@ export interface BridgeOptions {
    */
   fileSystem?: BridgeFileSystem;
   /**
+   * Same-host optimization: when true, the bridge lazily creates a private
+   * `0o700` staging directory, advertises it in `initialize` capabilities,
+   * and accepts staged `fs/write_text_file` and `LOAD_REPLAY` payloads so
+   * >128 KiB transfers stay off the ACP stdio NDJSON pipe. Defaults to
+   * `false`; must never be enabled for remote or SSH workspaces.
+   */
+  stageLargeSameHostWrites?: boolean;
+  /**
+   * Same-host optimization: read and replay a session transcript page
+   * directly in the daemon after flushing the child recorder, avoiding
+   * shipping multi-hundred-KiB transcript pages over ACP stdio.
+   */
+  readLocalTranscriptPage?: (
+    req: BridgeSessionTranscriptPageRequest,
+    options?: { shouldFinalizeDangling?: () => boolean },
+  ) => Promise<BridgeSessionTranscriptPage>;
+  /**
+   * Same-host optimization: read persisted historical workflow snapshots
+   * directly in the daemon so `GET /session/:id/tasks?includeWorkflows=true`
+   * polls do not ship up to 30 historical workflow JSONs over ACP stdio.
+   */
+  readLocalWorkflowHistory?: (params: {
+    workspaceCwd: string;
+    effectiveCwd: string;
+    anchor: 'workspace' | 'effective';
+  }) => Promise<ServeSessionWorkflowTaskStatus[]>;
+  /**
    * -- active permission mediation policy for the
    * `MultiClientPermissionMediator`. When omitted, defaults to
    * `'first-responder'` (the pre-F3 behavior — any validated voter
@@ -552,11 +679,9 @@ export interface BridgeOptions {
    */
   onDiagnosticLine?: DiagnosticLineSink;
   /**
-   * Milliseconds to keep the ACP child alive after the last session
-   * closes. When a new session arrives during the idle window, the
-   * warm channel is reused without a cold start. `0` (default) kills
-   * the channel immediately (current behavior). The timer is `.unref()`'d
-   * so it does not prevent daemon exit.
+   * Keeps the ACP child alive after the last session and workspace operation
+   * drain. `0` or unset kills it immediately. Timers are `.unref()`'d so they
+   * do not prevent daemon exit.
    */
   channelIdleTimeoutMs?: number;
   /**
@@ -566,6 +691,12 @@ export interface BridgeOptions {
    */
   sessionReapIntervalMs?: number;
   /**
+   * Optional daemon-wide shared session reaper scheduler. When provided,
+   * the bridge participates in the shared timer only while it holds one or
+   * more active sessions, avoiding per-workspace idle timers.
+   */
+  sharedSessionReaper?: SharedSessionReaper;
+  /**
    * A session with zero SSE subscribers and no active prompt that has
    * not received a heartbeat for this many milliseconds is reaped.
    * Note: `clientIds.size` is intentionally NOT checked — the reaper
@@ -573,6 +704,77 @@ export interface BridgeOptions {
    * Default: 1_800_000 (30 minutes). `0` or `Infinity` disables.
    */
   sessionIdleTimeoutMs?: number;
+  /**
+   * Grace period after a prompt settles before an otherwise-idle session
+   * may be auto-closed, in milliseconds.
+   *
+   * Poll-based SSE clients (e.g. the DataAgent CLI, which reconnects every
+   * ~12 s) are disconnected between polls. When a prompt settles while no
+   * subscriber is attached, the immediate `prompt_settled` auto-close fires
+   * before the client can reconnect — destroying the session and forcing a
+   * resume that creates a new EventBus epoch. The client then reconnects
+   * with its old `Last-Event-ID`, detects the epoch mismatch, and emits a
+   * `state_resync_required` error (`reason=epoch_reset`).
+   *
+   * Setting this to a value greater than the client's maximum poll interval
+   * (e.g. `60_000` for a 12 s poll cycle) defers the close until the
+   * reconnecting subscriber can cancel the timer via `subscribeEvents`.
+   *
+   * `0` (the default for direct bridge embedders) preserves the original
+   * behavior: close fires immediately when the session is idle. Library
+   * consumers embedding the bridge directly are unaffected unless they opt in
+   * by setting this value. `qwen serve` defaults this to `300000` (5 min) for
+   * both prompt-settle and last-client-detach retention; pass
+   * `--session-prompt-settled-close-grace-ms 0` to restore immediate close.
+   *
+   * The grace hold lives in `entryIsAutoCloseCandidate`, which gates
+   * automatic close triggers during the window. Explicit close, kill,
+   * shutdown, worktree reset, condemned-channel drain, `maxSessions`
+   * admission eviction, and hard/critical memory-pressure reclamation bypass
+   * the hold for detached-retained entries.
+   */
+  sessionPromptSettledCloseGraceMs?: number;
+  /**
+   * Maximum number of detached idle sessions retained hot within the
+   * `sessionPromptSettledCloseGraceMs` window per workspace bridge.
+   *
+   * `0` disables detached retention (immediate close on last detach);
+   * `Infinity` allows retention up to `maxSessions - 1`. When omitted,
+   * bridges configured with an explicit `maxSessions` (and `qwen serve`)
+   * adaptively derive `clamp(Math.floor(maxSessions / 4), 4, 16)`, while
+   * direct bridge embedders that omit both keep the legacy cap of `4`.
+   */
+  maxDetachedRetainedSessions?: number;
+  /**
+   * Short TTL (in ms) for reusing a recently refreshed `generatedUi` receipt
+   * during warm session attaches when no context/MCP/config/workspace
+   * invalidation has occurred. `0` (default for direct bridge embedders)
+   * always re-queries the owner on attach; `qwen serve` enables a short
+   * window (`15000` ms) invalidated immediately on config/MCP/workspace reload.
+   */
+  generatedUiRefreshCacheTtlMs?: number;
+  /**
+   * Maximum number of concurrent live sessions (including in-flight spawns and
+   * cold restores) hosted by a single ACP child process for this workspace.
+   *
+   * When set to a positive integer in single-factory mode (i.e. when
+   * `executionEngines` is omitted), fresh sessions and cold restores route to
+   * the least-loaded healthy shard and automatically overflow into a new ACP
+   * child process once existing shards reach this cap, exceed
+   * `shardMemoryHighWaterBytes`, or become quarantined/draining.
+   *
+   * `undefined` (the default for direct bridge embedders), `0`, or `Infinity`
+   * disables sharding and keeps the legacy single-channel model. `qwen serve`
+   * defaults this to `8`; pass `--max-sessions-per-child 0` to revert.
+   */
+  maxSessionsPerChild?: number;
+  /**
+   * Optional per-child RSS high-water mark (bytes) for single-factory session
+   * sharding. Once a live shard with at least one active session reaches this
+   * sampled RSS, fresh sessions overflow to another shard. `undefined`, `0`,
+   * or `Infinity` disables RSS-based overflow.
+   */
+  shardMemoryHighWaterBytes?: number;
   /**
    * Reverse tool channel (issue #5626, Phase 2). Looks up the
    * `sendSdkMcpMessage`-shaped sender for a client-hosted MCP server by its
@@ -603,12 +805,31 @@ export interface BridgeOptions {
    * reports itself unavailable (daemon-only).
    */
   onCreateSubSession?: CreateSubSessionHandler;
+  onQuerySubSessions?: (
+    info: { callerSessionId: string } & SubSessionQuery,
+    signal: AbortSignal,
+  ) => Promise<Record<string, unknown>>;
+  /** Resolve the destination shown in the caller's one-time approval. */
+  onResolveSubSessionWorkspace?: ResolveSubSessionWorkspaceHandler;
   /** Handles a trusted `cron_create` request to bind a durable task to the
    * caller's currently executing daemon session. */
   onCreateCurrentSessionScheduledTask?: CurrentSessionScheduledTaskCreateHandler;
+  onUpdateAutofixWatch?: (request: {
+    callerSessionId: string;
+    action: 'register' | 'disable';
+    prUrl: string;
+    task: string;
+    autonomous: boolean;
+    takeOver?: boolean;
+    assertCallerPromptActive: () => void;
+  }) => Promise<void>;
   /** Handles one child-initiated Channel delivery attempt. The bridge
    * authenticates the session and publishes the sanitized result event. */
   onChannelDelivery?: ChannelDeliveryHandler;
+  /** Resolves ancestor workflow trust from the owning daemon runtime. */
+  onWorkflowAncestorTrust?: WorkflowAncestorTrustHandler;
+  /** Live owner authorization, read immediately before forwarding a prompt. */
+  isWorkflowModeWriteAllowed?: (sessionId: string) => boolean;
 }
 
 /**
@@ -629,9 +850,13 @@ export type ClientMcpMessageSender = (
   | ((payload: unknown, context?: ClientMcpMessageContext) => Promise<unknown>)
   | undefined;
 
-/** Ceiling on a sub-session prompt arriving over `extMethod`. The child is a
+/** Ceilings on sub-session arguments arriving over `extMethod`. The child is a
  * separate process, so this trust boundary keeps its own enforcement. */
-export { MAX_SUB_SESSION_PROMPT_CHARS };
+export {
+  MAX_SUB_SESSION_DEPENDENCIES,
+  MAX_SUB_SESSION_PROMPT_CHARS,
+  MAX_SUB_SESSION_WORKSPACE_CHARS,
+};
 
 /** Ceiling on the sub-session display name. It is a label — the launcher
  * truncates it to 60 chars for display anyway. */
@@ -642,6 +867,16 @@ export const MAX_SUB_SESSION_NAME_CHARS = 200;
  * the `create_sub_session` tool requests a sub-session.
  */
 export interface CreateSubSessionInfo {
+  isolation?: 'worktree';
+  /** Stack the new worktree on another session's committed HEAD in the same
+   * workspace. Requires `isolation: 'worktree'`; excludes `baseRef`. */
+  baseSessionId?: string;
+  /** Stack the new worktree on an existing Git ref in the same workspace.
+   * Requires `isolation: 'worktree'`; excludes `baseSessionId`. */
+  baseRef?: string;
+  /** Read-only stack metadata for the session list; never orders execution.
+   * Requires `isolation: 'worktree'`; `baseSessionId` is merged in. */
+  dependsOnSessionIds?: string[];
   /** Prompt to run in the freshly-spawned sub-session. */
   prompt: string;
   /** When the request resolves: `'sent'` = as soon as the prompt is dispatched;
@@ -650,8 +885,31 @@ export interface CreateSubSessionInfo {
   completion: 'sent' | 'first-turn';
   /** Optional model service id for the sub-session (falls back to default). */
   model?: string;
+  /** Optional named group for a scheduled-task run session. */
+  groupId?: string;
   /** Optional display name for the sub-session in the session list. */
   name?: string;
+  /**
+   * Registered workspace (absolute path or id) to run the sub-session in.
+   * Absent means the caller's workspace. Never set for scheduled-task runs.
+   */
+  workspace?: string;
+  workspaceGeneration?: string;
+  /** A linked daemon to run it on; `workspace` names a workspace there. */
+  daemon?: string;
+  /** Revalidate YOLO because the calling tool skipped one-time approval. */
+  requiresYolo?: true;
+  /** Revalidate AUTO because the authorization was automatic, not human. */
+  requiresAutoMode?: true;
+  /**
+   * An existing session in `workspace` to send the prompt to.
+   * Never set for scheduled-task runs.
+   */
+  sessionId?: string;
+  /** Optional immutable creator attribution for the fresh session. */
+  sourceType?: string;
+  /** Optional source-specific identifier paired with `sourceType`. */
+  sourceId?: string;
   /**
    * The calling session's id. REQUIRED, and authenticated against the
    * connection's owned sessions before it reaches the host — it keys the
@@ -665,12 +923,18 @@ export interface CreateSubSessionInfo {
  * (the sub-session's first-turn output) is present only for `'first-turn'`. */
 export interface CreateSubSessionResult {
   sessionId: string;
+  worktreePath?: string;
+  /** Canonical workspace for the session link. */
+  workspaceCwd?: string;
   result?: string;
   stopReason?: string;
   /** Whether the parent lineage was durably written to the sub-session's
    * transcript. `false` = live-only (gone from the persisted list after a
    * daemon restart). Absent when the spawn carried no parent. */
   parentSessionPersisted?: boolean;
+  /** The task id a `sent` completion will carry, when it is not `sessionId`:
+   * one session can report several completions to the same caller. */
+  taskId?: string;
 }
 
 /** Daemon-host callback that spawns a sub-session and (for `'first-turn'`) waits
@@ -679,18 +943,29 @@ export type CreateSubSessionHandler = (
   info: CreateSubSessionInfo,
 ) => Promise<CreateSubSessionResult>;
 
+export type ResolveSubSessionWorkspaceHandler = (
+  callerSessionId: string,
+  workspace: string,
+  daemon?: string,
+) => Promise<SubSessionWorkspaceBinding>;
+
 export interface CurrentSessionScheduledTaskCreateInfo {
   callerSessionId: string;
   promptId: string;
   cron: string;
   prompt: string;
   recurring: boolean;
+  /** Shell command run at each fire outside the model (a scheduled-task gate). */
+  gate?: string;
   assertCallerPromptActive: () => void;
 }
 
 export interface CurrentSessionScheduledTaskCreateResult {
   id: string;
   cron: string;
+  /** The gate stored with the task, or null for none: echoed so the child can
+   * tell a daemon that dropped a requested gate. */
+  gate?: string | null;
 }
 
 export type CurrentSessionScheduledTaskCreateHandler = (
@@ -743,7 +1018,7 @@ export interface LiveSpeakToUserInfo {
 
 export type LiveSpeakToUserHandler = (
   info: LiveSpeakToUserInfo,
-) => Promise<void>;
+) => Promise<void | boolean>;
 
 // Canonical set — cli channel-delivery-ipc.ts and bridgeClient.ts import this;
 // sdk-typescript events.ts carries an independent copy with a cross-check test.
@@ -764,28 +1039,48 @@ export const CHANNEL_DELIVERY_ERROR_CODES: ReadonlySet<string> = new Set([
   'channel_delivery_failed',
 ]);
 
-export interface ChannelDeliveryInfo {
+export interface ChannelDeliveryTarget {
+  channelName: string;
+  type: 'user' | 'chat';
+  id: string;
+}
+
+export type ChannelDeliveryInfo = {
   sessionId: string;
   deliveryId: string;
-  source: 'prompt' | 'scheduled';
-  target: {
-    channelName: string;
-    type: 'user' | 'chat';
-    id: string;
-  };
   text: string;
   promptId?: string;
   taskId?: string;
   firedAt?: number;
-}
+} & (
+  | { source: 'prompt' | 'scheduled'; target: ChannelDeliveryTarget }
+  | {
+      source: 'scheduled';
+      targets: ChannelDeliveryTarget[];
+      taskId: string;
+      firedAt: number;
+    }
+);
 
-export type ChannelDeliveryHostResult =
+export type ChannelDeliverySingleHostResult =
   | { status: 'delivered' }
   | { status: 'skipped' }
   | {
       status: 'failed';
       code: ChannelDeliveryErrorCode;
       error: string;
+    };
+
+export type ChannelDeliveryHostResult =
+  | ChannelDeliverySingleHostResult
+  | {
+      status: 'batch';
+      results: Array<
+        ChannelDeliverySingleHostResult & {
+          deliveryId: string;
+          channelName: string;
+        }
+      >;
     };
 
 export type ChannelDeliveryHandler = (

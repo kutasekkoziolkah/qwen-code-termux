@@ -5,13 +5,13 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { hookEventSupportsMatcher } from '@qwen-code/qwen-code-core/hooks/hookPlanner.js';
 import {
   HookEventName,
   HooksConfigSource,
-  hookEventSupportsMatcher,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/hooks/types.js';
 
-vi.mock('../../../i18n/index.js', () => ({
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   t: vi.fn((key: string) => key),
 }));
 
@@ -191,9 +191,7 @@ describe('hooks constants', () => {
 
     it('should return description for PermissionDenied', () => {
       const desc = getHookShortDescription(HookEventName.PermissionDenied);
-      expect(desc).toBe(
-        'When a tool call is denied before a permission dialog is displayed',
-      );
+      expect(desc).toBe('When AUTO-mode classification denies a tool call');
     });
 
     it('should return empty string for unknown event', () => {
@@ -237,7 +235,7 @@ describe('hooks constants', () => {
       expect(desc).toContain('"prompt"');
       expect(desc).toContain('model-bound');
       expect(desc).toContain('"submitted_prompt"');
-      expect(desc).toContain('interactive TUI');
+      expect(desc).toContain('submission boundary');
     });
 
     it('should return description for PostCompact', () => {
@@ -388,7 +386,7 @@ describe('hooks constants', () => {
 
       expect(info.event).toBe(HookEventName.PermissionDenied);
       expect(info.shortDescription).toBe(
-        'When a tool call is denied before a permission dialog is displayed',
+        'When AUTO-mode classification denies a tool call',
       );
       expect(info.description).toContain('tool_use_id');
       expect(info.exitCodes).toHaveLength(2);

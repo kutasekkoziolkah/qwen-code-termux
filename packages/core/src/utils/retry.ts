@@ -13,10 +13,14 @@ import {
 } from './quotaErrorDetection.js';
 import { createDebugLogger } from './debugLogger.js';
 import { getErrorStatus } from './errors.js';
-import { isRateLimitError } from './rateLimit.js';
 import { getRetryAfterDelayMs, getRetryDelayMs } from './retryPolicy.js';
-import { classifyRetryError } from './retryErrorClassification.js';
+import {
+  classifyRetryError,
+  isRetryableUpstreamError,
+} from './retryErrorClassification.js';
 import { retryContext } from './retryContext.js';
+import { beginRetryWait } from './retry-wait.js';
+import { ResponsesHttpError } from './responses-http-error.js';
 
 const debugLogger = createDebugLogger('RETRY');
 
@@ -49,10 +53,15 @@ export interface RetryAttemptInfo {
   errorStatus?: number;
   /** Computed backoff delay that follows this failed attempt (ms). */
   delayMs: number;
+  /** Resolves the ensuing normal-mode backoff wait early, when skippable. */
+  skipDelay?: () => void;
 }
 
 export interface RetryOptions {
   maxAttempts: number;
+  singleAttempt?: boolean;
+  /** Propagated to retryContext so provider SDKs skip their own retry loops. */
+  boundedRetries?: boolean;
   initialDelayMs: number;
   maxDelayMs: number;
   shouldRetryOnError: (error: Error) => boolean;
@@ -101,7 +110,9 @@ export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
 
 /**
  * Default predicate function to determine if a retry should be attempted.
- * Retries on 429 (Too Many Requests) and 5xx server errors.
+ * Retries on 5xx server errors, on provider rate-limit codes, and on anything
+ * else the classifier calls retryable — transport failures and status-less
+ * upstream error bodies, which no HTTP status can decide.
  * @param error The error object.
  * @returns True if the error is a transient error, false otherwise.
  */
@@ -109,30 +120,29 @@ function defaultShouldRetry(
   error: Error | unknown,
   extraRetryErrorCodes?: readonly number[],
 ): boolean {
+  if (error instanceof ResponsesHttpError) {
+    return error.shouldRetry(extraRetryErrorCodes);
+  }
   const status = getErrorStatus(error);
-  // isRateLimitError already covers HTTP 429 (and 503) via RATE_LIMIT_ERROR_CODES,
-  // so an explicit `status === 429` check here would be redundant.
-  if (
-    isRateLimitError(error, extraRetryErrorCodes) ||
-    (status !== undefined && status >= 500 && status < 600)
-  ) {
+  if (status !== undefined && status >= 500 && status < 600) {
     return true;
   }
-  // Transport errors (ECONNRESET, ETIMEDOUT, etc.) carry no HTTP status and
-  // would otherwise fall through every predicate above.
-  return (
-    classifyRetryError(error, { extraRetryErrorCodes }).kind === 'transport'
-  );
+  // HTTP 429/503 and the provider rate-limit codes reach the retry through the
+  // shared verdict, whose classification already returns 'retryable' for them;
+  // the verdict's separate rate-limit term matters only where a higher branch
+  // classified the error fail-fast, and its doc names that case. Sharing the
+  // verdict with LlmChat's inline stream predicate is what keeps a change to
+  // the status-less policy from landing on one path and not the other.
+  return isRetryableUpstreamError(error, extraRetryErrorCodes);
 }
 
 /**
  * Statuses that may carry a provider-directed `Retry-After` header. 429 (Too
- * Many Requests) and 503 (Service Unavailable) both commonly include it per
- * RFC 7231, and the stream-side path already honors both — the HTTP path stays
- * consistent by parsing Retry-After for the same set.
+ * Many Requests), 503 (Service Unavailable), and 529 (Overloaded) all commonly
+ * include it — the HTTP path parses `Retry-After` consistently across all three.
  */
 function hasRetryAfterStatus(status?: number): boolean {
-  return status === 429 || status === 503;
+  return status === 429 || status === 503 || status === 529;
 }
 
 /**
@@ -162,32 +172,53 @@ export function isUnattendedMode(): boolean {
  * @param signal Optional signal used to abort the delay.
  * @returns A promise that resolves after the delay.
  */
-export function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      return reject(new Error('Retry aborted by signal'));
-    }
-    const cleanup = () => {
-      signal?.removeEventListener('abort', onAbort);
-    };
-    function onAbort() {
-      clearTimeout(timeout);
-      cleanup();
-      reject(new Error('Retry aborted by signal'));
-    }
+function createSkippableDelay(
+  ms: number,
+  signal?: AbortSignal,
+): { promise: Promise<void>; skip: () => void } {
+  let resolveDelay!: () => void;
+  let rejectDelay!: (error: Error) => void;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
 
-    const timeout = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
+  const cleanup = () => {
+    if (timeout !== undefined) clearTimeout(timeout);
+    signal?.removeEventListener('abort', onAbort);
+  };
+  const resolveOnce = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    resolveDelay();
+  };
+  function onAbort() {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    rejectDelay(new Error('Retry aborted by signal'));
+  }
+
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveDelay = resolve;
+    rejectDelay = reject;
+    if (signal?.aborted) {
+      settled = true;
+      reject(new Error('Retry aborted by signal'));
+      return;
+    }
+    timeout = setTimeout(resolveOnce, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
     // Re-check after listener registration to close the TOCTOU race window.
     if (signal?.aborted) {
-      clearTimeout(timeout);
-      cleanup();
-      reject(new Error('Retry aborted by signal'));
+      onAbort();
     }
   });
+
+  return { promise, skip: resolveOnce };
+}
+
+export function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return createSkippableDelay(ms, signal).promise;
 }
 
 /**
@@ -226,6 +257,24 @@ async function sleepWithHeartbeat(
 }
 
 /**
+ * Runs one retry-owned backoff sleep as a single announced retry wait, so the
+ * request's owner can tell a scheduled backoff from a hung request.
+ */
+async function observedDelay(
+  delayMs: number,
+  sleep: () => Promise<void>,
+): Promise<number> {
+  const endWait = beginRetryWait(delayMs);
+  const startedAt = Date.now();
+  try {
+    await sleep();
+  } finally {
+    endWait();
+  }
+  return Date.now() - startedAt;
+}
+
+/**
  * Retries a function with exponential backoff and jitter.
  * Supports persistent retry mode for unattended/CI environments where transient
  * capacity errors (429/529) should be retried indefinitely rather than failing.
@@ -247,7 +296,9 @@ export async function retryWithBackoff<T>(
     : {};
 
   const {
-    maxAttempts,
+    maxAttempts: configuredMaxAttempts,
+    singleAttempt,
+    boundedRetries,
     initialDelayMs,
     maxDelayMs,
     authType,
@@ -268,7 +319,8 @@ export async function retryWithBackoff<T>(
   const hasCustomShouldRetryOnError =
     typeof options?.shouldRetryOnError === 'function';
 
-  const persistent = persistentMode ?? false;
+  const maxAttempts = singleAttempt ? 1 : configuredMaxAttempts;
+  const persistent = !singleAttempt && (persistentMode ?? false);
   const maxBackoff = persistentMaxBackoffMs ?? PERSISTENT_MAX_BACKOFF_MS;
   const capMs = persistentCapMs ?? PERSISTENT_CAP_MS;
   const heartbeatInterval = heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
@@ -298,11 +350,18 @@ export async function retryWithBackoff<T>(
     const requestSetupMs = Date.now() - requestEntryTime;
     try {
       const result = await retryContext.run(
-        { attempt: iterationCount, retryTotalDelayMs, requestSetupMs },
+        {
+          attempt: iterationCount,
+          retryTotalDelayMs,
+          requestSetupMs,
+          ...(singleAttempt && { singleAttempt }),
+          ...(boundedRetries && { boundedRetries }),
+        },
         () => fn(),
       );
 
       if (
+        !singleAttempt &&
         shouldRetryOnContent &&
         shouldRetryOnContent(result as GenerateContentResponse)
       ) {
@@ -320,13 +379,14 @@ export async function retryWithBackoff<T>(
           `Attempt ${iterationCount}: response rejected by content check. ` +
             `Retrying with backoff in ${Math.ceil(delayMs / 1000)}s...`,
         );
-        await delay(delayMs, signal);
+        retryTotalDelayMs += await observedDelay(delayMs, () =>
+          delay(delayMs, signal),
+        );
         // Note: this inflates retryTotalDelayMs beyond what onRetry/ApiRetryEvent
         // reports — content-retry delays are invisible in the api_retry telemetry
         // channel (onRetry only fires from the catch-block error path). The LLM
         // span's retry_total_delay_ms attribute includes ALL delays (content +
         // error), which is the accurate "total time the user waited in backoff."
-        retryTotalDelayMs += delayMs;
         currentDelay = Math.min(maxDelayMs, currentDelay * 2);
         continue;
       }
@@ -335,14 +395,16 @@ export async function retryWithBackoff<T>(
     } catch (error) {
       const errorStatus = getErrorStatus(error);
 
-      // Classification drives logging plus one control decision: a 'fail-fast'
+      // Classification drives logging plus three control decisions in this
+      // function: an 'abort' kind rethrows immediately below; a 'fail-fast'
       // verdict keeps a permanent error out of the unbounded persistent loop
-      // (see shouldPersist below). Normal retry control still follows
-      // shouldRetryOnError and the persistent policy. Computed before the Qwen
-      // quota fast-fail so the original error (status, request id, provider
-      // body) is always classified and logged, even when we replace it with a
-      // guidance message.
-      const retryDiagnostics = classifyRetryError(error, {
+      // (see shouldPersist below); and a 'retryable' verdict decides the retry
+      // itself wherever defaultShouldRetry is the operative shouldRetryOnError
+      // — which it is unless the caller supplied its own. Computed before the
+      // Qwen quota fast-fail so the original error (status, request id,
+      // provider body) is always classified and logged, even when we replace it
+      // with a guidance message.
+      const fullClassification = classifyRetryError(error, {
         authType,
         extraRetryErrorCodes,
       });
@@ -350,7 +412,7 @@ export async function retryWithBackoff<T>(
       // Cancellation is authoritative: once the caller aborts (or the call
       // throws an abort/cancel error), never schedule another attempt,
       // regardless of a permissive shouldRetryOnError predicate.
-      if (retryDiagnostics.kind === 'abort') {
+      if (fullClassification.kind === 'abort') {
         throw error;
       }
 
@@ -358,7 +420,7 @@ export async function retryWithBackoff<T>(
       if (authType === AuthType.QWEN_OAUTH && isQwenQuotaExceededError(error)) {
         debugLogger.error(
           'Qwen OAuth quota exceeded, fast-failing',
-          retryDiagnostics,
+          fullClassification,
           error,
         );
         throw new Error(
@@ -368,6 +430,7 @@ export async function retryWithBackoff<T>(
             `  - Fireworks AI:  https://docs.fireworks.ai/api-reference/introduction\n` +
             `  - ModelStudio:   https://help.aliyun.com/zh/model-studio/coding-plan\n\n` +
             `After setting up your API key, run /auth to configure your provider.`,
+          { cause: error },
         );
       }
 
@@ -380,12 +443,12 @@ export async function retryWithBackoff<T>(
       if (isQuotaExhaustedError(error)) {
         debugLogger.error(
           'Quota exhausted, fast-failing',
-          retryDiagnostics,
+          fullClassification,
           error,
         );
         // Intentionally throws a plain Error with no `.status`: a 429 status
         // would make isRateLimitError() return true and re-trigger the
-        // stream-side rate-limit retry loop in geminiChat.ts (up to 10 retries
+        // stream-side rate-limit retry loop in llm-chat.ts (up to 10 retries
         // at 1-5 min delays), reintroducing the silent hang this fast-fail
         // eliminates. This also skips model fallback — quota exhaustion is
         // provider-scoped and temporary, so the user should retry after the
@@ -408,7 +471,7 @@ export async function retryWithBackoff<T>(
       // Excluding them here falls back to the normal, maxAttempts-bounded retry
       // path so the request still gets a few attempts but is guaranteed to
       // terminate.
-      const isFailFast = retryDiagnostics.diagnosis === 'fail-fast';
+      const isFailFast = fullClassification.diagnosis === 'fail-fast';
       const shouldPersist =
         persistent && isTransient && callerAllowsRetry && !isFailFast;
 
@@ -425,9 +488,11 @@ export async function retryWithBackoff<T>(
       if (shouldPersist) {
         persistentAttempt++;
 
-        const retryAfterMs = hasRetryAfterStatus(errorStatus)
-          ? getRetryAfterDelayMs(error)
-          : null;
+        const retryAfterMs =
+          hasRetryAfterStatus(errorStatus) ||
+          error instanceof ResponsesHttpError
+            ? getRetryAfterDelayMs(error)
+            : null;
 
         if (retryAfterMs !== null && retryAfterMs > 0) {
           // Retry-After is a server-specified wait — respect it, only cap at
@@ -447,7 +512,7 @@ export async function retryWithBackoff<T>(
         debugLogger.warn(
           `[Persistent] Attempt ${reportedAttempt} failed with status ${errorStatus ?? 'unknown'}. ` +
             `Retrying in ${Math.ceil(delayMs / 1000)}s...`,
-          retryDiagnostics,
+          fullClassification,
           error,
         );
 
@@ -473,14 +538,15 @@ export async function retryWithBackoff<T>(
         }
 
         // Heartbeat sleep — chunked to keep CI alive
-        await sleepWithHeartbeat(delayMs, {
-          attempt: reportedAttempt,
-          error,
-          heartbeatInterval,
-          heartbeatFn,
-          signal,
-        });
-        retryTotalDelayMs += delayMs;
+        retryTotalDelayMs += await observedDelay(delayMs, () =>
+          sleepWithHeartbeat(delayMs, {
+            attempt: reportedAttempt,
+            error,
+            heartbeatInterval,
+            heartbeatFn,
+            signal,
+          }),
+        );
 
         // Clamp attempt so the while-loop never exits
         if (attempt >= maxAttempts) {
@@ -488,9 +554,11 @@ export async function retryWithBackoff<T>(
         }
       } else {
         // Normal retry path.
-        const retryAfterMs = hasRetryAfterStatus(errorStatus)
-          ? getRetryAfterDelayMs(error)
-          : null;
+        const retryAfterMs =
+          hasRetryAfterStatus(errorStatus) ||
+          error instanceof ResponsesHttpError
+            ? getRetryAfterDelayMs(error)
+            : null;
 
         let actualDelayMs: number;
         if (retryAfterMs !== null && retryAfterMs > 0) {
@@ -502,7 +570,7 @@ export async function retryWithBackoff<T>(
           currentDelay = initialDelayMs;
           logRetryAtStatusLevel(
             `Attempt ${attempt} failed with status ${errorStatus ?? 'unknown'}. Retrying after explicit delay of ${retryAfterMs}ms...`,
-            retryDiagnostics,
+            fullClassification,
             error,
             errorStatus,
           );
@@ -519,11 +587,16 @@ export async function retryWithBackoff<T>(
           logRetryAttempt(
             attempt,
             error,
-            retryDiagnostics,
+            fullClassification,
             errorStatus,
             actualDelayMs,
           );
         }
+
+        const { promise: waitPromise, skip: skipDelay } = createSkippableDelay(
+          actualDelayMs,
+          signal,
+        );
 
         // Phase 4b — fire onRetry telemetry callback BEFORE sleep. Guard
         // with signal?.aborted to avoid phantom events when abort fires
@@ -536,6 +609,7 @@ export async function retryWithBackoff<T>(
               error,
               errorStatus,
               delayMs: actualDelayMs,
+              skipDelay,
             });
           } catch (cbError) {
             debugLogger.warn(
@@ -546,8 +620,10 @@ export async function retryWithBackoff<T>(
 
         // Abort-aware: a cancelled request must not stay parked for the full
         // delay (including a provider-directed Retry-After wait).
-        await delay(actualDelayMs, signal);
-        retryTotalDelayMs += actualDelayMs;
+        retryTotalDelayMs += await observedDelay(
+          actualDelayMs,
+          () => waitPromise,
+        );
       }
     }
   }
@@ -572,7 +648,7 @@ export async function retryWithBackoff<T>(
 function logRetryAttempt(
   attempt: number,
   error: unknown,
-  retryDiagnostics: ReturnType<typeof classifyRetryError>,
+  fullClassification: ReturnType<typeof classifyRetryError>,
   errorStatus?: number,
   delayMs?: number,
 ): void {
@@ -584,7 +660,7 @@ function logRetryAttempt(
     ? `Attempt ${attempt} failed with status ${errorStatus}. ${backoff}`
     : `Attempt ${attempt} failed. ${backoff}`;
 
-  logRetryAtStatusLevel(message, retryDiagnostics, error, errorStatus);
+  logRetryAtStatusLevel(message, fullClassification, error, errorStatus);
 }
 
 /**
@@ -594,13 +670,13 @@ function logRetryAttempt(
  */
 function logRetryAtStatusLevel(
   message: string,
-  retryDiagnostics: ReturnType<typeof classifyRetryError>,
+  fullClassification: ReturnType<typeof classifyRetryError>,
   error: unknown,
   errorStatus?: number,
 ): void {
   if (errorStatus !== undefined && errorStatus >= 500 && errorStatus < 600) {
-    debugLogger.error(message, retryDiagnostics, error);
+    debugLogger.error(message, fullClassification, error);
   } else {
-    debugLogger.warn(message, retryDiagnostics, error);
+    debugLogger.warn(message, fullClassification, error);
   }
 }

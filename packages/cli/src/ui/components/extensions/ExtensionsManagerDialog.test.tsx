@@ -3,9 +3,10 @@
  * Copyright 2025 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { render } from 'ink-testing-library';
-import { render as inkRender } from 'ink';
+import { Box, render as inkRender } from 'ink';
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { waitFor } from '@testing-library/react';
@@ -15,7 +16,8 @@ import { UIStateContext } from '../../contexts/UIStateContext.js';
 import { KeypressProvider } from '../../contexts/KeypressContext.js';
 import { SettingsContext } from '../../contexts/SettingsContext.js';
 import { ShellFocusContext } from '../../contexts/ShellFocusContext.js';
-import { LoadedSettings } from '../../../config/settings.js';
+import { DialogSizeProvider } from '../../contexts/DialogSizeContext.js';
+import { LoadedSettings } from '@qwen-code/settings/config/settings.js';
 import type { UIState } from '../../contexts/UIStateContext.js';
 import type {
   Config,
@@ -23,14 +25,19 @@ import type {
   DiscoveredPlugin,
   ExtensionSource,
 } from '@qwen-code/qwen-code-core';
-import { mcpServerRequiresOAuth } from '@qwen-code/qwen-code-core';
-import type { ExtensionUpdateState } from '../../state/extensions.js';
+import { mcpServerRequiresOAuth } from '@qwen-code/qwen-code-core/tools/mcp-client.js';
+import {
+  ExtensionUpdateState,
+  type ExtensionUpdateAction,
+} from '../../state/extensions.js';
 
 // The Installed tab reads real user/workspace settings from disk when MCP
 // servers exist; stub loadSettings to keep these tests hermetic.
-vi.mock('../../../config/settings.js', async (importOriginal) => {
+vi.mock('@qwen-code/settings/config/settings.js', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('../../../config/settings.js')>();
+    await importOriginal<
+      typeof import('@qwen-code/settings/config/settings.js')
+    >();
   return {
     ...actual,
     loadSettings: vi.fn(() => ({
@@ -108,7 +115,17 @@ const createConfig = (
 
 const createUIState = (
   extensionsUpdateState = new Map<string, ExtensionUpdateState>(),
-): UIState => ({ extensionsUpdateState }) as unknown as UIState;
+  dispatchExtensionStateUpdate: (
+    action: ExtensionUpdateAction,
+  ) => void = vi.fn(),
+): UIState =>
+  ({
+    extensionsUpdateState,
+    // The dialog reaches the app's update-state reducer through the command
+    // context it already gets on the UI state (the same route ExtensionsList
+    // uses to read the config).
+    commandContext: { ui: { dispatchExtensionStateUpdate } },
+  }) as unknown as UIState;
 
 const mockSettings = new LoadedSettings(
   { path: '', settings: {}, originalSettings: {} },
@@ -125,6 +142,7 @@ const renderDialog = (
     onClose?: () => void;
     initialTab?: (typeof EXTENSIONS_TABS)[keyof typeof EXTENSIONS_TABS];
     uiState?: UIState;
+    bounds?: { columns: number; rows: number };
   } = {},
 ) =>
   render(
@@ -132,11 +150,20 @@ const renderDialog = (
       <ShellFocusContext.Provider value={true}>
         <UIStateContext.Provider value={opts.uiState ?? createUIState()}>
           <KeypressProvider kittyProtocolEnabled={false}>
-            <ExtensionsManagerDialog
-              onClose={opts.onClose ?? vi.fn()}
-              config={config}
-              initialTab={opts.initialTab}
-            />
+            <DialogSizeProvider value={opts.bounds ?? null}>
+              <Box
+                flexDirection="column"
+                width={opts.bounds?.columns}
+                maxHeight={opts.bounds?.rows}
+                overflow={opts.bounds ? 'hidden' : undefined}
+              >
+                <ExtensionsManagerDialog
+                  onClose={opts.onClose ?? vi.fn()}
+                  config={config}
+                  initialTab={opts.initialTab}
+                />
+              </Box>
+            </DialogSizeProvider>
           </KeypressProvider>
         </UIStateContext.Provider>
       </ShellFocusContext.Provider>
@@ -212,6 +239,47 @@ describe('ExtensionsManagerDialog (tabbed)', () => {
     expect(frame).toContain('Installed');
     expect(frame).toContain('Sources');
   });
+
+  it.each([16, 20])(
+    'R2-1 keeps selection and a wrapped status inside %i clipped rows',
+    async (rows) => {
+      const status = '错误：插件权限配置无效，请检查工作区设置。'.repeat(4);
+      const manager = createManager({
+        extensions: Array.from({ length: 24 }, (_, index) =>
+          mockExtension(`entry-${String(index).padStart(2, '0')}`),
+        ),
+      });
+      manager.disableExtension.mockRejectedValueOnce(new Error(status));
+      const { stdin, lastFrame, unmount } = renderDialog(
+        createConfig(manager),
+        {
+          bounds: { columns: 70, rows },
+        },
+      );
+      await waitFor(() => expect(lastFrame()).toContain('entry-00'));
+      for (let index = 0; index < 16; index++) {
+        stdin.write('\x1b[B');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await waitFor(() => expect(lastFrame()).toMatch(/●.*entry-16/));
+      const frame = stripAnsi(lastFrame() ?? '');
+      expect(frame.split('\n').length).toBeLessThanOrEqual(rows);
+      expect(frame).toMatch(/●.*entry-16/);
+      expect(frame).toContain('↑↓ navigate');
+      stdin.write(' ');
+      await waitFor(() => expect(manager.disableExtension).toHaveBeenCalled());
+      await waitFor(() => expect(lastFrame()).toContain('错误：插件权限'));
+      await waitFor(() => expect(lastFrame()).toMatch(/●.*entry-16/));
+      const errorFrame = stripAnsi(lastFrame() ?? '');
+      expect(errorFrame.split('\n').length).toBeLessThanOrEqual(rows);
+      expect(errorFrame).toMatch(/●.*entry-16/);
+      expect(errorFrame.replace(/[│\s]/g, '')).toContain(
+        status.replace(/\s/g, ''),
+      );
+      expect(errorFrame).toContain('↑↓ navigate');
+      unmount();
+    },
+  );
 
   it('caps its width on a wide terminal so the status column is not clipped', async () => {
     // Regression: the dialog computed boxWidth = columns - 4 with no cap, while
@@ -859,5 +927,55 @@ describe('ExtensionsManagerDialog (tabbed)', () => {
     // The tab content is hidden while the prompt is shown, but the dialog
     // (and its tab state) stays mounted.
     expect(lastFrame()).not.toContain('Discover extensions');
+  });
+
+  it('adopts the state a successful update settled on into the app-level map', async () => {
+    const manager = createManager({ extensions: [mockExtension('alpha')] });
+    manager.updateExtension = vi.fn(
+      async (
+        ext: Extension,
+        _state: ExtensionUpdateState,
+        callback: (name: string, state: ExtensionUpdateState) => void,
+      ) => {
+        callback(ext.name, ExtensionUpdateState.UPDATING);
+        callback(ext.name, ExtensionUpdateState.UPDATED);
+        return {
+          name: ext.name,
+          originalVersion: '1.0.0',
+          updatedVersion: '1.0.1',
+        };
+      },
+    );
+    const dispatchExtensionStateUpdate = vi.fn();
+    const { stdin, lastFrame } = renderDialog(createConfig(manager), {
+      uiState: createUIState(
+        new Map([['alpha', ExtensionUpdateState.UPDATE_AVAILABLE]]),
+        dispatchExtensionStateUpdate,
+      ),
+    });
+
+    await waitFor(() => {
+      expect(lastFrame()).toContain('alpha');
+    });
+    stdin.write('\r'); // Enter -> plugin detail
+    await waitFor(() => {
+      expect(lastFrame()).toContain('Update Now');
+    });
+    // Disable, Add to Favorites, Change scope, Mark for Update, Update Now.
+    for (let i = 0; i < 4; i++) {
+      stdin.write('\x1B[B');
+    }
+    stdin.write('\r');
+
+    await waitFor(() => {
+      expect(dispatchExtensionStateUpdate).toHaveBeenCalledWith({
+        type: 'SET_STATE',
+        payload: { name: 'alpha', state: ExtensionUpdateState.UPDATED },
+      });
+    });
+    // The extension is current again, so the menu stops offering the update.
+    await waitFor(() => {
+      expect(lastFrame()).not.toContain('Update Now');
+    });
   });
 });

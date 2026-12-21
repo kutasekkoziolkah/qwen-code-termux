@@ -230,6 +230,10 @@ export class Storage {
     return path.join(Storage.getRuntimeBaseDir(), TMP_DIR_NAME);
   }
 
+  static getProjectsDir(): string {
+    return path.join(Storage.getRuntimeBaseDir(), PROJECT_DIR_NAME);
+  }
+
   static getGlobalDebugDir(): string {
     return path.join(Storage.getRuntimeBaseDir(), DEBUG_DIR_NAME);
   }
@@ -694,6 +698,19 @@ export class Storage {
    */
   getGeneratedWorkflowsDir(): string {
     return path.join(this.getWorkflowRunsDir(), 'generated');
+  }
+
+  /**
+   * Where an inline `Workflow({script})` run persists its script:
+   * `<generated>/inline/<runId>.js`. Inside the generated root because that
+   * root is already a trusted `{scriptPath}` source and is never resolvable
+   * by name, so the persisted copy is re-runnable (and editable before a
+   * resume) without entering the user's command namespace. The `inline/`
+   * subdirectory keeps model-authored scripts apart from the one-run scripts
+   * other tooling emits into the same root.
+   */
+  getInlineWorkflowScriptPath(runId: string): string {
+    return path.join(this.getGeneratedWorkflowsDir(), 'inline', `${runId}.js`);
   }
 
   /**

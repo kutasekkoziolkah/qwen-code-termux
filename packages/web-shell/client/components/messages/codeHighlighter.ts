@@ -9,12 +9,32 @@ import {
   type BundledLanguage,
   type Highlighter,
 } from 'shiki';
+import {
+  presets,
+  resolvePreset,
+  type WebShellPresetId,
+} from '../../themes/presets';
 
 // A single, lazily-created highlighter shared by all code blocks. It uses
 // Shiki's default Oniguruma (WASM) engine — the same engine `main` highlights
 // with — and loads languages on demand, so each language/grammar is fetched at
 // most once. (The JS regex engine was ~12–19x slower and is not used.)
 const THEMES = ['github-light-default', 'github-dark-default'];
+
+/** Graphite syntax palette shared by transcript code and the diff viewer. */
+export const SYNTAX_COLOR_REPLACEMENTS: Record<
+  string,
+  Record<string, string>
+> = {
+  'github-light-default': {
+    '#cf222e': '#6545a5',
+    '#8250df': '#315cb8',
+    '#0a3069': '#23734d',
+    '#0550ae': '#285682',
+    '#6e7781': '#5d6978',
+    '#1f2328': '#303844',
+  },
+};
 
 let highlighterPromise: Promise<Highlighter> | null = null;
 let highlighterInstance: Highlighter | null = null;
@@ -31,8 +51,16 @@ const failedLanguages = new Set<string>();
 export const SHIKI_CACHE_MAX = 128;
 const shikiCache = new Map<string, string>();
 
-function cacheKey(code: string, lang: string, theme: string): string {
-  return `${lang}\0${theme}\0${code}`;
+function cacheKey(
+  code: string,
+  lang: string,
+  theme: string,
+  presetId?: WebShellPresetId,
+): string {
+  const id =
+    presetId ??
+    resolvePreset(theme === 'github-light-default' ? 'light' : 'dark');
+  return `${lang}\0${theme}\0${id}\0${code}`;
 }
 
 function setCache(key: string, html: string): void {
@@ -48,8 +76,9 @@ export function getCachedHtml(
   code: string,
   lang: string,
   theme: string,
+  presetId?: WebShellPresetId,
 ): string | null {
-  return shikiCache.get(cacheKey(code, lang, theme)) ?? null;
+  return shikiCache.get(cacheKey(code, lang, theme, presetId)) ?? null;
 }
 
 function getHighlighter(): Promise<Highlighter> {
@@ -138,11 +167,19 @@ export function highlightToHtmlSync(
   lang: string,
   theme: string,
   persist = true,
+  presetId?: WebShellPresetId,
 ): string | null {
   if (highlighterInstance && loadedLanguages.has(lang)) {
     try {
-      const html = highlighterInstance.codeToHtml(code, { lang, theme });
-      if (persist) setCache(cacheKey(code, lang, theme), html);
+      const html = highlighterInstance.codeToHtml(code, {
+        lang,
+        theme,
+        colorReplacements:
+          !presetId || presets[presetId].syntax === 'graphite'
+            ? SYNTAX_COLOR_REPLACEMENTS
+            : undefined,
+      });
+      if (persist) setCache(cacheKey(code, lang, theme, presetId), html);
       return html;
     } catch (err) {
       // Fall back to the async path rather than crashing the render tree, and
@@ -162,4 +199,40 @@ export function __resetForTesting(): void {
   pendingLanguages.clear();
   failedLanguages.clear();
   shikiCache.clear();
+}
+
+export interface CodeHighlightRequest {
+  code: string;
+  language: string;
+  theme: 'light' | 'dark';
+  presetId?: WebShellPresetId;
+}
+
+/** Uses the same engine and cache as transcript code blocks. Null means plain text. */
+export async function highlightCode({
+  code,
+  language,
+  theme,
+  presetId,
+}: CodeHighlightRequest): Promise<string | null> {
+  const lang = language.trim().toLowerCase();
+  if (
+    !lang ||
+    lang === 'text' ||
+    lang === 'plaintext' ||
+    isTooLargeToHighlight(code)
+  ) {
+    return null;
+  }
+  const shikiTheme =
+    theme === 'dark' ? 'github-dark-default' : 'github-light-default';
+  const id = resolvePreset(theme, presetId);
+  const cached = getCachedHtml(code, lang, shikiTheme, id);
+  if (cached !== null) return cached;
+  try {
+    await getCodeHighlighter(lang);
+    return highlightToHtmlSync(code, lang, shikiTheme, true, id);
+  } catch {
+    return null;
+  }
 }

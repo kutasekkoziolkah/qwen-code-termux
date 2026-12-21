@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { useWorkspace } from '@qwen-code/webui/daemon-react-sdk';
+import { useWorkspace } from '@qwen-code/web-shell/daemon-react-sdk';
 import type {
   DaemonDiffHunk,
   DaemonWorkspaceGitDiff,
@@ -13,10 +13,12 @@ import type {
 } from '@qwen-code/sdk/daemon';
 import type { BundledLanguage, ThemedToken } from 'shiki';
 import { useI18n } from '../../i18n';
-import { useTheme, WebShellThemeId } from '../../themeContext';
+import { useTheme, usePresetId, WebShellThemeId } from '../../themeContext';
+import { presets, type WebShellPresetId } from '../../themes/presets';
 import {
   getCodeHighlighter,
   isTooLargeToHighlight,
+  SYNTAX_COLOR_REPLACEMENTS,
 } from '../messages/codeHighlighter';
 import { resolveFenceLanguage } from '../messages/Markdown';
 import { languageForPath } from '../messages/ToolGroup';
@@ -56,7 +58,12 @@ async function buildRows(
   hunks: DaemonDiffHunk[],
   path: string,
   theme: string,
+  presetId: WebShellPresetId,
 ): Promise<DiffRow[]> {
+  const colorReplacements =
+    presets[presetId].syntax === 'graphite'
+      ? SYNTAX_COLOR_REPLACEMENTS
+      : undefined;
   const { resolvedLang } = resolveFenceLanguage(languageForPath(path));
   let highlighter: Awaited<ReturnType<typeof getCodeHighlighter>> | null = null;
   if (resolvedLang !== 'text') {
@@ -93,14 +100,22 @@ async function buildRows(
       // when the other side exceeds the size cap.
       if (!isTooLargeToHighlight(newCode)) {
         try {
-          newTokens = highlighter.codeToTokens(newCode, { lang, theme }).tokens;
+          newTokens = highlighter.codeToTokens(newCode, {
+            lang,
+            theme,
+            colorReplacements,
+          }).tokens;
         } catch {
           newTokens = null;
         }
       }
       if (!isTooLargeToHighlight(oldCode)) {
         try {
-          oldTokens = highlighter.codeToTokens(oldCode, { lang, theme }).tokens;
+          oldTokens = highlighter.codeToTokens(oldCode, {
+            lang,
+            theme,
+            colorReplacements,
+          }).tokens;
         } catch {
           oldTokens = null;
         }
@@ -174,6 +189,7 @@ function DiffHunks({ hunks, path }: { hunks: DaemonDiffHunk[]; path: string }) {
   const { t } = useI18n();
   const theme = useTheme();
   const shikiTheme = shikiThemeFor(theme);
+  const presetId = usePresetId();
   const [rows, setRows] = useState<DiffRow[] | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -181,7 +197,7 @@ function DiffHunks({ hunks, path }: { hunks: DaemonDiffHunk[]; path: string }) {
     let cancelled = false;
     setRows(null);
     setFailed(false);
-    buildRows(hunks, path, shikiTheme)
+    buildRows(hunks, path, shikiTheme, presetId)
       .then((built) => {
         if (!cancelled) setRows(built);
       })
@@ -195,7 +211,7 @@ function DiffHunks({ hunks, path }: { hunks: DaemonDiffHunk[]; path: string }) {
     return () => {
       cancelled = true;
     };
-  }, [hunks, path, shikiTheme]);
+  }, [hunks, path, shikiTheme, presetId]);
 
   if (failed) {
     return (
@@ -237,10 +253,12 @@ function DiffHunks({ hunks, path }: { hunks: DaemonDiffHunk[]; path: string }) {
 function DiffFileRow({
   workspaceCwd,
   gitCwd,
+  gitSessionId,
   file,
 }: {
   workspaceCwd: string;
   gitCwd?: string;
+  gitSessionId?: string;
   file: DaemonWorkspaceGitDiffFile;
 }) {
   const { t } = useI18n();
@@ -273,7 +291,7 @@ function DiffFileRow({
         .workspaceByCwd(workspaceCwd)
         // Pass the pre-rename path so a renamed file diffs old→new (rename
         // detection) instead of showing the new path as fully added.
-        .workspaceGitDiffFile(file.path, file.oldPath, gitCwd)
+        .workspaceGitDiffFile(file.path, file.oldPath, gitCwd, gitSessionId)
         .then((result) => {
           if (cancelledRef.current) return;
           setHunks(result.hunks);
@@ -362,10 +380,12 @@ function DiffFileRow({
 export function GitDiffContent({
   workspaceCwd,
   gitCwd,
+  gitSessionId,
   onSubtitleChange,
 }: {
   workspaceCwd: string;
   gitCwd?: string;
+  gitSessionId?: string;
   onSubtitleChange?: (subtitle: string | undefined) => void;
 }) {
   const { t } = useI18n();
@@ -380,7 +400,7 @@ export function GitDiffContent({
     setError(false);
     client
       .workspaceByCwd(workspaceCwd)
-      .workspaceGitDiff(gitCwd)
+      .workspaceGitDiff(gitCwd, gitSessionId)
       .then((result) => {
         if (!cancelled) setDiff(result);
       })
@@ -393,7 +413,7 @@ export function GitDiffContent({
     return () => {
       cancelled = true;
     };
-  }, [client, workspaceCwd, gitCwd]);
+  }, [client, workspaceCwd, gitCwd, gitSessionId]);
 
   const subtitle =
     diff && diff.available
@@ -428,6 +448,7 @@ export function GitDiffContent({
             key={`${workspaceCwd}:${gitCwd ?? ''}:${file.path}`}
             workspaceCwd={workspaceCwd}
             gitCwd={gitCwd}
+            gitSessionId={gitSessionId}
             file={file}
           />
         ))}

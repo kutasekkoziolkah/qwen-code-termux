@@ -10,13 +10,15 @@ import type {
   SessionMetrics,
   AgentResultDisplay,
 } from '@qwen-code/qwen-code-core';
+import { OutputFormat } from '@qwen-code/qwen-code-core/output/types.js';
 import {
-  ToolErrorType,
   MCPServerStatus,
   getMCPServerStatus,
-  OutputFormat,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/mcp-status.js';
+import { ToolErrorType } from '@qwen-code/qwen-code-core/utils/tool-error-type.js';
 import type { Part } from '@google/genai';
+import { createMinimalSettings } from '../config/settings.js';
+import { getAvailableCommands } from '../nonInteractiveCliCommands.js';
 import type { CLIUserMessage, PermissionMode } from './types.js';
 import type { JsonOutputAdapterInterface } from './io/BaseJsonOutputAdapter.js';
 import {
@@ -76,14 +78,19 @@ vi.mock('../ui/utils/computeStats.js', () => ({
   }),
 }));
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    getMCPServerStatus: vi.fn(),
-  };
-});
+vi.mock(
+  '@qwen-code/qwen-code-core/tools/mcp-status.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/tools/mcp-status.js')
+      >();
+    return {
+      ...actual,
+      getMCPServerStatus: vi.fn(),
+    };
+  },
+);
 
 describe('extractPartsFromUserMessage', () => {
   it('should return null for undefined message', () => {
@@ -368,6 +375,7 @@ describe('computeUsageFromMetrics', () => {
 
 describe('buildSystemMessage', () => {
   let mockConfig: Config;
+  const settings = createMinimalSettings();
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -394,8 +402,17 @@ describe('buildSystemMessage', () => {
       mockConfig,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
+    expect(getAvailableCommands).toHaveBeenCalledWith(
+      mockConfig,
+      expect.any(AbortSignal),
+      'non_interactive',
+      settings,
+      undefined,
+      undefined,
+    );
     expect(result).toEqual({
       type: 'system',
       subtype: 'init',
@@ -425,6 +442,7 @@ describe('buildSystemMessage', () => {
       config,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
     expect(result.tools).toEqual([]);
@@ -440,6 +458,7 @@ describe('buildSystemMessage', () => {
       config,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
     expect(result.mcp_servers).toEqual([]);
@@ -455,6 +474,7 @@ describe('buildSystemMessage', () => {
       config,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
     expect(result.qwen_code_version).toBe('unknown');
@@ -465,6 +485,7 @@ describe('buildSystemMessage', () => {
       mockConfig,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
     // Should include: 'commit' (prompt), 'compress', 'init', 'summary' (local+ACP)
@@ -482,6 +503,7 @@ describe('buildSystemMessage', () => {
       mockConfig,
       'test-session-id',
       'auto' as PermissionMode,
+      settings,
     );
 
     // 'help' (local-jsx) and 'memory' (local without ACP) should be excluded

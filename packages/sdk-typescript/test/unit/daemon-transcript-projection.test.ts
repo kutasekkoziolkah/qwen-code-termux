@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  createStreamingChatRecordProjector,
   projectChatRecordsToDaemonTranscript,
+  projectChatRecordsToDaemonTranscriptAsync,
   TranscriptProjectionInputError,
 } from '../../src/daemon/transcript.js';
 
@@ -27,6 +29,56 @@ function record(
 }
 
 describe('projectChatRecordsToDaemonTranscript', () => {
+  it('restores explicit cancellation timing from the persisted turn result', () => {
+    const projection = projectChatRecordsToDaemonTranscript([
+      record('user-1', null),
+      record('cancel-1', 'user-1', {
+        type: 'system',
+        subtype: 'turn_result',
+        message: undefined,
+        systemPayload: {
+          promptId: 'p1',
+          state: 'cancelled',
+          startedAt: 1000,
+          cancelledAt: 11999,
+          endedAt: 20000,
+        },
+      }),
+    ]);
+    expect(projection.complete).toBe(true);
+    expect(projection.blocks).toHaveLength(2);
+    expect(projection.blocks[1]).toMatchObject({
+      kind: 'prompt_cancelled',
+      promptId: 'p1',
+      elapsedMs: 10999,
+      serverTimestamp: 11999,
+      sourceRecordIds: ['cancel-1'],
+    });
+  });
+
+  it.each([
+    { state: 'completed', cancelledAt: 2000 },
+    { state: 'error', cancelledAt: 2000 },
+    { state: 'cancelled' },
+    { state: 'cancelled', cancelledAt: '2000' },
+    { state: 'cancelled', cancelledAt: 2000, startedAt: '1000' },
+  ])('does not invent a user cancellation for %j', (payload) => {
+    const projection = projectChatRecordsToDaemonTranscript([
+      record('cancel-1', null, {
+        type: 'system',
+        subtype: 'turn_result',
+        message: undefined,
+        systemPayload: {
+          promptId: 'p1',
+          startedAt: 1000,
+          endedAt: 3000,
+          ...payload,
+        },
+      }),
+    ]);
+    expect(projection.blocks).toEqual([]);
+  });
+
   it('projects the active branch with deterministic record boundaries', () => {
     const records = [
       record('root', null, {
@@ -67,6 +119,33 @@ describe('projectChatRecordsToDaemonTranscript', () => {
         (block) => !('meta' in block) || !block.meta?.['qwenTranscript'],
       ),
     ).toBe(true);
+  });
+
+  it('keeps persisted source identity when earlier history is prepended', () => {
+    const tail = [
+      record('root', null),
+      record('answer', 'root', {
+        type: 'assistant',
+        message: { role: 'model', parts: [{ text: 'stable answer' }] },
+      }),
+    ];
+    const prepended = [
+      record('earlier', null),
+      record('root', 'earlier'),
+      tail[1],
+    ];
+
+    const tailAnswer = projectChatRecordsToDaemonTranscript(tail).blocks.find(
+      (block) => block.kind === 'assistant',
+    );
+    const prependedAnswer = projectChatRecordsToDaemonTranscript(
+      prepended,
+    ).blocks.find((block) => block.kind === 'assistant');
+
+    expect(tailAnswer?.sourceRecordIds).toEqual(['answer']);
+    expect(prependedAnswer?.sourceRecordIds).toEqual(['answer']);
+    expect(tailAnswer?.segmentId).toBe('answer:0');
+    expect(prependedAnswer?.segmentId).toBe('answer:0');
   });
 
   it('finalizes earlier assistant blocks when record boundaries prevent merging', () => {
@@ -380,6 +459,47 @@ describe('projectChatRecordsToDaemonTranscript', () => {
       ['plan-2'],
     ]);
     expect(new Set(plans.map((block) => block.toolCallId)).size).toBe(2);
+    expect(plans[0]).toMatchObject({
+      resultPreview: {
+        kind: 'todo_list',
+        entries: [{ content: 'A', status: 'in_progress' }],
+      },
+    });
+  });
+
+  it('marks a bounded todo preview as truncated', () => {
+    const projection = projectChatRecordsToDaemonTranscript([
+      record('large-plan', null, {
+        type: 'tool_result',
+        message: {
+          role: 'user',
+          parts: [{ functionResponse: { name: 'todo_write', response: {} } }],
+        },
+        toolCallResult: {
+          callId: 'todo-large',
+          resultDisplay: {
+            type: 'todo_list',
+            todos: Array.from({ length: 1_001 }, (_, index) => ({
+              content: `Task ${index}`,
+              status: 'pending',
+            })),
+          },
+        },
+      }),
+    ]);
+    const plan = projection.blocks.find(
+      (block) => block.kind === 'tool' && block.toolName === 'todo_write',
+    );
+
+    expect(plan?.resultPreview).toMatchObject({
+      kind: 'todo_list',
+      truncated: true,
+    });
+    expect(
+      plan?.resultPreview?.kind === 'todo_list'
+        ? plan.resultPreview.entries.length
+        : 0,
+    ).toBe(1_000);
   });
 
   it('does not merge a todo plan into a persisted daemon-plan tool id', () => {
@@ -620,14 +740,176 @@ describe('projectChatRecordsToDaemonTranscript', () => {
       (block) => block.kind === 'user',
     );
     expect(userBlocks.map((block) => block.text)).toEqual([
-      'look at this',
-      '[Attachment is no longer available]',
+      'look at this\n[Attachment is no longer available]',
       '[Attachment is no longer available]',
     ]);
     expect(userBlocks.map((block) => block.sourceRecordIds)).toEqual([
       ['mid-text-plus-image'],
-      ['mid-text-plus-image'],
       ['mid-image-only'],
     ]);
+  });
+
+  it('produces identical results for async and sync projection across trimmed history', async () => {
+    const records: Array<Record<string, unknown>> = [];
+    let parentUuid: string | null = null;
+    for (let i = 0; i < 60; i += 1) {
+      const userId = `u-${i}`;
+      records.push(
+        record(userId, parentUuid, {
+          type: 'user',
+          message: { role: 'user', parts: [{ text: `prompt ${i}` }] },
+        }),
+      );
+      const assistantId = `a-${i}`;
+      const callId = `call-${i}`;
+      records.push(
+        record(assistantId, userId, {
+          type: 'assistant',
+          message: {
+            role: 'model',
+            parts: [
+              { text: `reply ${i}` },
+              {
+                functionCall: {
+                  id: callId,
+                  name: 'read_file',
+                  args: { file_path: `/tmp/file-${i}.ts` },
+                },
+              },
+            ],
+          },
+        }),
+      );
+      const toolId = `t-${i}`;
+      records.push(
+        record(toolId, assistantId, {
+          type: 'tool_result',
+          message: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: callId,
+                  name: 'read_file',
+                  response: { output: `content ${i}` },
+                },
+              },
+            ],
+          },
+          toolCallResult: {
+            callId,
+            resultDisplay: `content ${i}`,
+          },
+        }),
+      );
+      parentUuid = toolId;
+    }
+
+    const syncProjection = projectChatRecordsToDaemonTranscript(records, {
+      maxBlocks: 25,
+    });
+    const asyncProjection = await projectChatRecordsToDaemonTranscriptAsync(
+      records,
+      { maxBlocks: 25 },
+    );
+
+    expect(syncProjection.truncated).toBe(true);
+    expect(asyncProjection).toEqual(syncProjection);
+    await expect(
+      projectChatRecordsToDaemonTranscriptAsync([], { maxBlocks: 0 }),
+    ).rejects.toMatchObject({ code: 'invalid_max_blocks' });
+  });
+
+  it('yields to the event loop on the 12 ms slice budget per record and before finalize', async () => {
+    const records: Array<Record<string, unknown>> = [];
+    let parentUuid: string | null = null;
+    for (let i = 0; i < 600; i += 1) {
+      const id = `yield-${i}`;
+      records.push(
+        record(id, parentUuid, {
+          message: { role: 'user', parts: [{ text: `prompt ${i}` }] },
+        }),
+      );
+      parentUuid = id;
+    }
+    // Drive the clock instead of relying on it: each Date.now call advances 6 ms,
+    // so every second record crosses the 12 ms budget (~300 yields + 1 before
+    // finalize). That pins per-record budgeted yielding — masking by 16 drops
+    // yields to ~18, removing the budget check yields on every record (>600),
+    // and removing the yield yields zero.
+    let now = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => (now += 6));
+    const immediateSpy = vi.spyOn(globalThis, 'setImmediate');
+    let yields = 0;
+    try {
+      const projection = await projectChatRecordsToDaemonTranscriptAsync(
+        records,
+        { maxBlocks: 1_000 },
+      );
+      expect(projection.blocks.length).toBeGreaterThan(0);
+      yields = immediateSpy.mock.calls.length;
+    } finally {
+      immediateSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+    expect(yields).toBeGreaterThan(100);
+    expect(yields).toBeLessThan(records.length);
+
+    // A single-record non-empty projection still yields once before finalize().
+    let singleYields = 0;
+    const singleNow = vi.spyOn(Date, 'now').mockReturnValue(0);
+    const singleImmediate = vi.spyOn(globalThis, 'setImmediate');
+    try {
+      await projectChatRecordsToDaemonTranscriptAsync([records[0]!], {
+        maxBlocks: 1_000,
+      });
+      singleYields = singleImmediate.mock.calls.length;
+    } finally {
+      singleImmediate.mockRestore();
+      singleNow.mockRestore();
+    }
+    expect(singleYields).toBe(1);
+  });
+
+  it('createStreamingChatRecordProjector matches batch projection including maxBlocks truncation', () => {
+    const records = [
+      record('r1', null, {
+        type: 'user',
+        message: { role: 'user', parts: [{ text: 'first' }] },
+      }),
+      record('r2', 'r1', {
+        type: 'assistant',
+        message: { role: 'model', parts: [{ text: 'reply 1' }] },
+      }),
+      record('r3', 'r2', {
+        type: 'user',
+        message: { role: 'user', parts: [{ text: 'second' }] },
+      }),
+      record('r4', 'r3', {
+        type: 'assistant',
+        message: { role: 'model', parts: [{ text: 'reply 2' }] },
+      }),
+      record('r5', 'r4', {
+        type: 'user',
+        message: { role: 'user', parts: [{ text: 'third' }] },
+      }),
+    ];
+
+    const batch = projectChatRecordsToDaemonTranscript(records, {
+      maxBlocks: 3,
+    });
+    const streaming = createStreamingChatRecordProjector({ maxBlocks: 3 });
+    for (const r of records) {
+      streaming.addRecord(r);
+    }
+    expect(streaming.finalize()).toEqual(batch);
+
+    expect(() =>
+      createStreamingChatRecordProjector({ maxBlocks: 0 }),
+    ).toThrowError(
+      expect.objectContaining<Partial<TranscriptProjectionInputError>>({
+        code: 'invalid_max_blocks',
+      }),
+    );
   });
 });

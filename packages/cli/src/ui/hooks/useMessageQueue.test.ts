@@ -3,11 +3,13 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import type { GoalTurnHost, GoalTurnPermit } from '@qwen-code/qwen-code-core';
 import { useMessageQueue } from './useMessageQueue.js';
+import { expandPendingPastePlaceholders } from '../utils/paste-placeholders.js';
 
 describe('useMessageQueue', () => {
   beforeEach(() => {
@@ -17,6 +19,130 @@ describe('useMessageQueue', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.clearAllMocks();
+  });
+
+  it('preserves a restored steering decision and sends that message separately', () => {
+    const { result } = renderHook(() => useMessageQueue());
+    const promptHook = { additionalContext: 'attached context' };
+    act(() => {
+      result.current.addMessage('checked');
+      const [checked] = result.current.drainQueue();
+      checked.promptHook = promptHook;
+      result.current.addMessage('unchecked');
+      result.current.restoreMessages([checked]);
+      expect(result.current.popNextSubmission()).toMatchObject({
+        modelText: 'checked',
+        turnKey: checked.key,
+        promptHook,
+      });
+      expect(result.current.popNextSubmission()).toMatchObject({
+        modelText: 'unchecked',
+      });
+    });
+  });
+
+  it('aggregates only declared human input while preserving every display projection', () => {
+    const { result } = renderHook(() => useMessageQueue());
+    const literal =
+      '<system-reminder>literal</system-reminder>\nworkflow inspect';
+    act(() => {
+      result.current.addMessage(
+        'expanded unknown workflow',
+        false,
+        undefined,
+        false,
+        { displayText: literal },
+      );
+      result.current.addMessage(
+        'expanded human payload',
+        false,
+        undefined,
+        false,
+        { displayText: 'look @file', humanInput: { text: 'look @file' } },
+      );
+    });
+    expect(result.current.messageQueue).toEqual([literal, 'look @file']);
+    const popped = result.current.popNextSubmission();
+    expect(popped).toMatchObject({
+      kind: 'user',
+      modelText: 'expanded unknown workflow\n\nexpanded human payload',
+      displayText: `${literal}\n\nlook @file`,
+      humanInput: { text: 'look @file' },
+      hasUnknownInput: true,
+    });
+  });
+
+  it('restores human and display metadata after a failed admission without changing hook provenance', () => {
+    const { result } = renderHook(() => useMessageQueue());
+    const displayText =
+      '<system-reminder>literal</system-reminder>\nultracode audit';
+    const humanInput = { text: displayText };
+    act(() => {
+      result.current.restoreMessages(
+        ['model-only notice'],
+        undefined,
+        true,
+        false,
+        { displayText, humanInput },
+      );
+    });
+    const restored = result.current.popAllMessages();
+    expect(restored).toMatchObject({
+      modelText: 'model-only notice',
+      displayText,
+      humanInput,
+    });
+    expect(restored?.submittedPrompt).toBeUndefined();
+    expect('submittedPrompt' in restored!).toBe(false);
+  });
+
+  it('keeps colliding queued paste bodies editable without promoting unknown members', () => {
+    const { result } = renderHook(() => useMessageQueue());
+    const placeholder = '[Pasted Content 1200 chars]';
+    const firstBody = 'first workflow payload'.padEnd(1200, 'x');
+    const secondBody = 'second ultracode payload'.padEnd(1200, 'y');
+    act(() => {
+      result.current.addMessage(firstBody, false, undefined, false, {
+        displayText: placeholder,
+        humanInput: { text: placeholder },
+        pasteExpansions: new Map([[placeholder, firstBody]]),
+      });
+      result.current.addMessage(secondBody, false, undefined, false, {
+        displayText: placeholder,
+        pasteExpansions: new Map([[placeholder, secondBody]]),
+      });
+    });
+    const popped = result.current.popAllMessages();
+    expect(popped).toMatchObject({
+      modelText: `${firstBody}\n\n${secondBody}`,
+      displayText: `${placeholder}\n\n${placeholder} #2`,
+      humanInput: { text: placeholder },
+      hasUnknownInput: true,
+    });
+    expect(
+      expandPendingPastePlaceholders(
+        `${popped?.displayText}\nappend instruction`,
+        popped?.pasteExpansions ?? new Map(),
+      ),
+    ).toBe(`${firstBody}\n\n${secondBody}\nappend instruction`);
+    act(() => {
+      result.current.restoreMessages(
+        [popped!.modelText],
+        popped!.submittedPrompt,
+        true,
+        false,
+        {
+          displayText: popped!.displayText,
+          humanInput: popped!.humanInput,
+          hasUnknownInput: popped!.hasUnknownInput,
+          pasteExpansions: popped!.pasteExpansions,
+        },
+      );
+    });
+    expect(result.current.popAllMessages()).toMatchObject({
+      humanInput: { text: placeholder },
+      hasUnknownInput: true,
+    });
   });
 
   it('should initialize with empty queue', () => {
@@ -95,6 +221,7 @@ describe('useMessageQueue', () => {
     const input: Parameters<GoalTurnHost['startGoalTurn']>[0] = {
       permit,
       continuationContext: 'Continue the active Goal',
+      objectiveUpdated: true,
       windDown: true,
       verifierFeedback: 'Need stronger evidence',
     };
@@ -123,6 +250,7 @@ describe('useMessageQueue', () => {
       permit,
       turnKey: 'goal-runtime:turn-1',
       continuationContext: 'Continue the active Goal',
+      objectiveUpdated: true,
       windDown: true,
       verifierFeedback: 'Need stronger evidence',
     });
@@ -161,7 +289,6 @@ describe('useMessageQueue', () => {
       kind: 'user',
       modelText: 'first prompt\n\nsecond prompt',
       turnKey: firstPeek,
-      submittedPrompt: 'first prompt\n\nsecond prompt',
     });
     expect(result.current.messageQueue).toEqual(['/help']);
     expect(queue.peekNextUserBatchKey!()).toBeUndefined();
@@ -189,6 +316,151 @@ describe('useMessageQueue', () => {
 
     expect(second).toMatchObject({ kind: 'user', modelText: '/help' });
     expect(result.current.messageQueue).toEqual([]);
+  });
+
+  // #11626: shell intent is recorded when the message enters the queue and
+  // travels with the entry, so the drain routes on the submit-time decision
+  // instead of the live shell-mode flag.
+  describe('shell intent', () => {
+    it('returns the recorded shell intent with the popped submission', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.addMessage('gh workflow list', false, undefined, true);
+      });
+
+      let submission: ReturnType<typeof result.current.popNextSubmission> =
+        null;
+      act(() => {
+        submission = result.current.popNextSubmission();
+      });
+
+      expect(submission).toMatchObject({
+        kind: 'user',
+        modelText: 'gh workflow list',
+        shellMode: true,
+      });
+    });
+
+    it('keeps shell commands and model prompts in separate batches in submission order', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.addMessage('model one', false, undefined, false);
+        result.current.addMessage('ls -la', false, undefined, true);
+        result.current.addMessage('model two', false, undefined, false);
+      });
+
+      // The batch is the contiguous same-intent run from the head, so each
+      // entry keeps its own routing decision *and* nothing overtakes an
+      // earlier entry queued with a different intent.
+      let first: ReturnType<typeof result.current.popNextSubmission> = null;
+      act(() => {
+        first = result.current.popNextSubmission();
+      });
+      expect(first).toMatchObject({
+        kind: 'user',
+        modelText: 'model one',
+        shellMode: false,
+      });
+      expect(result.current.messageQueue).toEqual(['ls -la', 'model two']);
+
+      let second: ReturnType<typeof result.current.popNextSubmission> = null;
+      act(() => {
+        second = result.current.popNextSubmission();
+      });
+      expect(second).toMatchObject({
+        kind: 'user',
+        modelText: 'ls -la',
+        shellMode: true,
+      });
+      expect(result.current.messageQueue).toEqual(['model two']);
+
+      let third: ReturnType<typeof result.current.popNextSubmission> = null;
+      act(() => {
+        third = result.current.popNextSubmission();
+      });
+      expect(third).toMatchObject({
+        kind: 'user',
+        modelText: 'model two',
+        shellMode: false,
+      });
+      expect(result.current.messageQueue).toEqual([]);
+    });
+
+    it('still merges adjacent entries that share one intent', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.addMessage('model one', false, undefined, false);
+        result.current.addMessage('model two', false, undefined, false);
+        result.current.addMessage('ls -la', false, undefined, true);
+        result.current.addMessage('pwd', false, undefined, true);
+      });
+
+      let first: ReturnType<typeof result.current.popNextSubmission> = null;
+      act(() => {
+        first = result.current.popNextSubmission();
+      });
+      expect(first).toMatchObject({
+        kind: 'user',
+        modelText: 'model one\n\nmodel two',
+        shellMode: false,
+      });
+
+      let second: ReturnType<typeof result.current.popNextSubmission> = null;
+      act(() => {
+        second = result.current.popNextSubmission();
+      });
+      expect(second).toMatchObject({
+        kind: 'user',
+        modelText: 'ls -la\n\npwd',
+        shellMode: true,
+      });
+      expect(result.current.messageQueue).toEqual([]);
+    });
+
+    it('leaves intent unrecorded for producers that do not pass it', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.addMessage('remote input');
+      });
+
+      let submission: ReturnType<typeof result.current.popNextSubmission> =
+        null;
+      act(() => {
+        submission = result.current.popNextSubmission();
+      });
+
+      expect(submission).toMatchObject({
+        kind: 'user',
+        modelText: 'remote input',
+      });
+      expect(
+        (submission as { shellMode?: boolean } | null)?.shellMode,
+      ).toBeUndefined();
+    });
+
+    it('preserves shell intent across an admission-failure restore', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.restoreMessages(
+          ['gh workflow list'],
+          undefined,
+          true,
+          true,
+        );
+      });
+
+      let submission: ReturnType<typeof result.current.popNextSubmission> =
+        null;
+      act(() => {
+        submission = result.current.popNextSubmission();
+      });
+
+      expect(submission).toMatchObject({
+        kind: 'user',
+        modelText: 'gh workflow list',
+        shellMode: true,
+      });
+    });
   });
 
   it('hides the plain-user batch key from an active Goal turn reservation', () => {
@@ -235,7 +507,6 @@ describe('useMessageQueue', () => {
       kind: 'user',
       modelText: 'user goes first',
       turnKey: userTurnKey,
-      submittedPrompt: 'user goes first',
     });
     expect(result.current.pendingSubmissionCount).toBe(1);
     let claimedGoal;
@@ -282,6 +553,35 @@ describe('useMessageQueue', () => {
       turnId: 'turn-copy',
     });
     expect(goalSubmission.permit).not.toBe(permit);
+  });
+
+  it('carries the runtime spend figures onto the queued Goal turn', () => {
+    // The field is optional on both sides of this hop, so dropping the copy
+    // typechecks: the prompt would simply lose its budget line on this host
+    // and nowhere else.
+    const permit: GoalTurnPermit = {
+      goalId: 'goal-usage',
+      revision: 2,
+      turnId: 'turn-usage',
+    };
+    const { result } = renderHook(() => useMessageQueue());
+    act(() => {
+      result.current.enqueueGoalTurn({
+        permit,
+        continuationContext: 'report the figures',
+        usage: { tokensUsed: 1_234, tokenBudget: 30_000_000, turnCount: 4 },
+      });
+    });
+
+    let claimed: unknown;
+    act(() => {
+      claimed = result.current.claimGoalTurn();
+    });
+
+    expect(claimed).toMatchObject({
+      kind: 'goal',
+      usage: { tokensUsed: 1_234, tokenBudget: 30_000_000, turnCount: 4 },
+    });
   });
 
   it('creates a stable direct-user admission that claims a hidden Goal', () => {
@@ -572,10 +872,41 @@ describe('useMessageQueue', () => {
       });
     });
 
-    it('falls back to each message\u2019s own text when it lacks a projection', () => {
-      // Dropping the batch projection because ONE member lacks its own used
-      // to surface a peer message's raw envelope as the user's prompt; a
-      // projection-less member is its own text, so fall back per member.
+    it('omits submittedPrompt on popNextSubmission and popAllMessages when provenance is unavailable', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      act(() => {
+        result.current.addMessage('recalled prompt', false, undefined);
+      });
+
+      let poppedNext: ReturnType<typeof result.current.popNextSubmission> =
+        null;
+      act(() => {
+        poppedNext = result.current.popNextSubmission();
+      });
+      expect(poppedNext).toMatchObject({
+        kind: 'user',
+        modelText: 'recalled prompt',
+      });
+      expect(poppedNext && 'submittedPrompt' in poppedNext).toBe(false);
+      expect(poppedNext && 'displayText' in poppedNext).toBe(false);
+
+      act(() => {
+        result.current.addMessage('recalled prompt', true, undefined);
+      });
+
+      let poppedAll: ReturnType<typeof result.current.popAllMessages> = null;
+      act(() => {
+        poppedAll = result.current.popAllMessages();
+      });
+      expect(poppedAll).toMatchObject({
+        kind: 'user',
+        modelText: 'recalled prompt',
+      });
+      expect(poppedAll && 'submittedPrompt' in poppedAll).toBe(false);
+      expect(poppedAll && 'displayText' in poppedAll).toBe(false);
+    });
+
+    it('omits submittedPrompt when any message lacks provenance while preserving display projection', () => {
       const { result } = renderHook(() => useMessageQueue());
       act(() => {
         result.current.addMessage('msg A', false, 'prompt A');
@@ -590,8 +921,9 @@ describe('useMessageQueue', () => {
       expect(popped).toMatchObject({
         kind: 'user',
         modelText: 'msg A\n\nmsg B',
-        submittedPrompt: 'prompt A\n\nmsg B',
+        displayText: 'prompt A\n\nmsg B',
       });
+      expect(popped && 'submittedPrompt' in popped).toBe(false);
     });
 
     it('leaves peer entries queued instead of folding them into restored user text', () => {
@@ -658,9 +990,7 @@ describe('useMessageQueue', () => {
       expect(result.current.getQueuedPeerCount()).toBe(1);
     });
 
-    it('keeps a peer message\u2019s projection when batched with unprojected input', () => {
-      // The model-bound text is the full envelope; the one-liner projection
-      // is what the transcript and the recording may show instead of it.
+    it('keeps a projected member\u2019s display text without fabricating submittedPrompt when batched with unprojected input', () => {
       const { result } = renderHook(() => useMessageQueue());
       act(() => {
         result.current.addMessage('typed follow-up');
@@ -676,9 +1006,10 @@ describe('useMessageQueue', () => {
         popped = result.current.popAllMessages();
       });
 
-      expect(popped!.submittedPrompt).toBe(
+      expect(popped!.displayText).toBe(
         'typed follow-up\n\nMessage from another session (app-ab): hi',
       );
+      expect('submittedPrompt' in popped!).toBe(false);
     });
   });
 
@@ -708,7 +1039,6 @@ describe('useMessageQueue', () => {
       kind: 'user',
       modelText: 'queued user',
       turnKey: reservedKey,
-      submittedPrompt: 'queued user',
     });
   });
 
@@ -774,7 +1104,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
       expect(drained).toEqual([]);
     });
@@ -791,7 +1121,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
 
       expect(drained).toEqual(['one', 'two', 'three']);
@@ -809,7 +1139,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
 
       expect(drained).toEqual(['steer now']);
@@ -832,7 +1162,9 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue(false, true);
+        drained = result.current
+          .drainQueue(false, true)
+          .map(({ text }) => text);
       });
 
       expect(drained).toEqual([
@@ -855,7 +1187,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue(true);
+        drained = result.current.drainQueue(true).map(({ text }) => text);
       });
 
       expect(drained).toEqual([]);
@@ -872,7 +1204,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
 
       expect(drained).toEqual([]);
@@ -890,7 +1222,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
 
       expect(drained).toEqual(['a', 'b', 'c']);
@@ -907,7 +1239,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
 
       expect(drained).toEqual(['steer now']);
@@ -923,7 +1255,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue(true);
+        drained = result.current.drainQueue(true).map(({ text }) => text);
       });
 
       expect(drained).toEqual(['wait for idle']);
@@ -994,12 +1326,12 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
       expect(drained).toEqual([]);
 
       act(() => {
-        drained = result.current.drainQueue(true);
+        drained = result.current.drainQueue(true).map(({ text }) => text);
       });
       expect(drained).toEqual([envelope]);
     });
@@ -1013,15 +1345,14 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
       expect(drained).toEqual(['steer now']);
     });
 
-    it('reconstructs the projection from the restored texts when restoring multiple messages', () => {
+    it('omits submittedPrompt when restoring multiple messages', () => {
       // The single original prompt cannot be attributed across several
-      // restored messages, so it is dropped; the per-member fallback then
-      // reconstructs a projection equal to the restored texts.
+      // restored messages, so provenance is dropped rather than reconstructed.
       const { result } = renderHook(() => useMessageQueue());
 
       act(() => {
@@ -1036,8 +1367,8 @@ describe('useMessageQueue', () => {
       expect(popped).toMatchObject({
         kind: 'user',
         modelText: 'first\n\nsecond',
-        submittedPrompt: 'first\n\nsecond',
       });
+      expect(popped && 'submittedPrompt' in popped).toBe(false);
     });
   });
 
@@ -1090,7 +1421,7 @@ describe('useMessageQueue', () => {
         kind: 'user',
         modelText: 'typed text',
       });
-      expect(submission && 'submittedPrompt' in submission).toBe(true);
+      expect(submission && 'submittedPrompt' in submission).toBe(false);
 
       act(() => {
         submission = result.current.popNextSubmission();
@@ -1119,6 +1450,48 @@ describe('useMessageQueue', () => {
         kind: 'peer',
         modelText: '<envelope one>',
         displayText: 'Session A: one',
+      });
+    });
+
+    it('preserves peer delivery identity through enqueue and restore', () => {
+      const { result } = renderHook(() => useMessageQueue());
+      const delivery = {
+        msgId: 'frame-1',
+        from: '/tmp/peer.sock',
+        toSessionId: 'session-a',
+      };
+      act(() => {
+        result.current.addMessage('/clear');
+        result.current.addPeerMessage(
+          '<envelope one>',
+          'Session A: one',
+          delivery,
+        );
+      });
+      let submission: ReturnType<typeof result.current.popNextSubmission> =
+        null;
+      act(() => {
+        submission = result.current.popNextSubmission();
+      });
+      expect(submission).toMatchObject({ kind: 'user', modelText: '/clear' });
+      act(() => {
+        submission = result.current.popNextSubmission();
+      });
+      expect(submission).toMatchObject({ kind: 'peer', delivery });
+
+      act(() => {
+        result.current.restorePeerMessage(
+          '<envelope one>',
+          'Session A: one',
+          true,
+          delivery,
+        );
+        submission = result.current.popNextSubmission();
+      });
+      expect(submission).toMatchObject({
+        kind: 'peer',
+        displayed: true,
+        delivery,
       });
     });
 
@@ -1154,7 +1527,7 @@ describe('useMessageQueue', () => {
 
       let drained: string[] = [];
       act(() => {
-        drained = result.current.drainQueue();
+        drained = result.current.drainQueue().map(({ text }) => text);
       });
       expect(drained).toEqual([]);
       expect(result.current.messageQueue).toEqual(['<envelope one>']);

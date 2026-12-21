@@ -9,13 +9,18 @@
   background: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans, system-ui, sans-serif);
-  font-size: 14px;
+  font-size: var(
+    --web-shell-text-base,
+    calc(14px * var(--web-shell-font-scale, 1))
+  );
   box-shadow:
     0 2px 4px -2px rgba(0, 0, 0, 0.1),
     0 4px 6px -1px rgba(0, 0, 0, 0.1);
 }
 
 .floating {
+  display: flex;
+  flex-direction: column;
   max-height: min(360px, 55vh);
   margin: 0 auto;
   overflow-y: auto;
@@ -28,6 +33,40 @@
   font-family: var(--font-sans, system-ui, sans-serif);
 }
 
+/* Chrome holds its place and the command/content region absorbs the overflow,
+   so a long command scrolls inside the sheet instead of pushing the decision
+   buttons out of it. */
+.floating > .header,
+.floating > .desc,
+.floating > .footer {
+  flex-shrink: 0;
+}
+
+/* The command/content region absorbs the sheet's overflow and scrolls itself,
+   so the 300px caps on .content/.codeBlock apply to the inline variant only and
+   the decision buttons stay pinned at the bottom of the sheet. Each region keeps
+   the 3.5em floor of the inline variant: a warning block rendered next to the
+   diff, or a short command next to its warnings, must stay readable instead of
+   being squeezed to a sliver. The sheet's own overflow-y: auto above is only a
+   fallback for the degenerate case where the unshrinkable chrome plus these
+   floors exceed the sheet cap (short viewports): the decision buttons then stay
+   reachable by scrolling instead of being clipped. */
+.floating > .content:not(.planContent),
+.floating > .code {
+  flex: 1 1 auto;
+  min-height: 3.5em;
+  overflow-y: auto;
+}
+
+/* The base .codeBlock keeps min-height: 0 and overflow-y: auto: lifting only
+   the cap would leave the <pre> as its own scroller — squeezed, it shrinks to
+   the region's content box and scrolls inside the padding while the region's
+   own overflow-y: auto never engages. */
+.floating .codeBlock {
+  max-height: none;
+  overflow-y: visible;
+}
+
 .floatingWorkflow {
   display: flex;
   flex-direction: column;
@@ -35,11 +74,57 @@
   overflow-y: hidden;
 }
 
+.floatingWorkflow > :not(.planContent):not(.workflow) {
+  flex-shrink: 0;
+}
+
 .workflow {
   flex: 1 1 auto;
   min-height: 0;
   margin-top: 12px;
   overflow-y: auto;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 24px;
+}
+
+.footerWithExplanation {
+  margin-block: 16px 0;
+  margin-inline: 24px 0;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+.explainRow {
+  flex: 0 0 auto;
+}
+
+.explainButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 500;
+}
+
+.explainButton:hover,
+.explainButton:focus-visible {
+  color: var(--primary);
+}
+
+.explainButton svg {
+  width: 14px;
+  height: 14px;
 }
 
 .header {
@@ -54,24 +139,30 @@
 
 .icon {
   display: inline-flex;
-  width: 16px;
-  height: 16px;
+  width: calc(16px * var(--web-shell-font-scale, 1));
+  height: calc(16px * var(--web-shell-font-scale, 1));
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   border: 1px solid currentColor;
   border-radius: 50%;
   color: #fbbf24;
-  font-size: 11px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 700;
   line-height: 1;
 }
 
 .name {
   color: var(--foreground);
-  font-size: 14px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 500;
-  line-height: 22px;
+  line-height: 1.55;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -80,11 +171,13 @@
 
 .desc {
   margin-top: 4px;
-  padding-left: 24px;
   color: var(--muted-foreground);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 400;
-  line-height: 18px;
+  line-height: 1.5;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -94,60 +187,69 @@
   -webkit-box-orient: vertical;
 }
 
-.desc:hover {
-  -webkit-line-clamp: unset;
-}
-
 .content {
   margin: 10px 0 0;
-  margin-left: 24px;
   padding: 6px 10px;
   background: var(--secondary);
   border-radius: 7px;
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   color: var(--foreground);
   white-space: pre-wrap;
   word-break: break-word;
+  min-height: 3.5em;
+  /* The floating sheet's flex budget binds first, so this cap governs the
+     inline variant. */
   max-height: 300px;
   overflow-y: auto;
   line-height: 1.6;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
 }
 
 .planContent {
-  display: block;
+  min-height: 0;
   max-height: min(240px, 25vh);
-  -webkit-line-clamp: unset;
 }
 
 .code {
+  display: flex;
+  flex-direction: column;
   margin: 10px 0 0;
-  margin-left: 24px;
   padding: 8px 12px;
   background: var(--secondary);
   border-radius: 7px;
+  min-height: 3.5em;
 }
 
 .codeBlock {
   margin: 0;
+  direction: ltr;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-code,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   color: var(--foreground);
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.5;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  min-height: 0;
+  /* The floating sheet's flex budget binds first, so this cap governs the
+     inline variant. */
+  max-height: 300px;
+  overflow-y: auto;
 }
 
-.code:hover .codeBlock,
-.content:hover {
-  display: block;
-  -webkit-line-clamp: unset;
+/* Says the daemon takes approvals only on its own machine. */
+.localOnly {
+  margin-top: 8px;
+  color: var(--muted-foreground);
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.5;
 }
 
 /* Kept in the accessibility tree (used as the alertdialog's aria-describedby
@@ -167,30 +269,38 @@
 
 .options {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: row;
   justify-content: flex-end;
-  gap: 16px;
-  margin-top: 24px;
-  padding-left: 0;
   flex-wrap: wrap;
+  gap: 16px;
+  min-width: 0;
+  margin-block: 0;
+  margin-inline: auto 0;
+  padding-inline-start: 0;
 }
 
-.option {
+/* Keep action styles above the scoped preflight reset even if it loads later. */
+button.option {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 0;
-  height: 28px;
-  padding: 0 12px;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 12px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
   cursor: pointer;
   color: var(--foreground);
   font-family: var(--font-sans, system-ui, sans-serif);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 500;
-  line-height: 22px;
+  line-height: 1.5;
   white-space: nowrap;
   appearance: none;
 }
@@ -200,44 +310,78 @@
   outline-offset: 2px;
 }
 
-.optionPlain {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--secondary-foreground);
-  font-size: 12px;
-  font-weight: 500;
-  box-shadow: none;
-}
-
-.optionSecondary {
+button.optionSecondary {
   border-color: var(--border);
   background: var(--background);
   color: var(--foreground);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
-.optionPrimary {
+button.optionPrimary {
   border-color: transparent;
   background: var(--primary);
   color: var(--primary-foreground);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
+.splitAction {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.splitAction > .option:first-child {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+  white-space: normal;
+}
+
+button.menuTrigger {
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.splitAction > .menuTrigger {
+  padding-inline: 8px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  border-inline-start-color: color-mix(
+    in srgb,
+    var(--primary-foreground) 30%,
+    transparent
+  );
+}
+
+.splitAction > .option:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.approvalMenu {
+  /* The floating approval sits 10 layers above the dialog backdrop. */
+  z-index: calc(var(--web-shell-dialog-backdrop-z-index, 50) + 11);
+  width: max-content;
+  max-width: min(22rem, var(--radix-dropdown-menu-content-available-width));
+  font-family: var(--font-sans, system-ui, sans-serif);
+  overflow-wrap: anywhere;
+}
+
+.approvalMenu .approvalMenuItem {
+  font-family: inherit;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  font-weight: 500;
+  line-height: 1.5;
+}
+
 .option:hover {
   opacity: 0.85;
 }
 
-.optionActive {
-  border-color: transparent;
-}
-
-.pointer {
-  display: none;
-}
-
-.num {
-  display: none;
+.option:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .label {
@@ -246,6 +390,109 @@
 
 @media (max-width: 760px) {
   .options {
-    justify-content: flex-start;
+    flex: 1 0 100%;
+    margin-inline-start: 0;
   }
+}
+
+.goalApproval {
+  display: flex;
+  flex-direction: column;
+  max-height: min(640px, 80dvh);
+  overflow: hidden;
+}
+
+.goalApproval > .header,
+.goalApproval > .footer,
+.goalHint,
+.goalFeedback {
+  flex-shrink: 0;
+}
+
+.goalTabs {
+  min-height: 0;
+  flex: 1 1 auto;
+  margin-top: 12px;
+}
+
+.goalBody {
+  height: 310px;
+  min-height: 0;
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.goalPanel {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 12px 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.goalPanel p {
+  margin: 0;
+}
+
+.goalPanel .goalNotice {
+  color: var(--muted-foreground);
+  margin-bottom: 16px;
+}
+
+.goalSection + .goalSection {
+  margin-top: 16px;
+}
+
+.goalSection h3 {
+  margin: 0 0 4px;
+  font-size: var(
+    --web-shell-text-base,
+    calc(14px * var(--web-shell-font-scale, 1))
+  );
+  font-weight: 500;
+}
+
+.goalHint {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.5;
+}
+
+.goalFeedback {
+  min-height: calc(18px * var(--web-shell-font-scale, 1));
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.5;
+}
+
+.goalApproval > .footer {
+  margin-top: 8px;
+}
+
+.goalApproval .options {
+  gap: 12px;
+}
+
+.goalApproval .option {
+  white-space: normal;
+}
+
+.goalApproval .option:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.goalTabs > [role='tablist'] {
+  flex-shrink: 0;
 }

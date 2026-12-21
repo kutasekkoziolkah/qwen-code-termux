@@ -13,20 +13,28 @@
 
 import path from 'node:path';
 import { createDebugLogger } from '../../utils/debugLogger.js';
-import { ApprovalMode, Config } from '../../config/config.js';
+import {
+  type ApprovalMode,
+  deriveAgentConfig,
+  deriveApprovalModeConfig,
+  installSessionWorkflowRevisionWriteThrough,
+  matchesAnyServerPattern,
+  type Config,
+  type DerivedApprovalModeConfigHooks,
+  type MCPServerConfig,
+} from '../../config/config.js';
 import { Storage } from '../../config/storage.js';
 import { type ContentGenerator } from '../../core/contentGenerator.js';
 import type { RuntimeContentGeneratorView } from '../runtime/agent-context.js';
+import { PromptRegistry } from '../../prompts/prompt-registry.js';
+import { ResourceRegistry } from '../../resources/resource-registry.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
-import { WorkspaceContext } from '../../utils/workspaceContext.js';
-import { FileDiscoveryService } from '../../services/fileDiscoveryService.js';
 import { createRuntimeContentGeneratorView } from '../../models/content-generator-config.js';
 import { AgentStatus, isTerminalStatus } from '../runtime/agent-types.js';
 import { AgentCore } from '../runtime/agent-core.js';
 import { AgentEventEmitter } from '../runtime/agent-events.js';
 import { ContextState } from '../runtime/agent-headless.js';
 import { AgentInteractive } from '../runtime/agent-interactive.js';
-import { createDenialState } from '../../permissions/denialTracking.js';
 import { runWithTeammateIdentity } from '../team/identity.js';
 import type {
   Backend,
@@ -53,6 +61,11 @@ export class InProcessBackend implements Backend {
   private readonly runtimeContext: Config;
   private readonly agents = new Map<string, AgentInteractive>();
   private readonly agentContentGenerators = new Map<string, ContentGenerator>();
+  // Why a dedicated per-agent ContentGenerator could not be created,
+  // keyed by agentId. The creation failure is swallowed into a debug
+  // log (fallback to the parent generator); spawn callers verifying a
+  // requested route need the cause to fail with a useful message.
+  private readonly agentContentGeneratorErrors = new Map<string, string>();
   // Per-agent tool registries keyed by agentId so `stopAgent` can
   // dispose just that agent's registry (releasing tool listeners on
   // shared managers like SkillManager / SubagentManager) without
@@ -63,7 +76,15 @@ export class InProcessBackend implements Backend {
   // still pays a per-listener round trip even when the underlying
   // subagent no longer exists.
   private readonly agentRegistries: Map<string, ToolRegistry> = new Map();
+  private readonly pendingRegistryStops = new Set<Promise<void>>();
   private readonly agentApprovalCleanups = new Map<string, () => void>();
+  // Ids whose agent was stopped via stopAgent. The handle stays in
+  // `agents` so post-stop readers keep working (ArenaManager resolves
+  // transcripts through getAgent after the arena timeout path stops
+  // its agents), but spawn, navigation and input treat these ids as
+  // gone. The mark is cleared when the id is respawned and in
+  // cleanup().
+  private readonly stoppedAgentIds = new Set<string>();
   private readonly agentOrder: string[] = [];
   private activeAgentId: string | null = null;
   private exitCallback: AgentExitCallback | null = null;
@@ -82,6 +103,11 @@ export class InProcessBackend implements Backend {
   }
 
   async spawnAgent(config: AgentSpawnConfig): Promise<void> {
+    if (this.runtimeContext.getAgentExecutionBackend?.() === 'container') {
+      throw new Error(
+        'Container execution is required; team and Arena agents are unsupported.',
+      );
+    }
     const inProcessConfig = config.inProcess;
     if (!inProcessConfig) {
       throw new Error(
@@ -89,8 +115,21 @@ export class InProcessBackend implements Backend {
       );
     }
 
-    if (this.agents.has(config.agentId)) {
+    if (
+      this.agents.has(config.agentId) &&
+      !this.stoppedAgentIds.has(config.agentId)
+    ) {
       throw new Error(`Agent "${config.agentId}" already exists.`);
+    }
+    // Respawn of a stopped id: the retained handle and per-agent
+    // records belong to the dead agent. Drop the stale records before
+    // the conditional sets below repopulate them (or leave them clear
+    // when the respawn requests no dedicated generator); the stopped
+    // mark itself is cleared when the respawn commits below.
+    const isRespawnOfStoppedAgent = this.stoppedAgentIds.has(config.agentId);
+    if (isRespawnOfStoppedAgent) {
+      this.agentContentGenerators.delete(config.agentId);
+      this.agentContentGeneratorErrors.delete(config.agentId);
     }
 
     const { promptConfig, modelConfig, runConfig, toolConfig } =
@@ -116,6 +155,7 @@ export class InProcessBackend implements Backend {
           acquireAutoApprovalOverride: () => this.acquireAutoApprovalOverride(),
           releaseAutoApprovalOverride: () => this.releaseAutoApprovalOverride(),
         },
+        inProcessConfig.mcpServers,
       ),
     );
     const agentContext = perAgent.config;
@@ -123,6 +163,12 @@ export class InProcessBackend implements Backend {
       this.agentContentGenerators.set(
         config.agentId,
         perAgent.contentGenerator,
+      );
+    }
+    if (perAgent.contentGeneratorError) {
+      this.agentContentGeneratorErrors.set(
+        config.agentId,
+        perAgent.contentGeneratorError,
       );
     }
 
@@ -157,6 +203,9 @@ export class InProcessBackend implements Backend {
       core,
     );
 
+    if (isRespawnOfStoppedAgent) {
+      this.stoppedAgentIds.delete(config.agentId);
+    }
     this.agents.set(config.agentId, interactive);
     this.agentOrder.push(config.agentId);
 
@@ -189,6 +238,9 @@ export class InProcessBackend implements Backend {
       // truly terminal statuses. IDLE means the agent is still alive
       // and can accept follow-up messages.
       void interactive.waitForCompletion().then(() => {
+        if (this.agents.get(config.agentId) !== interactive) {
+          return;
+        }
         const status = interactive.getStatus();
         if (!isTerminalStatus(status)) {
           return;
@@ -212,13 +264,8 @@ export class InProcessBackend implements Backend {
       this.releaseAgentResources(config.agentId);
       this.agents.delete(config.agentId);
       this.agentContentGenerators.delete(config.agentId);
-      const index = this.agentOrder.indexOf(config.agentId);
-      if (index >= 0) {
-        this.agentOrder.splice(index, 1);
-      }
-      if (this.activeAgentId === config.agentId) {
-        this.activeAgentId = this.agentOrder[0] ?? null;
-      }
+      this.agentContentGeneratorErrors.delete(config.agentId);
+      this.removeFromNavigation(config.agentId);
       this.exitCallback?.(config.agentId, 1, null);
     }
   }
@@ -236,6 +283,21 @@ export class InProcessBackend implements Backend {
     // already logged inside.
     const registry = this.agentRegistries.get(agentId);
     this.releaseAgentResources(agentId, registry);
+    // Free the id for respawn — without the stopped mark the
+    // `agents.has` gate in spawnAgent would reject it for the life of
+    // the backend: a teammate rolled back by TeamManager (route
+    // verification failure) could never respawn under the same name,
+    // and every retry died with 'Agent "X" already exists.' masking
+    // the real cause. The handle itself stays in `this.agents`:
+    // ArenaManager still resolves stopped agents through getAgent on
+    // the timeout path (transcript, finalText fallback and approach
+    // summaries would otherwise degrade silently), and deleting it
+    // here dropped those reads. The exit callback is NOT fired here:
+    // abort() settles the agent to a terminal status, so the
+    // spawn-time completion watcher already reports the exit; firing
+    // it again would double-report.
+    this.stoppedAgentIds.add(agentId);
+    this.removeFromNavigation(agentId);
   }
 
   stopAll(): void {
@@ -274,13 +336,27 @@ export class InProcessBackend implements Backend {
       await registry.stop().catch(() => {});
     }
     this.agentRegistries.clear();
+    if (this.pendingRegistryStops.size > 0) {
+      await Promise.allSettled([...this.pendingRegistryStops]);
+    }
     for (const cleanup of this.agentApprovalCleanups.values()) {
       cleanup();
     }
     this.agentApprovalCleanups.clear();
 
+    // A round settling after the cap above finds its id gone from `agents`, so
+    // the watcher's same-id respawn guard skips releaseAgentResources; this is
+    // the only path left that drops a dead id's monitor routing.
+    const monitorRegistry = this.runtimeContext.getMonitorRegistry();
+    for (const agentId of this.agents.keys()) {
+      monitorRegistry.cancelRunningForOwner(agentId, { notify: false });
+      monitorRegistry.setAgentNotificationCallback(agentId, undefined);
+    }
+
     this.agents.clear();
     this.agentContentGenerators.clear();
+    this.agentContentGeneratorErrors.clear();
+    this.stoppedAgentIds.clear();
     this.agentOrder.length = 0;
     this.activeAgentId = null;
     debugLogger.info('InProcessBackend cleaned up');
@@ -319,7 +395,7 @@ export class InProcessBackend implements Backend {
   // ─── Navigation ────────────────────────────────────────────
 
   switchTo(agentId: string): void {
-    if (this.agents.has(agentId)) {
+    if (this.agents.has(agentId) && !this.stoppedAgentIds.has(agentId)) {
       this.activeAgentId = agentId;
     }
   }
@@ -362,7 +438,7 @@ export class InProcessBackend implements Backend {
 
   writeToAgent(agentId: string, data: string): boolean {
     const agent = this.agents.get(agentId);
-    if (!agent) return false;
+    if (!agent || this.stoppedAgentIds.has(agentId)) return false;
 
     agent.enqueueMessage(data);
     return true;
@@ -402,6 +478,16 @@ export class InProcessBackend implements Backend {
     return this.agentContentGenerators.get(agentId);
   }
 
+  /**
+   * Why the dedicated ContentGenerator could not be created for this
+   * agent, when creation failed and the agent fell back to the parent's
+   * generator. Undefined when a dedicated generator exists or none was
+   * requested.
+   */
+  getAgentContentGeneratorError(agentId: string): string | undefined {
+    return this.agentContentGeneratorErrors.get(agentId);
+  }
+
   // ─── Private ───────────────────────────────────────────────
 
   private navigate(direction: 1 | -1): string | null {
@@ -415,6 +501,21 @@ export class InProcessBackend implements Backend {
       (currentIndex + direction + this.agentOrder.length) %
       this.agentOrder.length;
     return this.agentOrder[nextIndex] ?? null;
+  }
+
+  /**
+   * Roster bookkeeping shared by every path that removes an agent —
+   * the spawn-start-failure rollback and stopAgent. Kept in one place
+   * so the two teardown paths cannot drift on navigation state.
+   */
+  private removeFromNavigation(agentId: string): void {
+    const index = this.agentOrder.indexOf(agentId);
+    if (index >= 0) {
+      this.agentOrder.splice(index, 1);
+    }
+    if (this.activeAgentId === agentId) {
+      this.activeAgentId = this.agentOrder[0] ?? null;
+    }
   }
 
   private releaseAgentResources(
@@ -436,23 +537,26 @@ export class InProcessBackend implements Backend {
 
     if (registry) {
       this.agentRegistries.delete(agentId);
-      void registry.stop().catch((error) => {
-        debugLogger.error(
-          `Failed to stop tool registry for agent "${agentId}":`,
-          error,
-        );
-      });
+      const stopPromise = registry
+        .stop()
+        .catch((error) => {
+          debugLogger.error(
+            `Failed to stop tool registry for agent "${agentId}":`,
+            error,
+          );
+        })
+        .finally(() => {
+          this.pendingRegistryStops.delete(stopPromise);
+        });
+      this.pendingRegistryStops.add(stopPromise);
     }
   }
 
   private acquireAutoApprovalOverride(): boolean {
-    if (this.runtimeContext.getApprovalMode() === ApprovalMode.AUTO) {
-      return false;
-    }
     if (this.autoApprovalOverrideCount === 0) {
       this.runtimeContext
         .getPermissionManager?.()
-        ?.stripDangerousRulesForAutoMode();
+        ?.stripDangerousRulesForAutoMode(this);
     }
     this.autoApprovalOverrideCount++;
     return true;
@@ -463,11 +567,8 @@ export class InProcessBackend implements Backend {
       return;
     }
     this.autoApprovalOverrideCount--;
-    if (
-      this.autoApprovalOverrideCount === 0 &&
-      this.runtimeContext.getApprovalMode() !== ApprovalMode.AUTO
-    ) {
-      this.runtimeContext.getPermissionManager?.()?.restoreDangerousRules();
+    if (this.autoApprovalOverrideCount === 0) {
+      this.runtimeContext.getPermissionManager?.()?.restoreDangerousRules(this);
     }
   }
 }
@@ -494,48 +595,112 @@ async function createPerAgentConfig(
   modelId?: string,
   authOverrides?: InProcessSpawnConfig['authOverrides'],
   approvalMode?: ApprovalMode,
-  approvalModeHooks?: ApprovalModeOverrideHooks,
+  approvalModeHooks?: DerivedApprovalModeConfigHooks,
+  mcpServers?: InProcessSpawnConfig['mcpServers'],
 ): Promise<{
   config: Config;
   contentGenerator?: ContentGenerator;
+  contentGeneratorError?: string;
   runtimeView?: RuntimeContentGeneratorView;
   cleanup: () => void;
 }> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let override = Object.create(base) as any;
-  let dedicatedContentGenerator: ContentGenerator | undefined;
-  let runtimeView: RuntimeContentGeneratorView | undefined;
-  let cleanup = () => {};
-
-  if (approvalMode !== undefined) {
-    const handle = createApprovalModeConfigOverride(
-      base,
-      approvalMode,
-      approvalModeHooks,
-    );
-    override = handle.config as unknown as Record<string, unknown>;
-    cleanup = handle.cleanup;
-  }
-
-  let agentRegistry: ToolRegistry | undefined;
-  try {
-    override.getWorkingDir = () => cwd;
-    override.getTargetDir = () => cwd;
-    override.getProjectRoot = () => cwd;
-    override.getPlanFilePath = () => {
+  // Every per-agent config needs child-local approval state, not just the
+  // ones spawned with an explicit mode: tools bind to this config, and
+  // teammate mode switches (Shift+Tab) plus "Proceed always" confirmations
+  // call `setApprovalMode` on it — which the derived-Config guard rejects
+  // unless an approval profile owns the transition. When no mode was
+  // requested, snapshot the base's current mode: the initial mode equals
+  // the base mode. An AUTO child still owns its strip while the parent changes mode.
+  const approvalHandle = deriveApprovalModeConfig(
+    base,
+    approvalMode ?? base.getApprovalMode(),
+    { hooks: approvalModeHooks },
+  );
+  const handle = deriveAgentConfig(approvalHandle.config, cwd, {
+    customIgnoreFiles: base.getFileFilteringOptions().customIgnoreFiles,
+    getPlanFilePath: () => {
       const sessionId = Storage.sanitizePlanSessionId(base.getSessionId());
       const scopedAgentId = Storage.sanitizePlanSessionId(agentId);
       return path.join(base.getPlansDir(), `${sessionId}-${scopedAgentId}.md`);
-    };
+    },
+  });
+  const override = handle.config;
+  const cleanup = approvalHandle.cleanup;
+  // Session Workflow plan-revision state is session-global on the root
+  // Config; the registry rebuilt below binds TodoWriteTool to this
+  // wrapper, so a divergent todo_write would shadow the revision here
+  // unless the shim forwards to the base (see
+  // installSessionWorkflowRevisionWriteThrough).
+  installSessionWorkflowRevisionWriteThrough(override, base);
+  let dedicatedContentGenerator: ContentGenerator | undefined;
+  let contentGeneratorError: string | undefined;
+  let runtimeView: RuntimeContentGeneratorView | undefined;
+  let agentRegistry: ToolRegistry | undefined;
 
-    const agentWorkspace = new WorkspaceContext(cwd);
-    override.getWorkspaceContext = () => agentWorkspace;
+  // The operator's `--allowed-mcp-server-names` bound applies to the
+  // agent-declared half too: Config.getMcpServers() already filtered the
+  // session half, so spreading raw frontmatter over it would bypass it.
+  const declaredMcpServers = (mcpServers ?? {}) as Record<
+    string,
+    MCPServerConfig
+  >;
+  const allowedMcpServers = base.getAllowedMcpServers?.();
+  const agentMcpServers = allowedMcpServers
+    ? Object.fromEntries(
+        Object.entries(declaredMcpServers).filter(([name]) =>
+          matchesAnyServerPattern(name, allowedMcpServers),
+        ),
+      )
+    : declaredMcpServers;
+  const executionEnvBlocksMcp =
+    Boolean(override.getExecutionEnvironment?.()) ||
+    Boolean(base.getShellExecutionSandbox?.()) ||
+    base.getSessionExecutionEngine?.() === 'managed';
+  // Safe mode's contract disables MCP servers, and the single exception it
+  // keeps — caller-provided top-tier servers — already lives in
+  // `base.getMcpServers()`. Repo-shipped frontmatter is not that exception:
+  // the teammate path must drop the agent half here, and the subagent path
+  // must drop it in `buildSubagentContextOverride`.
+  const safeModeBlocksAgentMcp = base.isSafeMode?.() === true;
+  const hasAgentMcpServers =
+    Object.keys(agentMcpServers).length > 0 &&
+    !executionEnvBlocksMcp &&
+    !safeModeBlocksAgentMcp;
 
-    const agentFileService = new FileDiscoveryService(
-      cwd,
-      base.getFileFilteringOptions().customIgnoreFiles,
+  // The subagent path raises INVALID_CONFIG for the same suppression; a
+  // teammate degrades to an ordinary one, so name it in --debug output.
+  if (executionEnvBlocksMcp && Object.keys(declaredMcpServers).length > 0) {
+    debugLogger.warn(
+      `Skipping per-agent MCP servers for agent "${agentId}": the current execution environment does not support them`,
     );
-    override.getFileService = () => agentFileService;
+  }
+  if (safeModeBlocksAgentMcp && Object.keys(declaredMcpServers).length > 0) {
+    debugLogger.warn(
+      `Skipping per-agent MCP servers for agent "${agentId}": safe mode disables agent-declared MCP servers`,
+    );
+  }
+
+  try {
+    // Per-agent MCP server overrides must be installed before rebuilding the
+    // ToolRegistry so the new registry's McpClientManager reads the merged
+    // set (agent entries shadow session entries on key collision, matching
+    // SubagentManager.buildSubagentContextOverride). Isolate the transport
+    // pool, prompt registry, and resource registry so per-agent discovery
+    // neither collides with the parent session's pool lease (same sessionId)
+    // nor overwrites/leaks entries in the parent's prompt/resource registries.
+    if (hasAgentMcpServers) {
+      const sessionServers = base.getMcpServers?.() ?? {};
+      const merged: Record<string, MCPServerConfig> = {
+        ...sessionServers,
+        ...agentMcpServers,
+      };
+      const promptRegistry = new PromptRegistry();
+      const resourceRegistry = new ResourceRegistry();
+      override.getMcpServers = () => merged;
+      override.getMcpTransportPool = () => undefined;
+      override.getPromptRegistry = () => promptRegistry;
+      override.getResourceRegistry = () => resourceRegistry;
+    }
 
     // Delegated rather than re-enacted. The three steps below used to be
     // inlined here, identical to the shared helper — and a second copy is a
@@ -557,6 +722,24 @@ async function createPerAgentConfig(
     });
     agentRegistry = override.getToolRegistry();
 
+    if (hasAgentMcpServers) {
+      // The status map is the remaining process-global, name-keyed MCP
+      // surface — see ToolRegistry.mcpStatusIsolated.
+      agentRegistry!.mcpStatusIsolated = true;
+      const serverNames = Object.keys(agentMcpServers);
+      const results = await Promise.allSettled(
+        serverNames.map((name) => agentRegistry!.discoverToolsForServer(name)),
+      );
+      for (let i = 0; i < results.length; i++) {
+        const result = results[i];
+        if (result.status === 'rejected') {
+          debugLogger.warn(
+            `Failed to discover per-agent MCP server "${serverNames[i]}" for agent "${agentId}": ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+          );
+        }
+      }
+    }
+
     if (authOverrides?.authType) {
       try {
         runtimeView = await createRuntimeContentGeneratorView(
@@ -575,6 +758,12 @@ async function createPerAgentConfig(
           'Failed to create per-agent ContentGenerator, falling back to parent:',
           error,
         );
+        // The debug log above is a no-op unless QWEN_DEBUG_LOG_FILE is
+        // set; keep the cause so spawn callers verifying a requested
+        // route can report it (missing API key, bad base URL, ...)
+        // instead of a bare "route did not materialize" (#10071).
+        contentGeneratorError =
+          error instanceof Error ? error.message : String(error);
       }
     }
 
@@ -582,14 +771,17 @@ async function createPerAgentConfig(
       config: override as Config,
       contentGenerator:
         dedicatedContentGenerator ??
-        (authOverrides?.authType ? undefined : base.getContentGenerator()),
+        (authOverrides?.authType
+          ? undefined
+          : base.getContentGenerator({ allowUninitialized: true })),
+      contentGeneratorError,
       runtimeView,
       cleanup,
     };
   } catch (error) {
     cleanup();
     if (agentRegistry) {
-      void agentRegistry.stop().catch((stopError) => {
+      await agentRegistry.stop().catch((stopError) => {
         debugLogger.error(
           'Failed to stop partially created agent tool registry:',
           stopError,
@@ -598,125 +790,6 @@ async function createPerAgentConfig(
     }
     throw error;
   }
-}
-
-interface ApprovalModeOverrideHooks {
-  acquireAutoApprovalOverride(): boolean;
-  releaseAutoApprovalOverride(): void;
-}
-
-function createApprovalModeConfigOverride(
-  base: Config,
-  mode: ApprovalMode,
-  hooks?: ApprovalModeOverrideHooks,
-): { config: Config; cleanup: () => void } {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const override = Object.create(base) as any;
-  const baseApprovalMode = base.getApprovalMode();
-  const initialMode = getTrustedInitialApprovalMode(base, mode);
-  let autoOverrideAcquired = false;
-  const acquireAutoOverride = () => {
-    if (autoOverrideAcquired || base.getApprovalMode() === ApprovalMode.AUTO) {
-      return;
-    }
-    if (hooks) {
-      autoOverrideAcquired = hooks.acquireAutoApprovalOverride();
-      return;
-    }
-    base.getPermissionManager?.()?.stripDangerousRulesForAutoMode();
-    autoOverrideAcquired = true;
-  };
-  const releaseAutoOverride = () => {
-    if (!autoOverrideAcquired) {
-      return;
-    }
-    if (hooks) {
-      hooks.releaseAutoApprovalOverride();
-    } else if (base.getApprovalMode() !== ApprovalMode.AUTO) {
-      base.getPermissionManager?.()?.restoreDangerousRules();
-    }
-    autoOverrideAcquired = false;
-  };
-
-  override.approvalMode = initialMode;
-  override.manualPlanExitNoticeEventState = {
-    ...(override.manualPlanExitNoticeEventState ?? {
-      version: 0,
-      kind: 'clear',
-    }),
-  };
-  override.getApprovalMode = Config.prototype.getApprovalMode;
-  override.prePlanMode =
-    initialMode === ApprovalMode.PLAN
-      ? baseApprovalMode === ApprovalMode.PLAN
-        ? base.getPrePlanMode()
-        : baseApprovalMode
-      : undefined;
-  override.approvalModeRevision = 0;
-
-  override.setApprovalMode = (
-    nextMode: ApprovalMode,
-    options?: Parameters<Config['setApprovalMode']>[1],
-  ) => {
-    const beforeMode = (override as Config).getApprovalMode();
-    const hadOwnPermissionManager = Object.prototype.hasOwnProperty.call(
-      override,
-      'permissionManager',
-    );
-    const ownPermissionManager = override.permissionManager;
-    override.permissionManager = null;
-    try {
-      Config.prototype.setApprovalMode.call(
-        override as Config,
-        nextMode,
-        options,
-      );
-    } finally {
-      if (hadOwnPermissionManager) {
-        override.permissionManager = ownPermissionManager;
-      } else {
-        delete override.permissionManager;
-      }
-    }
-
-    const afterMode = (override as Config).getApprovalMode();
-    if (beforeMode !== ApprovalMode.AUTO && afterMode === ApprovalMode.AUTO) {
-      acquireAutoOverride();
-    } else if (
-      beforeMode === ApprovalMode.AUTO &&
-      afterMode !== ApprovalMode.AUTO
-    ) {
-      releaseAutoOverride();
-    }
-  };
-  override.autoModeDenialState = createDenialState();
-
-  const cleanup = () => {
-    releaseAutoOverride();
-  };
-
-  if (
-    initialMode === ApprovalMode.AUTO &&
-    base.getApprovalMode() !== ApprovalMode.AUTO
-  ) {
-    acquireAutoOverride();
-  }
-
-  return { config: override as Config, cleanup };
-}
-
-function getTrustedInitialApprovalMode(
-  base: Config,
-  mode: ApprovalMode,
-): ApprovalMode {
-  if (
-    !base.isTrustedFolder() &&
-    mode !== ApprovalMode.DEFAULT &&
-    mode !== ApprovalMode.PLAN
-  ) {
-    return ApprovalMode.DEFAULT;
-  }
-  return mode;
 }
 
 function createRunInContext(

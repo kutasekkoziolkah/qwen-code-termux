@@ -4,15 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { SessionStartupConfigError } from '@qwen-code/acp-bridge/sessionStartupConfig';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import { promises as fs } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { connect } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import WebSocket from 'ws';
 import type {
+  BridgeSession,
   BridgeSessionSummary,
   HttpAcpBridge,
 } from '@qwen-code/acp-bridge/bridgeTypes';
@@ -20,6 +23,7 @@ import type {
   BridgeEvent,
   SessionReplaySnapshot,
 } from '@qwen-code/acp-bridge/eventBus';
+import type { ServeSessionSupportedCommandsStatus } from '@qwen-code/acp-bridge/status';
 import {
   SessionArtifactAuthorizationError,
   SessionArtifactValidationError,
@@ -35,26 +39,33 @@ import {
   SessionNotFoundError,
   SessionShellClientRequiredError,
   SessionShellDisabledError,
+  SystemOverloadedError,
   TotalSessionLimitExceededError,
 } from '@qwen-code/acp-bridge/bridgeErrors';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { SessionOrganizationService } from '@qwen-code/qwen-code-core/services/session-organization-service.js';
 import {
-  SessionOrganizationService,
-  SessionIdCaseConflictError,
-  SessionService,
-  Storage,
   readSessionPrs,
   upsertSessionPr,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/services/session-pr-service.js';
+import {
+  SessionIdCaseConflictError,
+  SessionService,
+} from '@qwen-code/qwen-code-core/services/sessionService.js';
 import {
   resetHomeEnvBootstrapForTesting,
   SettingScope,
   SETTINGS_DIRECTORY_NAME,
-} from '../../config/settings.js';
-import { WorkspaceVoiceError } from '../../services/voice-service.js';
+} from '@qwen-code/settings/config/settings.js';
+import { WorkspaceVoiceError } from '@qwen-code/serve/support/services/voice-service.js';
+import {
+  clearPersistedSessionListCacheForTest,
+  listWorkspaceSessionsForResponse,
+} from '../server/session-list.js';
 import {
   SetupGithubError,
   type SetupGithubResult,
-} from '../../services/setup-github.js';
+} from '@qwen-code/serve/support/services/setup-github.js';
 import {
   MAX_READ_BYTES,
   MAX_TEXT_CURSOR_CHARS,
@@ -67,8 +78,13 @@ import {
   WorkspaceSettingsPartialPersistError,
   type DaemonWorkspaceService,
 } from '../workspace-service/types.js';
-import { type AcpHttpHandle, mountAcpHttp } from './index.js';
+import {
+  type AcpHttpHandle,
+  type MountAcpHttpOptions,
+  mountAcpHttp,
+} from './index.js';
 import { CdpTunnelRegistry } from '../cdp-tunnel/cdp-tunnel-registry.js';
+import { isManagedTerminalUpgradePath } from '../managed-local-web.js';
 import {
   mountWorkspaceMemoryRememberRoutes,
   WorkspaceRememberTaskLane,
@@ -80,9 +96,14 @@ import {
   type WorkspaceRuntime,
 } from '../workspace-registry.js';
 import { SessionArchiveCoordinator } from '../server/session-archive.js';
+import {
+  PersistedSessionListCache,
+  type PersistedSessionListCacheStatus,
+} from '../server/persisted-session-list-cache.js';
 import { createRequestedSessionIdAdmission } from '../session-id-admission.js';
 import { CredentialStore } from '../local-control/credentials.js';
 import { tagListener } from '../local-control/listener-identity.js';
+import { parseAllowOriginPatterns } from '../auth.js';
 import {
   MAX_TRUST_REASON_LENGTH,
   MAX_VOICE_MODEL_LENGTH,
@@ -90,6 +111,7 @@ import {
 import { AcpDispatcher } from './dispatch.js';
 import { ConnectionRegistry } from './connection-registry.js';
 import type { TransportStream } from './transport-stream.js';
+import { expectWithinLatencyBudget } from '@qwen-code/serve/support/test-utils/latency-budget.js';
 
 const stdioMocks = vi.hoisted(() => ({
   writeStderrLine: vi.fn(),
@@ -99,14 +121,20 @@ const setupGithubMocks = vi.hoisted(() => ({
   setupGithub: vi.fn(),
 }));
 
-vi.mock('../../utils/stdioHelpers.js', () => ({
-  writeStderrLine: stdioMocks.writeStderrLine,
-}));
-
-vi.mock('../../services/setup-github.js', async () => {
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', async () => {
   const actual = await vi.importActual<
-    typeof import('../../services/setup-github.js')
-  >('../../services/setup-github.js');
+    typeof import('@qwen-code/serve/support/utils/stdioHelpers.js')
+  >('@qwen-code/serve/support/utils/stdioHelpers.js');
+  return {
+    ...actual,
+    writeStderrLine: stdioMocks.writeStderrLine,
+  };
+});
+
+vi.mock('@qwen-code/serve/support/services/setup-github.js', async () => {
+  const actual = await vi.importActual<
+    typeof import('@qwen-code/serve/support/services/setup-github.js')
+  >('@qwen-code/serve/support/services/setup-github.js');
   return {
     ...actual,
     setupGithub: setupGithubMocks.setupGithub,
@@ -205,6 +233,8 @@ class FakeBridge {
   honorRequestedSessionId = true;
   spawnAttached = false;
   spawnClientId: string | undefined = 'client-1';
+  suspendClientWorkflowApprovals =
+    vi.fn<HttpAcpBridge['suspendClientWorkflowApprovals']>();
   loadRequests: Array<{
     sessionId: string;
     historyReplay?: string;
@@ -213,6 +243,8 @@ class FakeBridge {
   resumeRequests: string[] = [];
   replaySnapshot: SessionReplaySnapshot | undefined;
   loadState: Record<string, unknown> = { replayed: true };
+  generatedUi: BridgeSession['generatedUi'];
+  branchGeneratedUi: BridgeSession['generatedUi'];
   loadPartial: true | undefined;
   loadReplayError: string | undefined;
   branchRequests: Array<{
@@ -236,6 +268,7 @@ class FakeBridge {
       workspaceCwd: TEST_WORKSPACE,
       attached: this.spawnAttached,
       clientId: this.spawnClientId,
+      ...(this.generatedUi ? { generatedUi: this.generatedUi } : {}),
     };
   }
   async killSession(sessionId: string) {
@@ -261,6 +294,7 @@ class FakeBridge {
       attached: this.loadAttached,
       clientId: 'client-load',
       state: this.loadState,
+      ...(this.generatedUi ? { generatedUi: this.generatedUi } : {}),
       ...(this.loadPartial ? { partial: this.loadPartial } : {}),
       ...(this.loadReplayError ? { replayError: this.loadReplayError } : {}),
     };
@@ -283,6 +317,9 @@ class FakeBridge {
       workspaceCwd: TEST_WORKSPACE,
       attached: this.branchAttached,
       clientId: 'client-branch',
+      ...(this.branchGeneratedUi
+        ? { generatedUi: this.branchGeneratedUi }
+        : {}),
       state: this.loadState,
       displayName: req.name ?? 'Branch',
       forkedFrom: { sessionId, displayName: sessionId },
@@ -301,6 +338,7 @@ class FakeBridge {
       attached: true,
       clientId: 'client-resume',
       state: { resumed: true },
+      ...(this.generatedUi ? { generatedUi: this.generatedUi } : {}),
     };
   }
 
@@ -374,6 +412,18 @@ class FakeBridge {
     return { modelServiceId: 'qwen-max' };
   }
 
+  lastWorkflowMode:
+    | { sessionId: string; value: string; context?: { clientId?: string } }
+    | undefined;
+  async setSessionConfigOption(
+    sessionId: string,
+    request: { value: string },
+    context?: { clientId?: string },
+  ) {
+    this.lastWorkflowMode = { sessionId, value: request.value, context };
+    return { configOptions: [] };
+  }
+
   lastApprovalMode: string | undefined;
   async setSessionApprovalMode(_s: string, mode: string) {
     this.lastApprovalMode = mode;
@@ -417,7 +467,9 @@ class FakeBridge {
       },
     };
   }
-  async getSessionSupportedCommandsStatus(sessionId: string) {
+  async getSessionSupportedCommandsStatus(
+    sessionId: string,
+  ): Promise<ServeSessionSupportedCommandsStatus> {
     return { v: 1, sessionId, availableCommands: [], availableSkills: [] };
   }
   /** Per-session in-memory pr bindings, mirroring the real bridge's
@@ -431,10 +483,14 @@ class FakeBridge {
     sessionId: string;
     prs: Array<{ number: number; url: string }>;
   }> = [];
+  setSessionPrsCalls: Array<{
+    sessionId: string;
+    prs: Array<{ number: number; url: string }>;
+  }> = [];
   /** Shared seed/update call sequence — pins that hydration runs BEFORE the
    * mutation (a seed-after-mutation order would let the bridge publish an
    * event carrying only this-daemon-lifetime bindings). */
-  metadataCallLog: Array<'seed' | 'update'> = [];
+  metadataCallLog: Array<'seed' | 'update' | 'set'> = [];
 
   seedSessionPrs(
     sessionId: string,
@@ -444,6 +500,18 @@ class FakeBridge {
     this.seedSessionPrsCalls.push({ sessionId, prs });
     const existing = this.metadataPrsBySession.get(sessionId) ?? [];
     if (existing.length > 0) return;
+    this.metadataPrsBySession.set(
+      sessionId,
+      prs.map(({ number, url }) => ({ number, url })),
+    );
+  }
+
+  setSessionPrs(
+    sessionId: string,
+    prs: Array<{ number: number; url: string }>,
+  ) {
+    this.metadataCallLog.push('set');
+    this.setSessionPrsCalls.push({ sessionId, prs });
     this.metadataPrsBySession.set(
       sessionId,
       prs.map(({ number, url }) => ({ number, url })),
@@ -503,8 +571,14 @@ class FakeBridge {
     this.cancelled.push(sessionId);
   }
   closeGate: Promise<void> | undefined;
-  async closeSession(sessionId: string) {
+  closeSessionCalls: Array<{ sessionId: string; closeOpts?: unknown }> = [];
+  async closeSession(
+    sessionId: string,
+    _context?: unknown,
+    closeOpts?: unknown,
+  ) {
     this.closedSessions.push(sessionId);
+    this.closeSessionCalls.push({ sessionId, closeOpts });
     if (this.closeGate) await this.closeGate;
     if (this.closeError) throw this.closeError;
     if (this.closeShouldThrow) throw new Error('bridge close failed');
@@ -544,13 +618,116 @@ class FakeBridge {
       ...(context !== undefined ? { context } : {}),
     });
     if (this.shellError !== undefined) throw this.shellError;
-    return { exitCode: 0, output: `$ ${command}`, aborted: false };
+    return {
+      exitCode: 0,
+      output: `$ ${command}`,
+      aborted: false,
+      timedOut: false,
+    };
   }
   async getSessionContextUsageStatus(sessionId: string) {
     return { sessionId, used: 100, total: 1000 };
   }
-  async getSessionTasksStatus(sessionId: string) {
+  lastSessionTasksOptions:
+    | { includeWorkflows?: boolean; includeMonitorEvents?: boolean }
+    | undefined;
+  async getSessionTasksStatus(
+    sessionId: string,
+    opts?: { includeWorkflows?: boolean; includeMonitorEvents?: boolean },
+  ) {
+    this.lastSessionTasksOptions = opts;
     return { sessionId, tasks: [] };
+  }
+  async getSessionTaskRuntime(sessionId: string, taskId: string) {
+    return {
+      v: 1 as const,
+      sessionId,
+      taskId,
+      runtime: { outputTail: 'ready' },
+    };
+  }
+  async getSessionAgentsStatus(sessionId: string) {
+    return { sessionId, tasks: [] };
+  }
+  async getSessionAgentTrace(sessionId: string, rootAgentId?: string) {
+    return {
+      v: 1 as const,
+      sessionId,
+      nodes: [],
+      rootAgentIds: rootAgentId ? [rootAgentId] : [],
+      warnings: [],
+    };
+  }
+  async listSessionAttachments() {
+    return [
+      {
+        type: 'resource' as const,
+        attachmentId: 'notes.txt',
+        mimeType: 'text/plain',
+        size: 5,
+      },
+    ];
+  }
+
+  lastCancelledTask:
+    | {
+        sessionId: string;
+        taskId: string;
+        kind: Parameters<HttpAcpBridge['cancelSessionTask']>[2];
+        context: Parameters<HttpAcpBridge['cancelSessionTask']>[3];
+        source: Parameters<HttpAcpBridge['cancelSessionTask']>[4];
+      }
+    | undefined;
+  async cancelSessionTask(
+    sessionId: string,
+    taskId: string,
+    kind: Parameters<HttpAcpBridge['cancelSessionTask']>[2],
+    context: Parameters<HttpAcpBridge['cancelSessionTask']>[3],
+    source?: Parameters<HttpAcpBridge['cancelSessionTask']>[4],
+  ) {
+    this.lastCancelledTask = { sessionId, taskId, kind, context, source };
+    return { cancelled: true };
+  }
+  lastWorkflowAction:
+    | {
+        sessionId: string;
+        taskId: string;
+        action: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[2];
+        context: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[3];
+        input: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[4];
+      }
+    | undefined;
+  async controlSessionWorkflowTask(
+    sessionId: string,
+    taskId: string,
+    action: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[2],
+    context: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[3],
+    input: Parameters<HttpAcpBridge['controlSessionWorkflowTask']>[4],
+  ) {
+    this.lastWorkflowAction = { sessionId, taskId, action, context, input };
+    return { changed: true, status: 'running' as const };
+  }
+  lastSavedWorkflowRead: { sessionId: string; name: string } | undefined;
+  async getSessionSavedWorkflow(sessionId: string, name: string) {
+    this.lastSavedWorkflowRead = { sessionId, name };
+    return {
+      v: 1 as const,
+      sessionId,
+      name,
+      workflow:
+        name === 'deep-review'
+          ? {
+              v: 1 as const,
+              sessionId,
+              name,
+              source: 'project' as const,
+              scriptPath: `${TEST_WORKSPACE}/.qwen/workflows/deep-review.js`,
+              script:
+                "export const meta = { name: 'deep-review', description: 'd' }",
+              meta: { name: 'deep-review', description: 'd' },
+            }
+          : null,
+    };
   }
   async getSessionLspStatus(sessionId: string) {
     return {
@@ -577,6 +754,9 @@ class FakeBridge {
   lastArtifactListContext:
     | Parameters<HttpAcpBridge['getSessionArtifacts']>[1]
     | undefined;
+  lastArtifactListFilter:
+    | Parameters<HttpAcpBridge['getSessionArtifacts']>[2]
+    | undefined;
   lastRemovedArtifact:
     | {
         sessionId: string;
@@ -587,9 +767,11 @@ class FakeBridge {
   async getSessionArtifacts(
     sessionId: string,
     context: Parameters<HttpAcpBridge['getSessionArtifacts']>[1],
+    filter?: Parameters<HttpAcpBridge['getSessionArtifacts']>[2],
   ) {
     this.lastArtifactListSessionId = sessionId;
     this.lastArtifactListContext = context;
+    this.lastArtifactListFilter = filter;
     return {
       v: 1,
       sessionId,
@@ -633,6 +815,8 @@ class FakeBridge {
     originatorClientId: string;
   }> = [];
   runtimeMcpRemoves: Array<{ name: string; originatorClientId: string }> = [];
+  workspaceMemoryRememberCalls: Array<Record<string, unknown>> = [];
+  workspaceMemoryForgetCalls: Array<Record<string, unknown>> = [];
   runtimeMcpAddResult: {
     shadowedSettings?: boolean;
     skipped?: boolean;
@@ -667,10 +851,16 @@ class FakeBridge {
       originatorClientId,
     };
   }
-  async runWorkspaceMemoryRemember() {
-    return { summary: 'remembered', filesTouched: [], touchedScopes: [] };
+  async runWorkspaceMemoryRemember(request: Record<string, unknown>) {
+    this.workspaceMemoryRememberCalls.push(request);
+    return {
+      summary: 'remembered',
+      filesTouched: ['/mem/project/remembered.md'],
+      touchedScopes: ['project'],
+    };
   }
-  async runWorkspaceMemoryForget() {
+  async runWorkspaceMemoryForget(request: Record<string, unknown>) {
+    this.workspaceMemoryForgetCalls.push(request);
     return {
       summary: 'forgot',
       removedEntries: [],
@@ -733,6 +923,16 @@ const fakeWorkspace = {
       accepted: true,
       ...(request as Record<string, unknown>),
       requiresOperatorAction: true,
+    };
+  },
+  async grantWorkspaceTrust() {
+    return {
+      v: 1,
+      workspaceCwd: TEST_WORKSPACE,
+      folderTrustEnabled: true,
+      effective: { state: 'trusted', source: 'file' },
+      explicitTrustLevel: 'TRUST_FOLDER',
+      requiresDaemonRestartForChanges: false,
     };
   },
   async getWorkspacePermissionsStatus() {
@@ -896,11 +1096,14 @@ async function* readSseRaw(
   }
 }
 
+// The frame budget starts at 15 s: a contended CI runner (many vitest
+// workers per CPU) stalls the event loop for seconds, and a 2 s budget
+// aborts healthy streams. Call sites that assert silence pass their own.
 /** Read the next N RAW data frames (with `id:` lines) from an SSE response. */
 async function takeRawFrames(
   res: Response,
   n: number,
-  timeoutMs = 2000,
+  timeoutMs = 15_000,
 ): Promise<string[]> {
   const out: string[] = [];
   const ac = new AbortController();
@@ -921,7 +1124,7 @@ async function takeRawFrames(
 async function takeFrames(
   res: Response,
   n: number,
-  timeoutMs = 2000,
+  timeoutMs = 15_000,
 ): Promise<unknown[]> {
   const out: unknown[] = [];
   const ac = new AbortController();
@@ -942,7 +1145,7 @@ function frameReader(res: Response) {
   const ac = new AbortController();
   const iterator = readSse(res, ac.signal)[Symbol.asyncIterator]();
   return {
-    async next(timeoutMs = 2000): Promise<unknown> {
+    async next(timeoutMs = 15_000): Promise<unknown> {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -966,7 +1169,7 @@ function frameReader(res: Response) {
 
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 2000,
+  timeoutMs = 15_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1473,6 +1676,119 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     ]);
   });
 
+  it.each([
+    ['session/new', true],
+    ['session/new', false],
+    ['session/load', true],
+    ['session/load', false],
+    ['session/resume', true],
+    ['session/resume', false],
+  ] as const)(
+    '%s forwards owning-session Generated UI enabled=%s in both wire shapes',
+    async (method, enabled) => {
+      bridge.generatedUi = {
+        version: 1,
+        enabled,
+        ...(enabled ? {} : { reason: 'setting-disabled' }),
+      };
+      bridge.loadState = {};
+      const connId = await initialize();
+      const stream = await openStream(connId);
+      const frames = takeFrames(stream, 1);
+      const forgedStatus = { version: 1, enabled: !enabled };
+      const ack = await post(connId, {
+        jsonrpc: '2.0',
+        id: 72,
+        method,
+        params: {
+          ...(method === 'session/new'
+            ? { cwd: TEST_WORKSPACE }
+            : { sessionId: 'loaded-1' }),
+          generatedUi: forgedStatus,
+          _meta: { generatedUi: forgedStatus },
+        },
+      });
+      expect(ack.status).toBe(202);
+      const [reply] = (await frames) as Array<{
+        result: Record<string, unknown>;
+      }>;
+      expect(reply.result['generatedUi']).toEqual(bridge.generatedUi);
+      expect(reply.result['_meta']).toMatchObject({
+        generatedUi: bridge.generatedUi,
+      });
+    },
+  );
+
+  it.each(['session/new', 'session/load', 'session/resume'])(
+    '%s does not grant Generated UI from client or restored-state metadata',
+    async (method) => {
+      const forgedStatus = { version: 1, enabled: true };
+      bridge.loadState = {
+        generatedUi: forgedStatus,
+        _meta: { generatedUi: forgedStatus, other: { value: 1 } },
+      };
+      const connId = await initialize();
+      const stream = await openStream(connId);
+      const frames = takeFrames(stream, 1);
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 73,
+        method,
+        params: {
+          ...(method === 'session/new'
+            ? { cwd: TEST_WORKSPACE }
+            : { sessionId: 'loaded-1' }),
+          generatedUi: forgedStatus,
+          _meta: { generatedUi: forgedStatus },
+        },
+      });
+      const [reply] = (await frames) as Array<{
+        result: Record<string, unknown>;
+      }>;
+      expect(reply.result).not.toHaveProperty('generatedUi');
+      expect(reply.result).not.toHaveProperty('_meta.generatedUi');
+      if (method === 'session/load') {
+        expect(reply.result['_meta']).toEqual({ other: { value: 1 } });
+      }
+    },
+  );
+
+  it.each([true, false, undefined])(
+    'session/fork returns the new owner Generated UI enabled=%s without inheriting the parent',
+    async (enabled) => {
+      bridge.generatedUi = { version: 1, enabled: enabled !== true };
+      bridge.branchGeneratedUi =
+        enabled === undefined ? undefined : { version: 1, enabled };
+      const connId = await initialize();
+      const stream = await openStream(connId);
+      const frames = takeFrames(stream, 2);
+      await newSession(connId);
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 74,
+        method: 'session/fork',
+        params: {
+          sessionId: 'sess-1',
+          generatedUi: bridge.generatedUi,
+          _meta: { generatedUi: bridge.generatedUi },
+        },
+      });
+      const [, reply] = (await frames) as Array<{
+        result: Record<string, unknown>;
+      }>;
+      expect(reply.result['sessionId']).toBe('branch-1');
+      if (enabled === undefined) {
+        expect(reply.result).not.toHaveProperty('generatedUi');
+        expect(reply.result).not.toHaveProperty('_meta.generatedUi');
+      } else {
+        expect(reply.result['generatedUi']).toEqual(bridge.branchGeneratedUi);
+        expect(reply.result['_meta']).toMatchObject({
+          generatedUi: bridge.branchGeneratedUi,
+        });
+      }
+    },
+  );
+
   it('does not grant session ownership until the reply is delivered', async () => {
     const connId = await initialize();
     await post(connId, {
@@ -1672,6 +1988,34 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
   });
 
+  it.each(['agent-host', 'agent'])(
+    'session/new rejects the reserved %s source',
+    async (sourceType) => {
+      const connId = await initialize();
+      const connStream = await openStream(connId);
+      const got = takeFrames(connStream, 1);
+      await new Promise((r) => setTimeout(r, 50));
+      const ack = await post(connId, {
+        jsonrpc: '2.0',
+        id: 91,
+        method: 'session/new',
+        params: { cwd: '/ws', sourceType, sourceId: 'ag_x' },
+      });
+      expect(ack.status).toBe(202);
+      const [frame] = (await got) as Array<{
+        id: number;
+        error: { code: number; data?: { errorKind?: string } };
+      }>;
+      expect(frame).toMatchObject({
+        id: 91,
+        error: {
+          code: -32602,
+          data: { errorKind: 'reserved_session_source' },
+        },
+      });
+    },
+  );
+
   it('maps workspace session admission failures to retryable RPC error data', async () => {
     bridge.spawnOrAttach = async () => {
       throw new SessionLimitExceededError(20);
@@ -1745,6 +2089,123 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       retryable: true,
     });
   });
+
+  it('maps load admission failures to retryable RPC error data', async () => {
+    bridge.spawnOrAttach = async () => {
+      throw new SystemOverloadedError('event_loop_lag', 0.4, 1500);
+    };
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    const ack = await post(connId, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'session/new',
+      params: { cwd: TEST_WORKSPACE },
+    });
+    expect(ack.status).toBe(202);
+    const [frame] = (await got) as Array<{
+      id: number;
+      error: {
+        code: number;
+        data: {
+          errorKind: string;
+          httpStatus: number;
+          retryable: boolean;
+          reason: string;
+          loadRatio: number;
+          eventLoopLagP99Ms: number;
+        };
+      };
+    }>;
+    expect(frame.id).toBe(3);
+    expect(frame.error.code).toBe(-32603);
+    expect(frame.error.data).toMatchObject({
+      errorKind: 'system_overloaded',
+      httpStatus: 503,
+      retryable: true,
+      reason: 'event_loop_lag',
+      loadRatio: 0.4,
+      eventLoopLagP99Ms: 1500,
+    });
+  });
+
+  it.each(['full', 'summary'] as const)(
+    'accepts the daemon eventDetailMode extension over ACP: %s',
+    async (eventDetailMode) => {
+      const send = vi.spyOn(bridge, 'sendPrompt');
+      const connId = await initialize();
+      await newSession(connId);
+      const ack = await post(connId, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'sess-1',
+          prompt: [{ type: 'text', text: 'hello' }],
+          eventDetailMode,
+        },
+      });
+      expect(ack.status).toBe(202);
+      await vi.waitFor(() =>
+        expect(send).toHaveBeenCalledWith(
+          'sess-1',
+          expect.objectContaining({ eventDetailMode }),
+          expect.any(AbortSignal),
+          expect.anything(),
+        ),
+      );
+    },
+  );
+
+  it.each([
+    { meta: undefined, context: {} },
+    { meta: { 'qwen.daemon.submittedPrompt': 'forged' }, context: {} },
+    {
+      meta: {
+        'qwen.submittedPrompt': 'label',
+        'qwen.daemon.channelPromptAuthorization': 'revoked-worker',
+      },
+      context: {},
+    },
+    {
+      meta: { 'qwen.submittedPrompt': ' original text\n' },
+      context: { submittedPrompt: ' original text\n' },
+    },
+  ])(
+    'admits only public submission declarations over ACP HTTP: $meta',
+    async ({ meta, context }) => {
+      const send = vi.spyOn(bridge, 'sendPrompt');
+      const connId = await initialize();
+      await newSession(connId);
+      const ack = await post(connId, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'sess-1',
+          prompt: [{ type: 'text', text: 'wrapper' }],
+          ...(meta ? { _meta: meta } : {}),
+        },
+      });
+      expect(ack.status).toBe(202);
+      await vi.waitFor(() => expect(send).toHaveBeenCalled());
+      expect(send).toHaveBeenCalledWith(
+        'sess-1',
+        expect.anything(),
+        expect.any(AbortSignal),
+        expect.objectContaining({
+          ...context,
+        }),
+      );
+      if (Object.keys(context).length === 0) {
+        expect((send.mock.calls[0] as unknown[])[3]).not.toHaveProperty(
+          'submittedPrompt',
+        );
+      }
+    },
+  );
 
   it('prompt streams session/update then the final result', async () => {
     bridge.promptBehavior = async (_s, q) => {
@@ -2272,6 +2733,252 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
     } finally {
       reader.close();
+    }
+  });
+
+  it('suspends the designated workflow voter after remote grace while its prompt runs', async () => {
+    const connId = await initialize();
+    await newSession(connId);
+    const conn = acpHandle!.registry.get(connId)!;
+    conn.preserveRunningPromptsOnDisconnect = true;
+    const originalStream = await openStream(connId, 'sess-1');
+    await waitUntil(() => bridge.subscribeCalls.length === 1);
+    const binding = conn.sessions.get('sess-1')!;
+    const resume = vi.fn();
+    bridge.suspendClientWorkflowApprovals.mockReturnValue(resume);
+    let finishPrompt!: () => void;
+    const promptFinished = new Promise<void>((resolve) => {
+      finishPrompt = resolve;
+    });
+    bridge.promptBehavior = async () => {
+      await promptFinished;
+      return { stopReason: 'end_turn' };
+    };
+    try {
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'sess-1',
+          prompt: [{ type: 'text', text: 'Follow-up' }],
+        },
+      });
+      await waitUntil(() => binding.promptAbort !== undefined);
+      conn.detachSessionStream('sess-1', binding.stream!, 1);
+      await originalStream.body?.cancel().catch(() => {});
+      await waitUntil(
+        () => bridge.suspendClientWorkflowApprovals.mock.calls.length > 0,
+      );
+      expect(
+        bridge.suspendClientWorkflowApprovals,
+      ).toHaveBeenCalledExactlyOnceWith('sess-1', 'client-1');
+      expect(binding.promptAbort?.signal.aborted).toBe(false);
+      expect(conn.ownsSession('sess-1')).toBe(true);
+      expect(conn.pending.size).toBe(0);
+      const resumed = await openStream(connId, 'sess-1');
+      expect(resume).toHaveBeenCalledTimes(1);
+      await resumed.body?.cancel().catch(() => {});
+    } finally {
+      finishPrompt();
+      await originalStream.body?.cancel().catch(() => {});
+    }
+  });
+
+  it.each([
+    'disconnect',
+    'observer RPC error',
+    'forbidden vote',
+    'cross-connection vote',
+    'originator RPC error',
+  ] as const)(
+    'handles workflow approval copies independently through %s',
+    async (failure) => {
+      const vote = vi
+        .spyOn(bridge, 'respondToSessionPermission')
+        .mockReturnValue(true);
+      const ownerId = await initialize();
+      await newSession(ownerId);
+      const owner = acpHandle!.registry.get(ownerId)!;
+      const ownerReader = frameReader(await openStream(ownerId, 'sess-1'));
+      await waitUntil(() => bridge.queues.has('sess-1'));
+      const ownerQueue = bridge.queues.get('sess-1')!;
+      const originatorClientId = owner.sessions.get('sess-1')!.clientId;
+      expect(originatorClientId).toBe('client-1');
+      const observerId = await initialize();
+      bridge.spawnClientId = 'observer-client';
+      await newSession(observerId);
+      const observer = acpHandle!.registry.get(observerId)!;
+      const observerReader = frameReader(
+        await openStream(observerId, 'sess-1'),
+      );
+      try {
+        await waitUntil(() => bridge.queues.get('sess-1') !== ownerQueue);
+        const observerQueue = bridge.queues.get('sess-1')!;
+        const permission = {
+          type: 'permission_request',
+          originatorClientId,
+          data: {
+            requestId: 'workflow-approval',
+            sessionId: 'sess-1',
+            toolCall: {
+              toolCallId: 'workflow-tool',
+              title: 'Edit fixture',
+              _meta: {
+                workflowApproval: true,
+                backgroundWorkflowApproval: true,
+              },
+            },
+            options: [{ optionId: 'allow', name: 'Allow' }],
+          },
+        } as const;
+        ownerQueue.push(permission);
+        observerQueue.push(permission);
+        const ownerFrame = (await ownerReader.next()) as { id: string };
+        // Outbound request ids are minted per connection: each copy has
+        // its own.
+        const observerFrame = (await observerReader.next()) as { id: string };
+        expect(observerFrame.id).not.toBe(ownerFrame.id);
+        expect(owner.pending.size).toBe(1);
+        expect(observer.pending.size).toBe(1);
+        const selected = {
+          outcome: { outcome: 'selected', optionId: 'allow' },
+        };
+        if (failure === 'disconnect') {
+          await fetch(`${base}/acp`, {
+            method: 'DELETE',
+            headers: { 'acp-connection-id': observerId },
+          });
+          await waitUntil(() => observer.pending.size === 0);
+        } else {
+          if (failure === 'forbidden vote') {
+            vote.mockImplementationOnce(() => {
+              throw new PermissionForbiddenError(
+                'workflow-approval',
+                'sess-1',
+                'designated_mismatch',
+              );
+            });
+          }
+          const votes =
+            failure === 'forbidden vote' || failure === 'cross-connection vote';
+          await post(
+            failure === 'originator RPC error' ? ownerId : observerId,
+            {
+              jsonrpc: '2.0',
+              // A real observer answers its own copy; a co-owner may also
+              // answer the owner's copy by its id.
+              id:
+                failure === 'observer RPC error'
+                  ? observerFrame.id
+                  : ownerFrame.id,
+              ...(votes
+                ? { result: selected }
+                : { error: { code: -32603, message: 'Client failure' } }),
+            },
+          );
+          if (votes) {
+            await waitUntil(() => vote.mock.calls.length > 0);
+          }
+        }
+        if (failure === 'cross-connection vote') {
+          // The vote resolves the approval and drops only the voter's own
+          // copy; the owner's copy stays until the bridge reports it
+          // resolved.
+          expect(vote).toHaveBeenCalledExactlyOnceWith(
+            'sess-1',
+            'workflow-approval',
+            selected,
+            expect.any(Object),
+          );
+          expect(observer.pending.size).toBe(0);
+          expect(owner.pending.has(ownerFrame.id)).toBe(true);
+          ownerQueue.push({
+            type: 'permission_resolved',
+            data: { requestId: 'workflow-approval', sessionId: 'sess-1' },
+          });
+          await waitUntil(() => owner.pending.size === 0);
+          return;
+        }
+        if (failure !== 'originator RPC error') {
+          expect(owner.pending.has(ownerFrame.id)).toBe(true);
+          expect(vote).toHaveBeenCalledTimes(
+            failure === 'forbidden vote' ? 1 : 0,
+          );
+          await post(ownerId, {
+            jsonrpc: '2.0',
+            id: ownerFrame.id,
+            result: selected,
+          });
+        }
+        await waitUntil(() => owner.pending.size === 0);
+        expect(vote).toHaveBeenCalledTimes(
+          failure === 'forbidden vote' ? 2 : 1,
+        );
+        expect(vote.mock.calls.at(-1)).toEqual([
+          'sess-1',
+          'workflow-approval',
+          failure === 'originator RPC error'
+            ? { outcome: { outcome: 'cancelled' } }
+            : selected,
+          expect.any(Object),
+        ]);
+        if (failure !== 'disconnect') {
+          expect(observer.pending.size).toBe(1);
+          observerQueue.push({
+            type: 'permission_resolved',
+            data: { requestId: 'workflow-approval', sessionId: 'sess-1' },
+          });
+          await waitUntil(() => observer.pending.size === 0);
+        }
+      } finally {
+        ownerReader.close();
+        observerReader.close();
+      }
+    },
+  );
+
+  it('ends an origin-less background workflow approval on the holding connection RPC error', async () => {
+    // A cron or runtime-goal turn has no originator, so its run's approval
+    // carries none: the holder's error must still settle it.
+    const vote = vi
+      .spyOn(bridge, 'respondToSessionPermission')
+      .mockReturnValue(true);
+    const ownerId = await initialize();
+    await newSession(ownerId);
+    const owner = acpHandle!.registry.get(ownerId)!;
+    const ownerReader = frameReader(await openStream(ownerId, 'sess-1'));
+    try {
+      await waitUntil(() => bridge.queues.has('sess-1'));
+      bridge.queues.get('sess-1')!.push({
+        type: 'permission_request',
+        data: {
+          requestId: 'workflow-approval',
+          sessionId: 'sess-1',
+          toolCall: {
+            toolCallId: 'workflow-tool',
+            title: 'Edit fixture',
+            _meta: { workflowApproval: true, backgroundWorkflowApproval: true },
+          },
+          options: [{ optionId: 'allow', name: 'Allow' }],
+        },
+      });
+      const frame = (await ownerReader.next()) as { id: string };
+      expect(owner.pending.size).toBe(1);
+      await post(ownerId, {
+        jsonrpc: '2.0',
+        id: frame.id,
+        error: { code: -32603, message: 'Client failure' },
+      });
+      await waitUntil(() => owner.pending.size === 0);
+      expect(vote).toHaveBeenCalledExactlyOnceWith(
+        'sess-1',
+        'workflow-approval',
+        { outcome: { outcome: 'cancelled' } },
+        expect.any(Object),
+      );
+    } finally {
+      ownerReader.close();
     }
   });
 
@@ -3462,6 +4169,254 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(bridge.lastSetModel).toMatchObject({ modelId: 'qwen-max' });
   });
 
+  it('session/set_config_option (workflow_mode) reaches the same session owner with its lease', async () => {
+    const connId = await initialize();
+    await newSession(connId);
+    const sessStream = await openStream(connId, 'sess-1');
+    const got = takeFrames(sessStream, 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 91,
+      method: 'session/set_config_option',
+      params: { sessionId: 'sess-1', configId: 'workflow_mode', value: 'on' },
+    });
+    const [frame] = (await got) as Array<{ id: number; result?: unknown }>;
+    expect(frame).toMatchObject({ id: 91, result: {} });
+    expect(bridge.lastWorkflowMode).toMatchObject({
+      sessionId: 'sess-1',
+      value: 'on',
+      context: { clientId: expect.any(String) },
+    });
+  });
+
+  it.each(['on', 'off'])(
+    'rejects Workflow mode %s on an untrusted primary but keeps other setters available',
+    async (value) => {
+      await restartServer({ primaryTrusted: false });
+      const connId = await initialize();
+      await newSession(connId);
+      const reader = frameReader(await openStream(connId, 'sess-1'));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 91,
+        method: 'session/set_config_option',
+        params: { sessionId: 'sess-1', configId: 'workflow_mode', value },
+      });
+      expect(await reader.next()).toMatchObject({
+        id: 91,
+        error: {
+          code: -32003,
+          data: { errorKind: 'untrusted_workspace', httpStatus: 403 },
+        },
+      });
+      expect(bridge.lastWorkflowMode).toBeUndefined();
+
+      for (const [id, configId, configValue] of [
+        [92, 'model', 'qwen-max'],
+        [93, 'mode', 'default'],
+      ] as const) {
+        await post(connId, {
+          jsonrpc: '2.0',
+          id,
+          method: 'session/set_config_option',
+          params: { sessionId: 'sess-1', configId, value: configValue },
+        });
+        expect(await reader.next()).toMatchObject({ id, result: {} });
+      }
+      expect(bridge.lastSetModel).toMatchObject({ modelId: 'qwen-max' });
+      expect(bridge.lastApprovalMode).toBe('default');
+      reader.close();
+    },
+  );
+
+  it.each([false, true])(
+    'shapes Workflow mode across HTTP ACP surfaces for workspace trust %s',
+    async (trusted) => {
+      await restartServer({ primaryTrusted: trusted });
+      const context = await bridge.getSessionContextStatus('sess-1');
+      const workflow = {
+        id: 'workflow_mode',
+        name: 'Workflow mode',
+        category: 'other',
+        type: 'select',
+        currentValue: 'off',
+        options: [],
+        _meta: { 'qwen.workflowMode': { available: false, effective: false } },
+      };
+      const configOptions = [...context.state.configOptions, workflow];
+      const contextSpy = vi
+        .spyOn(bridge, 'getSessionContextStatus')
+        .mockImplementation(async (sessionId) => ({
+          ...context,
+          sessionId,
+          state: { configOptions },
+        }));
+      bridge.loadState = { configOptions, _meta: { marker: 'preserved' } };
+      const expectedRoutable = configOptions.filter(
+        (option) =>
+          option.id !== 'reasoning_effort' &&
+          (trusted || option.id !== 'workflow_mode'),
+      );
+      const expectedRaw = configOptions.filter(
+        (option) => trusted || option.id !== 'workflow_mode',
+      );
+      const connId = await initialize();
+      const connection = frameReader(await openStream(connId));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 90,
+        method: 'session/new',
+        params: {},
+      });
+      expect(await connection.next()).toMatchObject({
+        id: 90,
+        result: { configOptions: expectedRoutable },
+      });
+
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 91,
+        method: '_qwen/session/context',
+        params: { sessionId: 'sess-1' },
+      });
+      expect(await connection.next()).toMatchObject({
+        id: 91,
+        result: { state: { configOptions: expectedRaw } },
+      });
+
+      for (const [id, method] of [
+        [92, 'session/load'],
+        [93, 'session/resume'],
+        [94, 'session/fork'],
+      ] as const) {
+        await post(connId, {
+          jsonrpc: '2.0',
+          id,
+          method,
+          params: { sessionId: 'sess-1' },
+        });
+        expect(await connection.next()).toMatchObject({
+          id,
+          result: { configOptions: expectedRoutable },
+        });
+      }
+
+      contextSpy.mockRejectedValueOnce(new Error('context unavailable'));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 95,
+        method: 'session/load',
+        params: { sessionId: 'sess-1' },
+      });
+      expect(await connection.next()).toMatchObject({
+        id: 95,
+        result: { configOptions: expectedRaw, _meta: { marker: 'preserved' } },
+      });
+
+      const session = frameReader(await openStream(connId, 'sess-1'));
+      const update = { sessionUpdate: 'config_option_update', configOptions };
+      bridge.queues.get('sess-1')?.push({
+        type: 'session_update',
+        data: { sessionId: 'sess-1', update },
+      });
+      expect(await session.next()).toMatchObject({
+        method: 'session/update',
+        params: { update: { configOptions: expectedRoutable } },
+      });
+      if (trusted) {
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 96,
+          method: 'session/set_config_option',
+          params: {
+            sessionId: 'sess-1',
+            configId: 'workflow_mode',
+            value: 'off',
+          },
+        });
+        expect(await session.next()).toMatchObject({
+          id: 96,
+          result: { configOptions: expectedRoutable },
+        });
+        expect(bridge.lastWorkflowMode).toMatchObject({
+          value: 'off',
+          context: { clientId: expect.any(String) },
+        });
+      }
+      expect(configOptions).toHaveLength(4);
+      expect(update.configOptions).toBe(configOptions);
+      session.close();
+      connection.close();
+    },
+  );
+
+  it.each(['_qwen/session/context', 'session/load', 'session/resume'])(
+    'omits Workflow mode from trusted SSH raw state for %s',
+    async (method) => {
+      await restartServer({
+        fsFactory: {
+          sshWorkspace: { host: 'host', directory: '/srv/project' },
+        } as WorkspaceFileSystemFactory,
+      });
+      const context = await bridge.getSessionContextStatus('sess-1');
+      const workflow = {
+        id: 'workflow_mode',
+        name: 'Workflow mode',
+        category: 'other',
+        type: 'select',
+        currentValue: 'on',
+        options: [],
+      };
+      const configOptions = [...context.state.configOptions, workflow];
+      const contextSpy = vi
+        .spyOn(bridge, 'getSessionContextStatus')
+        .mockImplementation(async (sessionId) => ({
+          ...context,
+          sessionId,
+          state: { configOptions },
+        }));
+      bridge.loadState = { configOptions, _meta: { marker: 'preserved' } };
+      const resume = bridge.resumeSession.bind(bridge);
+      vi.spyOn(bridge, 'resumeSession').mockImplementation(async (request) => {
+        const session = await resume(request);
+        return { ...session, state: { ...session.state, ...bridge.loadState } };
+      });
+      const connId = await initialize();
+      const connection = frameReader(await openStream(connId));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 90,
+        method: 'session/new',
+        params: {},
+      });
+      expect(await connection.next()).toMatchObject({ id: 90, result: {} });
+
+      if (method !== '_qwen/session/context') {
+        contextSpy.mockRejectedValueOnce(new Error('context unavailable'));
+      }
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 91,
+        method,
+        params: { sessionId: 'sess-1' },
+      });
+      expect(await connection.next()).toMatchObject({
+        id: 91,
+        result:
+          method === '_qwen/session/context'
+            ? { state: { configOptions: context.state.configOptions } }
+            : {
+                configOptions: context.state.configOptions,
+                _meta: { marker: 'preserved' },
+              },
+      });
+      expect(configOptions.at(-1)).toBe(workflow);
+      expect(bridge.loadState['configOptions']).toBe(configOptions);
+      connection.close();
+    },
+  );
+
   it('session/set_config_option (mode) routes to setSessionApprovalMode', async () => {
     const connId = await initialize();
     await newSession(connId);
@@ -3538,6 +4493,63 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       hasActivePrompt: false,
       isArchived: false,
     });
+    expect(frame.result.sessions[0]).not.toHaveProperty('archivedAt');
+  });
+
+  it('session/list carries the artifact count and the pending-restore marker', async () => {
+    bridge.workspaceSessions = [
+      {
+        sessionId: '11111111-bbbb-cccc-dddd-eeeeeeeeeeee',
+        workspaceCwd: TEST_WORKSPACE,
+        createdAt: '2026-06-30T00:00:00.000Z',
+        updatedAt: '2026-06-30T00:01:00.000Z',
+        displayName: 'Counted Session',
+        clientCount: 1,
+        hasActivePrompt: false,
+        isArchived: false,
+        artifactCount: 3,
+      },
+      {
+        sessionId: '22222222-bbbb-cccc-dddd-eeeeeeeeeeee',
+        workspaceCwd: TEST_WORKSPACE,
+        createdAt: '2026-06-30T00:00:00.000Z',
+        updatedAt: '2026-06-30T00:02:00.000Z',
+        displayName: 'Restoring Session',
+        clientCount: 1,
+        hasActivePrompt: false,
+        isArchived: false,
+        artifactCountPending: true,
+      },
+    ];
+
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'session/list',
+      params: { workspaceCwd: TEST_WORKSPACE },
+    });
+
+    const [frame] = (await got) as Array<{
+      id: number;
+      result: { sessions: Array<Record<string, unknown>> };
+    }>;
+    expect(frame.id).toBe(13);
+    const counted = frame.result.sessions.find(
+      (session) =>
+        session['sessionId'] === '11111111-bbbb-cccc-dddd-eeeeeeeeeeee',
+    );
+    expect(counted).toMatchObject({ artifactCount: 3 });
+    expect(counted).not.toHaveProperty('artifactCountPending');
+    const restoring = frame.result.sessions.find(
+      (session) =>
+        session['sessionId'] === '22222222-bbbb-cccc-dddd-eeeeeeeeeeee',
+    );
+    expect(restoring).toMatchObject({ artifactCountPending: true });
+    expect(restoring).not.toHaveProperty('artifactCount');
   });
 
   it('cancels session/list without buffering an error when the connection is destroyed', async () => {
@@ -3627,6 +4639,32 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         });
         return scan;
       });
+    // The scan is cancelled the moment its waiter count reaches zero, and a
+    // request only becomes a waiter once it reaches `lookup()`. Posting both
+    // requests and waiting for the loader proves only that the *first* one
+    // attached: on a loaded runner the second can still be resolving params
+    // when the DELETE below tears the first connection down, which drops the
+    // count to zero, aborts the shared scan, and leaves the second request
+    // answering from a rejected promise. Watch `lookup()` for the
+    // single-flight join so the DELETE never lands before the second waiter
+    // is attached.
+    const lookupStatuses: PersistedSessionListCacheStatus[] = [];
+    const originalLookup = PersistedSessionListCache.prototype.lookup;
+    const lookupSpy = vi
+      .spyOn(PersistedSessionListCache.prototype, 'lookup')
+      .mockImplementation(function (
+        this: PersistedSessionListCache,
+        ...args: Parameters<typeof originalLookup>
+      ) {
+        const lookupPromise = originalLookup.apply(this, args);
+        void lookupPromise.then(
+          (lookup) => {
+            lookupStatuses.push(lookup.status);
+          },
+          () => {},
+        );
+        return lookupPromise;
+      });
 
     try {
       const firstConnId = await initialize();
@@ -3649,6 +4687,12 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       ]);
       await waitUntil(() => loadSignal !== undefined);
       expect(listSessionsSpy).toHaveBeenCalledTimes(1);
+      await waitUntil(
+        () =>
+          lookupStatuses.filter((status) => status === 'single_flight')
+            .length === 1,
+        10_000,
+      );
 
       const deleted = await fetch(`${base}/acp`, {
         method: 'DELETE',
@@ -3666,6 +4710,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       ]);
     } finally {
       resolveScan({ items: [], nextCursor: undefined, hasMore: false });
+      lookupSpy.mockRestore();
       listSessionsSpy.mockRestore();
     }
   });
@@ -3710,6 +4755,48 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.id).toBe(141);
     expect(frame.error.code).toBe(-32602);
     expect(frame.error.message).toContain('resolveConflicts');
+  });
+
+  it('_qwen/sessions/archive rejects a non-boolean idle guard', async () => {
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 144,
+      method: '_qwen/sessions/archive',
+      params: { sessionIds: ['session-1'], requireIdle: 'yes' },
+    });
+
+    const [frame] = (await got) as Array<{
+      id: number;
+      error: { code: number; message: string };
+    }>;
+    expect(frame.id).toBe(144);
+    expect(frame.error.code).toBe(-32602);
+    expect(frame.error.message).toContain('requireIdle');
+  });
+
+  it('_qwen/sessions/delete rejects a non-boolean idle guard', async () => {
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 145,
+      method: '_qwen/sessions/delete',
+      params: { sessionIds: ['session-1'], requireIdle: 'yes' },
+    });
+
+    const [frame] = (await got) as Array<{
+      id: number;
+      error: { code: number; message: string };
+    }>;
+    expect(frame.id).toBe(145);
+    expect(frame.error.code).toBe(-32602);
+    expect(frame.error.message).toContain('requireIdle');
   });
 
   it('_qwen/sessions/unarchive returns per-id result buckets', async () => {
@@ -4095,9 +5182,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   });
 
   it('session/load reports partial replay status under qwen _meta', async () => {
+    bridge.generatedUi = { version: 1, enabled: true };
     bridge.loadState = {
       replayed: true,
-      _meta: { qwen: { existing: 'kept' }, other: { value: 1 } },
+      generatedUi: { version: 1, enabled: false },
+      _meta: {
+        generatedUi: { version: 1, enabled: false },
+        qwen: { existing: 'kept' },
+        other: { value: 1 },
+      },
     };
     bridge.loadPartial = true;
     bridge.loadReplayError = 'replay boom';
@@ -4115,6 +5208,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       id: number;
       result: {
         replayed: boolean;
+        generatedUi?: BridgeSession['generatedUi'];
         partial?: boolean;
         replayError?: string;
         _meta?: {
@@ -4132,7 +5226,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.id).toBe(20);
     expect(frame.result).not.toHaveProperty('partial');
     expect(frame.result).not.toHaveProperty('replayError');
+    expect(frame.result.generatedUi).toEqual(bridge.generatedUi);
     expect(frame.result._meta).toEqual({
+      generatedUi: bridge.generatedUi,
       qwen: {
         existing: 'kept',
         sessionLoadReplay: {
@@ -4628,6 +5724,99 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     await resumed.body?.cancel();
   });
 
+  it('session/resume forwards approval mode and the restored session identity', async () => {
+    const originalResume = bridge.resumeSession.bind(bridge);
+    const resume = vi
+      .spyOn(bridge, 'resumeSession')
+      .mockImplementation(async (req) => ({
+        ...(await originalResume(req)),
+        sourceType: 'recorded-source',
+        sourceId: 'recorded-owner-source',
+        sourcePersisted: false,
+        parentSessionPersisted: true,
+      }));
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'session/resume',
+      params: { sessionId: 'resumed-1', approvalMode: 'yolo' },
+    });
+    const [frame] = (await got) as Array<{
+      result: Record<string, unknown>;
+    }>;
+    expect(resume).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'resumed-1',
+        approvalMode: 'yolo',
+      }),
+    );
+    expect(frame.result).toMatchObject({
+      sessionId: 'resumed-1',
+      workspaceCwd: TEST_WORKSPACE,
+      attached: true,
+      clientId: 'client-resume',
+      sourceType: 'recorded-source',
+      sourceId: 'recorded-owner-source',
+      sourcePersisted: false,
+      parentSessionPersisted: true,
+      resumed: true,
+    });
+  });
+
+  it('session/load forwards approval mode when restoring a session', async () => {
+    const load = vi.spyOn(bridge, 'loadSession');
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'session/load',
+      params: { sessionId: 'loaded-1', approvalMode: 'yolo' },
+    });
+    const [frame] = (await got) as Array<{
+      id: number;
+      result: Record<string, unknown>;
+    }>;
+    expect(frame.id).toBe(20);
+    expect(load).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'loaded-1',
+        approvalMode: 'yolo',
+      }),
+    );
+  });
+
+  it.each(['session/load', 'session/resume'])(
+    '%s rejects an invalid approval mode without restoring',
+    async (method) => {
+      const load = vi.spyOn(bridge, 'loadSession');
+      const resume = vi.spyOn(bridge, 'resumeSession');
+      const connId = await initialize();
+      const connStream = await openStream(connId);
+      const got = takeFrames(connStream, 1);
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 20,
+        method,
+        params: {
+          sessionId: method === 'session/load' ? 'loaded-1' : 'resumed-1',
+          approvalMode: 'bypass-all-checks',
+        },
+      });
+      const [frame] = (await got) as Array<{
+        error: { code: number; message: string };
+      }>;
+      expect(frame.error).toMatchObject({ code: -32602 });
+      expect(frame.error.message).toContain('invalid approvalMode');
+      expect(load).not.toHaveBeenCalled();
+      expect(resume).not.toHaveBeenCalled();
+    },
+  );
+
   it('session/resume owns the session + replies state', async () => {
     const connId = await initialize();
     const connStream = await openStream(connId);
@@ -4984,15 +6173,16 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     },
   );
 
-  it.each(['session/load', 'session/resume'] as const)(
-    '%s restores reserved-source transcripts on the generic surface',
-    async (method) => {
+  it.each([
+    ['session/load', 'standalone', '550e8400-e29b-41d4-a716-446655440133'],
+    ['session/resume', 'standalone', '550e8400-e29b-41d4-a716-446655440134'],
+    ['session/load', 'agent', '550e8400-e29b-41d4-a716-446655440135'],
+    ['session/resume', 'agent', '550e8400-e29b-41d4-a716-446655440136'],
+  ] as const)(
+    '%s strips %s source metadata on the generic surface',
+    async (method, sourceType, sessionId) => {
       await withRuntimeDir(async () => {
-        const sessionId =
-          method === 'session/load'
-            ? '550e8400-e29b-41d4-a716-446655440133'
-            : '550e8400-e29b-41d4-a716-446655440134';
-        await writeStoredSession(sessionId, 'active', undefined, 'standalone');
+        await writeStoredSession(sessionId, 'active', undefined, sourceType);
         const loadCount = bridge.loadRequests.length;
         const resumeCount = bridge.resumeRequests.length;
 
@@ -5361,7 +6551,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           jsonrpc: '2.0',
           id: 216,
           method,
-          params: { sessionId },
+          params: { sessionId, approvalMode: 'yolo' },
         });
         await waitUntil(() => frames.length > 0);
         expect(frames).toContainEqual(
@@ -5373,7 +6563,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         expect(restoreLegacyForCompatibility).toHaveBeenCalledWith(
           method === 'session/load' ? 'load' : 'resume',
           sessionId,
-          { clientId: expect.any(String) },
+          { clientId: expect.any(String), approvalMode: 'yolo' },
         );
         expect(bridge.loadRequests).toEqual([]);
         expect(bridge.resumeRequests).toEqual([]);
@@ -5629,7 +6819,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         params: {
           sessionId,
           metadata: {
-            pr: { number: 9101, url: 'https://github.com/o/r/pull/9101' },
+            pr: {
+              number: 9101,
+              url: 'https://github.com/o/r/pull/9101',
+              state: 'merged',
+            },
           },
         },
       });
@@ -5650,22 +6844,229 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           'id' in frame &&
           (frame as { id: unknown }).id === 471,
       ) as
-        | { result?: { prs?: Array<{ number: number; url: string }> } }
+        | {
+            result?: {
+              prs?: Array<{
+                number: number;
+                url: string;
+                state?: string;
+                source?: string;
+              }>;
+            };
+          }
         | undefined;
-      expect(reply?.result?.prs?.map((entry) => entry.number)).toEqual([
-        9100, 9101,
+      // The reply echoes the persisted state: the dispatch persistence arm
+      // must carry `state` into the sidecar write, not drop it.
+      expect(reply?.result?.prs).toEqual([
+        { number: 9100, url: 'https://github.com/o/r/pull/9100' },
+        {
+          number: 9101,
+          url: 'https://github.com/o/r/pull/9101',
+          state: 'merged',
+          source: 'create',
+        },
       ]);
       // The entry must be re-hydrated from the sidecar BEFORE the mutation
       // so the `session_metadata_updated` event payload is complete too.
-      expect(bridge.metadataCallLog).toEqual(['seed', 'update']);
+      expect(bridge.metadataCallLog).toEqual(['seed', 'update', 'set']);
       expect(bridge.seedSessionPrsCalls).toHaveLength(1);
       expect(bridge.seedSessionPrsCalls[0]?.sessionId).toBe(sessionId);
       expect(
         bridge.seedSessionPrsCalls[0]?.prs.map((entry) => entry.number),
       ).toEqual([9100]);
+      // After the upsert, dispatch reconciles the live entry to the
+      // authoritative persisted list — the bridge merge caps positionally
+      // while the sidecar caps by provenance authority, and the two
+      // diverge past the list limit.
+      expect(bridge.setSessionPrsCalls).toHaveLength(1);
+      expect(bridge.setSessionPrsCalls[0]?.sessionId).toBe(sessionId);
+      expect(
+        bridge.setSessionPrsCalls[0]?.prs.map((entry) => entry.number),
+      ).toEqual([9100, 9101]);
       const persisted = await readSessionPrs(sidecarPath);
       expect(persisted?.map((entry) => entry.number)).toEqual([9100, 9101]);
+      expect(persisted?.find((entry) => entry.number === 9101)?.state).toBe(
+        'merged',
+      );
     } finally {
+      registry.dispose();
+      rememberLane.dispose();
+      await fs.rm(runtimeBaseDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles the active persisted session catalog without full rescan on ACP update_metadata and session/close (R1-12)', async () => {
+    const sessionId = '550e8400-e29b-41d4-a716-446655440199';
+    const runtimeBaseDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'qwen-acp-reconcile-'),
+    );
+    const chatsDir = path.join(
+      new Storage(TEST_WORKSPACE, runtimeBaseDir).getProjectDir(),
+      'chats',
+    );
+    await fs.mkdir(chatsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(chatsDir, `${sessionId}.jsonl`),
+      `${JSON.stringify({
+        uuid: 'u-1',
+        parentUuid: null,
+        sessionId,
+        timestamp: '2026-08-10T00:00:00.000Z',
+        type: 'user',
+        message: { role: 'user', parts: [{ text: 'initial acp session' }] },
+        cwd: TEST_WORKSPACE,
+      })}\n`,
+      'utf8',
+    );
+
+    const archiveCoordinator = new SessionArchiveCoordinator();
+    const registry = new ConnectionRegistry();
+    const rememberLane = new WorkspaceRememberTaskLane(
+      bridge as unknown as HttpAcpBridge,
+    );
+    const dispatcher = new AcpDispatcher(
+      bridge as unknown as HttpAcpBridge,
+      TEST_WORKSPACE,
+      () => process.env,
+      fakeWorkspace,
+      rememberLane,
+      createRequestedSessionIdAdmission({
+        archiveCoordinator,
+        getBridges: () => [bridge as unknown as HttpAcpBridge],
+        getPersistenceTargets: () => [
+          { workspaceCwd: TEST_WORKSPACE, runtimeBaseDir },
+        ],
+      }),
+      undefined,
+      undefined,
+      false,
+      registry,
+      archiveCoordinator,
+      () => true,
+      () => undefined,
+      undefined,
+      runtimeBaseDir,
+    );
+    const conn = registry.create(true)!;
+    conn.ownSession(sessionId);
+    conn.getOrCreateSession(sessionId).clientId = 'client-acp-reconcile';
+    const frames: unknown[] = [];
+    conn.attachConnStream({
+      kind: 'sse',
+      isClosed: false,
+      async send(message: unknown): Promise<void> {
+        frames.push(message);
+      },
+      async sendSerialized(payload: Buffer) {
+        frames.push(JSON.parse(payload.toString('utf8')));
+        return 'delivered' as const;
+      },
+      close(): void {},
+    } satisfies TransportStream);
+
+    clearPersistedSessionListCacheForTest();
+    const listSessionsSpy = vi.spyOn(SessionService.prototype, 'listSessions');
+    const reconcileSpy = vi.spyOn(
+      PersistedSessionListCache.prototype,
+      'reconcile',
+    );
+    const invalidateSpy = vi.spyOn(
+      PersistedSessionListCache.prototype,
+      'invalidate',
+    );
+    const listBridge = {
+      listWorkspaceSessions: () => [],
+      getSessionCatalogVersion: () => ({ generation: 1, revision: 0 }),
+    } as unknown as Parameters<typeof listWorkspaceSessionsForResponse>[0];
+
+    try {
+      const warm = await listWorkspaceSessionsForResponse(
+        listBridge,
+        TEST_WORKSPACE,
+        { view: 'organized', size: 20 },
+        { runtimeBaseDir, mergeLive: false },
+      );
+      expect(warm.sessions.map((s) => s.sessionId)).toEqual([sessionId]);
+      expect(listSessionsSpy).toHaveBeenCalledTimes(1);
+
+      // 1. ACP _qwen/session/update_metadata reconciles active scope for sessionId.
+      await dispatcher.handle(conn, {
+        jsonrpc: '2.0',
+        id: 501,
+        method: '_qwen/session/update_metadata',
+        params: {
+          sessionId,
+          metadata: { displayName: 'Renamed over ACP' },
+        },
+      });
+      await waitUntil(() =>
+        frames.some(
+          (f) =>
+            typeof f === 'object' &&
+            f !== null &&
+            'id' in f &&
+            (f as { id: unknown }).id === 501,
+        ),
+      );
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceCwd: TEST_WORKSPACE,
+          archiveState: 'active',
+        }),
+        { sessionIds: [sessionId] },
+      );
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      await listWorkspaceSessionsForResponse(
+        listBridge,
+        TEST_WORKSPACE,
+        { view: 'organized', size: 20 },
+        { runtimeBaseDir, mergeLive: false },
+      );
+      if (process.platform !== 'darwin') {
+        expect(listSessionsSpy).toHaveBeenCalledTimes(1);
+      }
+
+      // 2. ACP session/close reconciles active scope for sessionId without full wipe.
+      reconcileSpy.mockClear();
+      await dispatcher.handle(conn, {
+        jsonrpc: '2.0',
+        id: 502,
+        method: 'session/close',
+        params: { sessionId },
+      });
+      await waitUntil(() =>
+        frames.some(
+          (f) =>
+            typeof f === 'object' &&
+            f !== null &&
+            'id' in f &&
+            (f as { id: unknown }).id === 502,
+        ),
+      );
+      expect(reconcileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceCwd: TEST_WORKSPACE,
+          archiveState: 'active',
+        }),
+        { sessionIds: [sessionId] },
+      );
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      await listWorkspaceSessionsForResponse(
+        listBridge,
+        TEST_WORKSPACE,
+        { view: 'organized', size: 20 },
+        { runtimeBaseDir, mergeLive: false },
+      );
+      if (process.platform !== 'darwin') {
+        expect(listSessionsSpy).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      listSessionsSpy.mockRestore();
+      reconcileSpy.mockRestore();
+      invalidateSpy.mockRestore();
+      clearPersistedSessionListCacheForTest();
       registry.dispose();
       rememberLane.dispose();
       await fs.rm(runtimeBaseDir, { recursive: true, force: true });
@@ -6421,9 +7822,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const sessStream = await openStream(connId, 'sess-1');
     // The guarantee is that the server CLOSES the stream (not a zombie that
     // heartbeats forever). A safety abort at 3s distinguishes "server closed"
-    // (loop ends fast) from "zombie" (only our timeout ends it).
+    // (loop ends fast) from "zombie" (only our timeout ends it); record which
+    // happened — a boolean holds on every lane, while elapsed time on the
+    // shared pool is placement noise.
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 3000);
+    let safetyAbortFired = false;
+    const timer = setTimeout(() => {
+      safetyAbortFired = true;
+      ac.abort();
+    }, 3000);
     const start = Date.now();
     try {
       for await (const _f of readSse(sessStream, ac.signal)) {
@@ -6433,8 +7840,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       clearTimeout(timer);
       ac.abort();
     }
-    // Server-initiated close arrives well under the 3s safety timeout.
-    expect(Date.now() - start).toBeLessThan(1500);
+    // A zombie stream ends only via the safety abort; the close must not.
+    expect(safetyAbortFired).toBe(false);
+    // Server-initiated close arrives well under the 3s safety timeout; the
+    // elapsed bound only means something off the shared pool.
+    expectWithinLatencyBudget(Date.now() - start, 1500);
   });
 
   it('concurrent session/close calls the bridge exactly once (no TOCTOU double-close)', async () => {
@@ -6466,7 +7876,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // Subprocess ends cleanly → bridge event iterator returns done.
     bridge.queues.get('sess-1')?.end();
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 3000);
+    let safetyAbortFired = false;
+    const timer = setTimeout(() => {
+      safetyAbortFired = true;
+      ac.abort();
+    }, 3000);
     const start = Date.now();
     try {
       for await (const _f of readSse(sessStream, ac.signal)) {
@@ -6476,7 +7890,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       clearTimeout(timer);
       ac.abort();
     }
-    expect(Date.now() - start).toBeLessThan(1500);
+    // A zombie stream ends only via the safety abort; the close must not.
+    expect(safetyAbortFired).toBe(false);
+    expectWithinLatencyBudget(Date.now() - start, 1500);
   });
 
   it('session-stream reconnect does NOT abort the in-flight prompt', async () => {
@@ -6618,7 +8034,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frame.error.message).toContain(
       'ConfigId not supported by this transport: reasoning_effort',
     );
-    expect(frame.error.message).toContain('(supported: model, mode)');
+    expect(frame.error.message).toContain(
+      '(supported: model, mode, workflow_mode)',
+    );
     expect(bridge.lastSetModel).toBeUndefined();
     expect(bridge.lastApprovalMode).toBeUndefined();
   });
@@ -6642,6 +8060,415 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     expect(frames).toHaveLength(0);
     expect(bridge.lastSetModel).toBeUndefined();
     expect(bridge.lastApprovalMode).toBeUndefined();
+  });
+
+  it('session/new forwards legacy model and approval mode, returning the created identity', async () => {
+    const spawn = vi.spyOn(bridge, 'spawnOrAttach');
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const got = takeFrames(stream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 429,
+      method: 'session/new',
+      params: {
+        modelServiceId: 'selected-model(openai)',
+        approvalMode: 'yolo',
+      },
+    });
+    const [frame] = (await got) as Array<{ result: Record<string, unknown> }>;
+    expect(frame.result).toMatchObject({
+      sessionId: 'sess-1',
+      workspaceCwd: TEST_WORKSPACE,
+      attached: false,
+      clientId: 'client-1',
+    });
+    expect(spawn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelServiceId: 'selected-model(openai)',
+        approvalMode: 'yolo',
+        sessionScope: 'thread',
+      }),
+    );
+  });
+
+  it('session/new preserves the legacy model application failure result', async () => {
+    const originalSpawn = bridge.spawnOrAttach.bind(bridge);
+    const spawn = vi
+      .spyOn(bridge, 'spawnOrAttach')
+      .mockImplementation(async (req) => ({
+        ...(await originalSpawn(req)),
+        modelApplied: false,
+      }));
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const got = takeFrames(stream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 429,
+      method: 'session/new',
+      params: { modelServiceId: 'selected-model(openai)' },
+    });
+    const [frame] = (await got) as Array<{
+      result: Record<string, unknown>;
+    }>;
+    expect(frame.result).toMatchObject({
+      sessionId: 'sess-1',
+      modelApplied: false,
+    });
+    expect(spawn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelServiceId: 'selected-model(openai)',
+      }),
+    );
+  });
+
+  it.each([42, '', ' ', 'x'.repeat(257), 'bad\nmodel'])(
+    'session/new rejects an invalid legacy model selection (%s) without spawning',
+    async (modelServiceId) => {
+      const spawn = vi.spyOn(bridge, 'spawnOrAttach');
+      const connId = await initialize();
+      const stream = await openStream(connId);
+      const got = takeFrames(stream, 1);
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 429,
+        method: 'session/new',
+        params: { modelServiceId },
+      });
+      const [frame] = (await got) as Array<{
+        error: { code: number; message: string };
+      }>;
+      expect(frame.error).toMatchObject({ code: -32602 });
+      expect(frame.error.message).toContain('invalid modelServiceId');
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('session/new rejects an invalid approval mode without spawning', async () => {
+    const spawn = vi.spyOn(bridge, 'spawnOrAttach');
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const got = takeFrames(stream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 429,
+      method: 'session/new',
+      params: { approvalMode: 'bypass-all-checks' },
+    });
+    const [frame] = (await got) as Array<{
+      error: { code: number; message: string };
+    }>;
+    expect(frame.error).toMatchObject({ code: -32602 });
+    expect(frame.error.message).toContain('invalid approvalMode');
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('session/new forwards startup selection and returns its actual confirmation', async () => {
+    const startupConfig = {
+      modelServiceId: 'gpt-5.4(openai)',
+      reasoningEffort: 'high',
+    };
+    const startupConfigApplied = {
+      ...startupConfig,
+      effectiveReasoning: { state: 'enabled', effort: 'high' },
+    };
+    const session = {
+      sessionId: 'startup',
+      workspaceCwd: TEST_WORKSPACE,
+      attached: false,
+      clientId: 'startup-client',
+      modelApplied: true,
+      startupConfigApplied,
+    };
+    const spawn = vi
+      .spyOn(bridge, 'spawnOrAttach')
+      .mockResolvedValueOnce(session);
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const got = takeFrames(stream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 430,
+      method: 'session/new',
+      params: { startupConfig },
+    });
+    const [frame] = (await got) as Array<{ result: Record<string, unknown> }>;
+    expect(spawn).toHaveBeenCalledWith(
+      expect.objectContaining({ startupConfig, sessionScope: 'thread' }),
+    );
+    expect(frame.result).toMatchObject({
+      modelApplied: true,
+      startupConfigApplied,
+    });
+  });
+
+  it.each([
+    { startupConfig: {} },
+    {
+      startupConfig: { modelServiceId: 'x', reasoningEffort: 'high' },
+      sessionScope: 'single',
+    },
+    {
+      startupConfig: { modelServiceId: 'x', reasoningEffort: 'high' },
+      modelServiceId: 'legacy',
+    },
+  ])(
+    'session/new rejects invalid startup request without spawning %j',
+    async (params) => {
+      const spawn = vi.spyOn(bridge, 'spawnOrAttach');
+      const connId = await initialize();
+      const stream = await openStream(connId);
+      const got = takeFrames(stream, 1);
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 431,
+        method: 'session/new',
+        params,
+      });
+      const [frame] = (await got) as Array<{
+        error: { data: Record<string, unknown> };
+      }>;
+      expect(frame.error.data).toMatchObject({
+        errorKind: 'invalid_startup_config',
+        httpStatus: 400,
+      });
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('session/new maps a definite startup rejection to an explicit 422 RPC error', async () => {
+    vi.spyOn(bridge, 'spawnOrAttach').mockRejectedValueOnce(
+      new SessionStartupConfigError(
+        'startup_config_rejected',
+        'unsupported effort',
+      ),
+    );
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const got = takeFrames(stream, 1);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 432,
+      method: 'session/new',
+      params: { startupConfig: { modelServiceId: 'm' } },
+    });
+    const [frame] = (await got) as Array<{
+      error: { code: number; data: Record<string, unknown> };
+    }>;
+    expect(frame.error).toMatchObject({
+      // A rejected selection is caller input, not a daemon fault; the
+      // REST-equivalent status travels in data.httpStatus.
+      code: -32602,
+      data: { errorKind: 'startup_config_rejected', httpStatus: 422 },
+    });
+  });
+
+  it('session/new rolls back the persisted recording after a definite startup rejection so the caller id stays retryable', async () => {
+    const sessionId = '550e8400-e29b-41d4-a716-446655440005';
+    // The spawn persists its recording before the selection is rejected
+    // and the bridge closes the live session.
+    vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
+      await writeStoredSession(sessionId);
+      throw new SessionStartupConfigError(
+        'startup_config_rejected',
+        'unsupported effort',
+      );
+    });
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const reader = frameReader(stream);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 445,
+      method: 'session/new',
+      params: {
+        startupConfig: { modelServiceId: 'm' },
+        _meta: { 'qwen-code/sessionId': sessionId },
+      },
+    });
+    const frame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(frame.error).toMatchObject({
+      code: -32602,
+      data: { errorKind: 'startup_config_rejected', httpStatus: 422 },
+    });
+    expect(bridge.killed).toContain(sessionId);
+
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 446,
+      method: 'session/new',
+      params: { _meta: { 'qwen-code/sessionId': sessionId } },
+    });
+    const retryFrame = (await reader.next()) as {
+      result: { sessionId: string };
+    };
+    expect(retryFrame.result.sessionId).toBe(sessionId);
+    reader.close();
+  });
+
+  it('session/new rolls back the persisted recording after a definite startup rejection when the daemon generated the id', async () => {
+    // No `_meta['qwen-code/sessionId']`: only the rejection's own
+    // `sessionId` can name the recording the spawn persisted before the
+    // selection was rejected.
+    const spawnedId = '550e8400-e29b-41d4-a716-446655440098';
+    vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
+      await writeStoredSession(spawnedId);
+      throw new SessionStartupConfigError(
+        'startup_config_rejected',
+        'unsupported effort',
+        spawnedId,
+      );
+    });
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const reader = frameReader(stream);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 449,
+      method: 'session/new',
+      params: { startupConfig: { modelServiceId: 'm' } },
+    });
+    const frame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(frame.error).toMatchObject({
+      code: -32602,
+      data: { errorKind: 'startup_config_rejected', httpStatus: 422 },
+    });
+    expect(bridge.killed).toContain(spawnedId);
+    await expect(
+      new SessionService(TEST_WORKSPACE).findSessionIdIgnoringCase(spawnedId),
+    ).resolves.toBeUndefined();
+    reader.close();
+  });
+
+  it('session/new logs when the definite-rejection recording rollback is refused', async () => {
+    const sessionId = '550e8400-e29b-41d4-a716-446655440097';
+    // The session reads as live only after the spawn attempt — reporting it
+    // earlier would trip the admission's live-conflict before the spawn.
+    let spawned = false;
+    vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
+      spawned = true;
+      await writeStoredSession(sessionId);
+      throw new SessionStartupConfigError(
+        'startup_config_rejected',
+        'unsupported effort',
+        sessionId,
+      );
+    });
+    // The orphan kill is refused (the session stays live), so the rollback
+    // removes nothing — the refusal must still leave a diagnostic.
+    vi.spyOn(bridge, 'killSession').mockResolvedValue(false);
+    const realGetSummary = bridge.getSessionSummary.bind(bridge);
+    bridge.getSessionSummary = (id: string) => {
+      if (spawned && id === sessionId) {
+        return {
+          sessionId: id,
+          workspaceCwd: TEST_WORKSPACE,
+          createdAt: '2026-06-30T00:00:00.000Z',
+          clientCount: 1,
+          hasActivePrompt: true,
+        };
+      }
+      return realGetSummary(id);
+    };
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const reader = frameReader(stream);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 450,
+      method: 'session/new',
+      params: {
+        startupConfig: { modelServiceId: 'm' },
+        _meta: { 'qwen-code/sessionId': sessionId },
+      },
+    });
+    const frame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(frame.error).toMatchObject({
+      code: -32602,
+      data: { errorKind: 'startup_config_rejected', httpStatus: 422 },
+    });
+    expect(stdioMocks.writeStderrLine).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'startup rejection recording rollback was inconclusive; the session id may stay occupied',
+      ),
+    );
+
+    // The rollback was refused, so the id stays occupied: a retry of the
+    // same id conflicts with the still-live session instead of attaching.
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 451,
+      method: 'session/new',
+      params: { _meta: { 'qwen-code/sessionId': sessionId } },
+    });
+    const retryFrame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(retryFrame.error).toMatchObject({
+      code: -32602,
+      data: {
+        httpStatus: 409,
+        errorKind: 'session_id_conflict',
+        conflict: 'live',
+      },
+    });
+    reader.close();
+  });
+
+  it('session/new keeps the persisted recording when a startup failure outcome is uncertain', async () => {
+    const sessionId = '550e8400-e29b-41d4-a716-446655440006';
+    vi.spyOn(bridge, 'spawnOrAttach').mockImplementationOnce(async () => {
+      await writeStoredSession(sessionId);
+      throw new Error('transport closed');
+    });
+    const connId = await initialize();
+    const stream = await openStream(connId);
+    const reader = frameReader(stream);
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 447,
+      method: 'session/new',
+      params: {
+        startupConfig: { modelServiceId: 'm' },
+        _meta: { 'qwen-code/sessionId': sessionId },
+      },
+    });
+    const frame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(frame.error.code).toBe(-32603);
+    expect(frame.error.data).not.toMatchObject({
+      errorKind: 'startup_config_rejected',
+    });
+    expect(bridge.killed).not.toContain(sessionId);
+
+    // The recording survives, so a corrected retry of the same id still
+    // answers the persisted-admission conflict instead of attaching.
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 448,
+      method: 'session/new',
+      params: { _meta: { 'qwen-code/sessionId': sessionId } },
+    });
+    const retryFrame = (await reader.next()) as {
+      error: { code: number; data: Record<string, unknown> };
+    };
+    expect(retryFrame.error).toMatchObject({
+      code: -32602,
+      data: {
+        httpStatus: 409,
+        errorKind: 'session_id_conflict',
+        conflict: 'persisted',
+      },
+    });
+    reader.close();
   });
 
   it('session/new always uses thread scope (ACP standard compliance)', async () => {
@@ -7245,6 +9072,96 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     requestSpy.mockRestore();
   });
 
+  it('dispatches _qwen/workspace/trust/grant', async () => {
+    // The pre-write status must differ from the post-write grant result on
+    // the asserted fields, so the reply below can only be satisfied by the
+    // grant result — not by the dispatcher echoing the pre-write status.
+    const trustSpy = vi
+      .spyOn(fakeWorkspace, 'getWorkspaceTrustStatus')
+      .mockResolvedValueOnce({
+        v: 1,
+        workspaceCwd: TEST_WORKSPACE,
+        folderTrustEnabled: true,
+        effective: { state: 'untrusted', source: 'file' },
+        explicitTrustLevel: null,
+        requiresDaemonRestartForChanges: true,
+      });
+    // A real grant notifies the trust monitor, whose reconcile closes this
+    // generation before the reply is built, so the spy closes it too.
+    const generationGuard = createWorkspaceGenerationGuard();
+    const grant = fakeWorkspace.grantWorkspaceTrust.bind(fakeWorkspace);
+    const grantSpy = vi
+      .spyOn(fakeWorkspace, 'grantWorkspaceTrust')
+      .mockImplementation(async (ctx) => {
+        generationGuard.close();
+        return grant(ctx);
+      });
+    await restartServer({ generationGuard });
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 216,
+      method: '_qwen/workspace/trust/grant',
+      params: {},
+    });
+    const frames = (await got) as Array<{ id: number; result?: unknown }>;
+    expect(frames[0]).toMatchObject({
+      id: 216,
+      result: {
+        v: 1,
+        workspaceCwd: TEST_WORKSPACE,
+        folderTrustEnabled: true,
+        effective: { state: 'trusted', source: 'file' },
+      },
+    });
+    expect(grantSpy).toHaveBeenCalledTimes(1);
+    trustSpy.mockRestore();
+    grantSpy.mockRestore();
+  });
+
+  it('rejects _qwen/workspace/trust/grant when folder trust is disabled', async () => {
+    const trustSpy = vi
+      .spyOn(fakeWorkspace, 'getWorkspaceTrustStatus')
+      .mockResolvedValueOnce({
+        v: 1,
+        workspaceCwd: TEST_WORKSPACE,
+        folderTrustEnabled: false,
+        effective: { state: 'trusted', source: 'disabled' },
+        explicitTrustLevel: null,
+        requiresDaemonRestartForChanges: true,
+      });
+    const grantSpy = vi.spyOn(fakeWorkspace, 'grantWorkspaceTrust');
+
+    const connId = await initialize();
+    const connStream = await openStream(connId);
+    const got = takeFrames(connStream, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 217,
+      method: '_qwen/workspace/trust/grant',
+      params: {},
+    });
+
+    const frames = (await got) as Array<{
+      id: number;
+      error?: { code: number; message: string };
+    }>;
+    expect(frames[0]).toMatchObject({
+      id: 217,
+      error: {
+        code: -32600,
+        message: 'Folder trust is disabled for this workspace',
+      },
+    });
+    expect(grantSpy).not.toHaveBeenCalled();
+    trustSpy.mockRestore();
+    grantSpy.mockRestore();
+  });
+
   it('dispatches _qwen/workspace/permissions', async () => {
     const connId = await initialize();
     const connStream = await openStream(connId);
@@ -7426,17 +9343,28 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
   });
 
   it('dispatches _qwen/workspace/voice', async () => {
+    const getSpy = vi.spyOn(fakeWorkspace, 'getWorkspaceVoiceStatus');
     const connId = await initialize();
     const connStream = await openStream(connId);
-    const got = takeFrames(connStream, 1);
+    const got = takeFrames(connStream, 2);
     await new Promise((r) => setTimeout(r, 50));
     await post(connId, {
       jsonrpc: '2.0',
       id: 219,
       method: '_qwen/workspace/voice',
-      params: {},
+      params: { includeModels: false },
     });
-    const frames = (await got) as Array<{ id: number; result?: unknown }>;
+    await post(connId, {
+      jsonrpc: '2.0',
+      id: 220,
+      method: '_qwen/workspace/voice',
+      params: { includeModels: 'no' },
+    });
+    const frames = (await got) as Array<{
+      id: number;
+      result?: unknown;
+      error?: { code: number; message: string };
+    }>;
     expect(frames[0]).toMatchObject({
       id: 219,
       result: {
@@ -7445,6 +9373,14 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         enabled: false,
       },
     });
+    expect(getSpy).toHaveBeenCalledWith(expect.anything(), {
+      includeModels: false,
+    });
+    expect(frames[1]).toMatchObject({
+      id: 220,
+      error: { code: -32602 },
+    });
+    getSpy.mockRestore();
   });
 
   it('dispatches _qwen/workspace/voice/set', async () => {
@@ -7799,11 +9735,50 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // (takeFrames already locked + aborted `sess`; afterEach force-closes.)
   });
 
+  it('filters config_option_update through the same routable option allowlist', async () => {
+    const connId = await initialize();
+    await newSession(connId);
+    const stream = await openStream(connId, 'sess-1');
+    const got = takeFrames(stream, 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const workflow = {
+      id: 'workflow_mode',
+      currentValue: 'on',
+      _meta: { 'qwen.workflowMode': { available: true, effective: true } },
+    };
+    bridge.queues.get('sess-1')?.push({
+      type: 'session_update',
+      data: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            { id: 'model' },
+            { id: 'mode' },
+            workflow,
+            { id: 'reasoning_effort' },
+          ],
+        },
+      },
+    });
+    const [frame] = await got;
+    expect(frame).toMatchObject({
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [{ id: 'model' }, { id: 'mode' }, workflow],
+        },
+      },
+    });
+  });
+
   it('keeps availableSkillDetails verbatim on pumped session_update frames (#9234)', async () => {
     // Mirror of the SSE redaction tests: the SDK/browser surface strips
-    // `_meta.availableSkillDetails`, but the /acp surface must keep
-    // delivering it untouched — desktop clients parse the skill bodies
-    // for display/editing.
+    // `_meta.availableSkillDetails`, while the /acp surface passes it through
+    // verbatim (compact metadata from current CLIs, or legacy body-bearing
+    // details from older/third-party ACP agents).
     const connId = await initialize();
     await newSession(connId);
     const sess = await openStream(connId, 'sess-1');
@@ -7818,7 +9793,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         sessionId: 'sess-1',
         update: {
           sessionUpdate: 'available_commands_update',
-          availableCommands: [{ name: 'help', description: 'Help' }],
+          availableCommands: [
+            { name: 'help', description: 'Help' },
+            { name: 'workflows', description: 'Manage workflows' },
+          ],
           _meta: {
             availableSkills: ['bugfix'],
             availableSkillDetails: skillDetails,
@@ -7839,7 +9817,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         sessionId: 'sess-1',
         update: {
           sessionUpdate: 'available_commands_update',
-          availableCommands: [{ name: 'help', description: 'Help' }],
+          availableCommands: [
+            { name: 'help', description: 'Help' },
+            { name: 'workflows', description: 'Manage workflows' },
+          ],
           _meta: {
             availableSkills: ['bugfix'],
             availableSkillDetails: skillDetails,
@@ -7855,7 +9836,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     const connId = await initialize();
     await newSession(connId);
     const connStream = await openStream(connId);
-    const got = takeFrames(connStream, 2); // session/new reply + load reject
+    const reader = frameReader(connStream);
     await new Promise((r) => setTimeout(r, 50));
     // close is now in flight (awaiting closeGate) → sess-1 is "closing".
     void post(connId, {
@@ -7871,11 +9852,23 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       method: 'session/load',
       params: { sessionId: 'sess-1' },
     });
-    const frames = (await got) as Array<{
-      id: number;
-      error?: { code: number; message: string };
-    }>;
-    const loadReply = frames.find((f) => f.id === 301);
+    // The load reject is the only frame this stream is owed — the
+    // session/new reply rode the delivery stream newSession opened, and a
+    // replayed duplicate of it may or may not precede the reject. Read
+    // until the reject lands instead of counting frames.
+    let loadReply:
+      | { id: number; error?: { code: number; message: string } }
+      | undefined;
+    for (;;) {
+      const frame = (await reader.next()) as {
+        id: number;
+        error?: { code: number; message: string };
+      };
+      if (frame.id === 301) {
+        loadReply = frame;
+        break;
+      }
+    }
     // Transient server-side race → INTERNAL_ERROR (-32603), not INVALID_PARAMS.
     expect(loadReply?.error?.code).toBe(-32603); // "being closed; retry"
     expect(loadReply?.error?.message).toContain('being closed');
@@ -7893,35 +9886,50 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // own spawnOrAttach would block on bridge.gate and never grant ownership.
     bridge.gate = new Promise<void>((r) => (releaseLoad = r));
     const connStream = await openStream(connId);
-    const got = takeFrames(connStream, 3); // session/new + close reject + load success
-    await new Promise((r) => setTimeout(r, 50));
-    // Load goes in-flight (awaits bridge.gate); pre-await closingSessions empty.
-    void post(connId, {
-      jsonrpc: '2.0',
-      id: 340,
-      method: 'session/load',
-      params: { sessionId: 'sess-1' },
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    // Close starts DURING the load → marks sess-1 closing (awaits closeGate).
-    void post(connId, {
-      jsonrpc: '2.0',
-      id: 341,
-      method: 'session/close',
-      params: { sessionId: 'sess-1' },
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    releaseLoad(); // loadSession resolves after close has been rejected.
-    const frames = (await got) as Array<{
-      id: number;
-      result?: { replayed?: boolean };
-      error?: { code: number; message: string; data?: { errorKind?: string } };
-    }>;
-    const closeReply = frames.find((f) => f.id === 341);
-    expect(closeReply?.error?.code).toBe(-32603);
-    expect(closeReply?.error?.data?.errorKind).toBe('session_archiving');
-    const loadReply = frames.find((f) => f.id === 340);
-    expect(loadReply?.result?.replayed).toBe(true);
+    const reader = frameReader(connStream);
+    const frameTimeoutMs = process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
+      ? 60_000
+      : 2_000;
+    let loadReply: { id: number; result?: { replayed?: boolean } } | undefined;
+    try {
+      // Load goes in-flight (awaits bridge.gate); pre-await closingSessions empty.
+      void post(connId, {
+        jsonrpc: '2.0',
+        id: 340,
+        method: 'session/load',
+        params: { sessionId: 'sess-1' },
+      });
+      await waitUntil(
+        () =>
+          bridge.loadRequests.some((request) => request.sessionId === 'sess-1'),
+        frameTimeoutMs,
+      );
+      // Close starts DURING the load and is rejected by the archive gate.
+      void post(connId, {
+        jsonrpc: '2.0',
+        id: 341,
+        method: 'session/close',
+        params: { sessionId: 'sess-1' },
+      });
+      const closeReply = (await reader.next(frameTimeoutMs)) as {
+        id: number;
+        error?: {
+          code: number;
+          message: string;
+          data?: { errorKind?: string };
+        };
+      };
+      expect(closeReply).toMatchObject({
+        id: 341,
+        error: { code: -32603, data: { errorKind: 'session_archiving' } },
+      });
+      releaseLoad();
+      loadReply = (await reader.next(frameTimeoutMs)) as typeof loadReply;
+    } finally {
+      releaseLoad();
+      reader.close();
+    }
+    expect(loadReply).toMatchObject({ id: 340, result: { replayed: true } });
     expect(bridge.detached.some((d) => d.sessionId === 'sess-1')).toBe(false);
     expect(bridge.killed).not.toContain('sess-1');
 
@@ -7948,12 +9956,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     // cancel (otherwise the bridge mediator is stuck forever). Retention is
     // observable as a SECOND cancel attempt during teardown.
     const calls: unknown[] = [];
+    const contexts: unknown[] = [];
     bridge.respondToSessionPermission = ((
       _s: string,
       _r: string,
       resp: unknown,
+      context: unknown,
     ) => {
       calls.push(resp);
+      contexts.push(context);
       throw new Error('mediator unavailable'); // vote AND every cancel fail
     }) as never;
     bridge.promptBehavior = async (_s, q) => {
@@ -8013,6 +10024,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       // would be exactly ONE cancel — so ≥2 is the retention invariant.
       expect(cancels.length).toBeGreaterThanOrEqual(2);
       expect(calls.length).toBeGreaterThanOrEqual(3);
+      expect(contexts[0]).not.toHaveProperty('abandonedPermission');
+      for (const context of contexts.slice(1)) {
+        expect(context).toMatchObject({ abandonedPermission: true });
+      }
     } finally {
       reader.close();
     }
@@ -8020,12 +10035,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
   it('client error response to a permission request → cancellation', async () => {
     let resolvedWith: unknown;
+    let resolvedContext: unknown;
     bridge.respondToSessionPermission = ((
       _s: string,
       _r: string,
       resp: unknown,
+      context: unknown,
     ) => {
       resolvedWith = resp;
+      resolvedContext = context;
       return true;
     }) as never;
     bridge.promptBehavior = async (_s, q) => {
@@ -8061,6 +10079,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
     });
     await new Promise((r) => setTimeout(r, 50));
     expect(resolvedWith).toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(resolvedContext).toMatchObject({ abandonedPermission: true });
   });
 
   it('DELETE without a connection id → 400', async () => {
@@ -8131,6 +10150,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
 
   describe('session extension methods', () => {
     it('_qwen/session/recap returns recap', async () => {
+      const recap = vi.spyOn(bridge, 'generateSessionRecap');
       const connId = await initialize();
       const streamRes = openStream(connId);
       await new Promise((r) => setTimeout(r, 30));
@@ -8145,10 +10165,29 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         jsonrpc: '2.0',
         id: 50,
         method: '_qwen/session/recap',
+        params: { sessionId: 'sess-1', trigger: 'automatic' },
+      });
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 51,
+        method: '_qwen/session/recap',
         params: { sessionId: 'sess-1' },
       });
-      const frames = await takeFrames(await streamRes, 2);
+      const frames = await takeFrames(await streamRes, 3);
+      expect(recap).toHaveBeenNthCalledWith(
+        1,
+        'sess-1',
+        expect.objectContaining({ trigger: 'automatic' }),
+      );
+      expect(recap).toHaveBeenNthCalledWith(
+        2,
+        'sess-1',
+        expect.not.objectContaining({ trigger: expect.anything() }),
+      );
       expect(frames[1]).toMatchObject({
+        result: { sessionId: 'sess-1', recap: 'test recap' },
+      });
+      expect(frames[2]).toMatchObject({
         result: { sessionId: 'sess-1', recap: 'test recap' },
       });
     });
@@ -8512,11 +10551,520 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         jsonrpc: '2.0',
         id: 57,
         method: '_qwen/session/tasks',
+        params: {
+          sessionId: 'sess-1',
+          includeWorkflows: true,
+          includeMonitorEvents: true,
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        result: { sessionId: 'sess-1', tasks: [] },
+      });
+      expect(bridge.lastSessionTasksOptions).toEqual({
+        includeWorkflows: true,
+        includeMonitorEvents: true,
+      });
+    });
+
+    it.each<[string, unknown, unknown, boolean, boolean]>([
+      ['sess-1', 'bg_1', undefined, true, true],
+      ['sess-1', 'bg_1', 32768, true, true],
+      ['sess-1', 'bg_1', 0, true, false],
+      ['sess-1', 'bg_1', 1.5, true, false],
+      ['sess-1', 'bg_1', '8k', true, false],
+      ['sess-1', '', undefined, true, false],
+      ['sess-1', 123, undefined, true, false],
+      ['other-session', 'bg_1', undefined, false, false],
+    ])(
+      '_qwen/session/task_runtime validates ownership, task id, and tailBytes: %s / %s / %s',
+      async (sessionId, taskId, tailBytes, owned, valid) => {
+        const read = vi.spyOn(bridge, 'getSessionTaskRuntime');
+        const connId = await initialize();
+        const streamRes = openStream(connId);
+        await new Promise((r) => setTimeout(r, 30));
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'session/new',
+          params: {},
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 58,
+          method: '_qwen/session/task_runtime',
+          params: {
+            sessionId,
+            taskId,
+            ...(tailBytes !== undefined ? { tailBytes } : {}),
+          },
+        });
+        const frames = await takeFrames(await streamRes, 2);
+        if (valid) {
+          expect(frames[1]).toMatchObject({
+            result: { sessionId, taskId, runtime: { outputTail: 'ready' } },
+          });
+          expect(read).toHaveBeenCalledWith(
+            sessionId,
+            taskId,
+            ...(tailBytes !== undefined ? [{ tailBytes }] : []),
+          );
+        } else {
+          expect(frames[1]).toMatchObject({
+            error: {
+              code: -32602,
+              message: expect.stringContaining(
+                !owned
+                  ? 'not owned'
+                  : tailBytes !== undefined
+                    ? 'tailBytes'
+                    : 'taskId',
+              ),
+            },
+          });
+          expect(read).not.toHaveBeenCalled();
+        }
+        read.mockRestore();
+      },
+    );
+
+    it('_qwen/session/tasks/cancel forwards the task and trusted client context', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 58,
+        method: '_qwen/session/tasks/cancel',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'workflow-1',
+          kind: 'workflow',
+          clientId: 'forged-client',
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({ result: { cancelled: true } });
+      expect(bridge.lastCancelledTask).toEqual({
+        sessionId: 'sess-1',
+        taskId: 'workflow-1',
+        kind: 'workflow',
+        context: { clientId: 'client-1', fromLoopback: true },
+      });
+    });
+
+    it('_qwen/session/tasks/cancel forwards cron cancellation and trusted client context', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 68,
+        method: '_qwen/session/tasks/cancel',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'cron-1',
+          kind: 'cron',
+          clientId: 'forged-client',
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({ result: { cancelled: true } });
+      expect(bridge.lastCancelledTask).toEqual({
+        sessionId: 'sess-1',
+        taskId: 'cron-1',
+        kind: 'cron',
+        context: { clientId: 'client-1', fromLoopback: true },
+      });
+    });
+
+    it.each(['wakeup', 'cron'] as const)(
+      '_qwen/session/tasks/cancel forwards an explicit %s source',
+      async (source) => {
+        const connId = await initialize();
+        const streamRes = openStream(connId);
+        await new Promise((r) => setTimeout(r, 30));
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'session/new',
+          params: {},
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 69,
+          method: '_qwen/session/tasks/cancel',
+          params: {
+            sessionId: 'sess-1',
+            taskId: 'shared-cron',
+            kind: 'cron',
+            source,
+            clientId: 'forged-client',
+          },
+        });
+        const frames = await takeFrames(await streamRes, 2);
+        expect(frames[1]).toMatchObject({ result: { cancelled: true } });
+        expect(bridge.lastCancelledTask).toEqual({
+          sessionId: 'sess-1',
+          taskId: 'shared-cron',
+          kind: 'cron',
+          context: { clientId: 'client-1', fromLoopback: true },
+          source,
+        });
+      },
+    );
+
+    it('_qwen/session/tasks/cancel rejects an unknown cron source without executing the bridge', async () => {
+      const cancel = vi.spyOn(bridge, 'cancelSessionTask');
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 71,
+        method: '_qwen/session/tasks/cancel',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'shared-cron',
+          kind: 'cron',
+          source: 'bogus',
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        error: {
+          code: -32602,
+        },
+      });
+      expect(cancel).not.toHaveBeenCalled();
+      cancel.mockRestore();
+    });
+
+    it('_qwen/session/tasks/cancel rejects non-cron invalid source without executing the bridge', async () => {
+      const cancel = vi.spyOn(bridge, 'cancelSessionTask');
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 70,
+        method: '_qwen/session/tasks/cancel',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'task-1',
+          kind: 'agent',
+          source: 'wakeup',
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        error: {
+          code: -32602,
+          message: '`source` is valid only for kind "cron"',
+        },
+      });
+      expect(cancel).not.toHaveBeenCalled();
+      cancel.mockRestore();
+    });
+
+    it('_qwen/session/tasks/workflow_action forwards the action result and trusted client context', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 59,
+        method: '_qwen/session/tasks/workflow_action',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'workflow-1',
+          action: 'retry',
+          clientId: 'forged-client',
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        result: { changed: true, status: 'running' },
+      });
+      expect(bridge.lastWorkflowAction).toEqual({
+        sessionId: 'sess-1',
+        taskId: 'workflow-1',
+        action: 'retry',
+        context: { clientId: 'client-1', fromLoopback: true },
+        // A control action carries no start input, whatever the caller sends.
+        input: undefined,
+      });
+    });
+
+    it('_qwen/session/tasks/workflow_action forwards the start input of a run-script call', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 58,
+        method: '_qwen/session/tasks/workflow_action',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'definition-7',
+          action: 'run-script',
+          script: 'return 1',
+          args: { question: 'which tables grew?' },
+          sourceRef: { id: 'definition-7', revision: 'rev-3' },
+        },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        result: { changed: true, status: 'running' },
+      });
+      expect(bridge.lastWorkflowAction).toMatchObject({
+        sessionId: 'sess-1',
+        taskId: 'definition-7',
+        action: 'run-script',
+        input: {
+          script: 'return 1',
+          args: { question: 'which tables grew?' },
+          sourceRef: { id: 'definition-7', revision: 'rev-3' },
+        },
+      });
+    });
+
+    it('fails the Workflow surfaces closed for an untrusted workspace', async () => {
+      await restartServer({ primaryTrusted: false });
+      bridge.getSessionSupportedCommandsStatus = async (
+        sessionId: string,
+      ): Promise<ServeSessionSupportedCommandsStatus> => ({
+        v: 1,
+        sessionId,
+        availableCommands: [
+          { name: 'init', description: 'Initialize', input: null },
+          { name: 'workflows', description: 'Manage workflows', input: null },
+        ],
+        availableSkills: [],
+        workflowsEnabled: true,
+        savedWorkflows: [{ name: 'slow-phases', source: 'project' as const }],
+      });
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const sessionStream = await openStream(connId, 'sess-1');
+      const sessionFrame = takeFrames(sessionStream, 1);
+      await new Promise((r) => setTimeout(r, 30));
+      bridge.queues.get('sess-1')?.push({
+        type: 'session_update',
+        data: {
+          sessionId: 'sess-1',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'init', description: 'Initialize' },
+              { name: 'workflows', description: 'Manage workflows' },
+            ],
+          },
+        },
+      });
+
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 60,
+        method: '_qwen/session/supported_commands',
+        params: { sessionId: 'sess-1' },
+      });
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 61,
+        method: '_qwen/session/tasks/cancel',
+        params: { sessionId: 'sess-1', taskId: 'wf-1', kind: 'workflow' },
+      });
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 62,
+        method: '_qwen/session/tasks/workflow_action',
+        params: {
+          sessionId: 'sess-1',
+          taskId: 'slow-phases',
+          action: 'run-saved',
+        },
+      });
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 63,
+        method: '_qwen/session/tasks',
+        params: { sessionId: 'sess-1', includeWorkflows: true },
+      });
+      // Exactly the five replies this stream carries: session/new plus the
+      // four extension calls above — the session_update push rides the
+      // session stream, not this one.
+      const frames = await takeFrames(await streamRes, 5);
+      const byId = new Map(
+        frames
+          .filter(
+            (frame): frame is { id: number; result?: unknown } =>
+              typeof frame === 'object' &&
+              frame !== null &&
+              'id' in frame &&
+              typeof frame.id === 'number',
+          )
+          .map((frame) => [frame.id, frame]),
+      );
+      expect(byId.get(60)).toMatchObject({
+        result: {
+          workflowsEnabled: false,
+          savedWorkflows: [],
+          availableCommands: [{ name: 'init', description: 'Initialize' }],
+        },
+      });
+      expect(byId.get(61)).toMatchObject({
+        result: { cancelled: false, reason: 'disabled' },
+      });
+      expect(byId.get(62)).toMatchObject({ result: { changed: false } });
+      expect(byId.get(63)).toMatchObject({
+        result: { sessionId: 'sess-1', tasks: [] },
+      });
+      await expect(sessionFrame).resolves.toEqual([
+        expect.objectContaining({
+          method: 'session/update',
+          params: expect.objectContaining({
+            update: expect.objectContaining({
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [{ name: 'init', description: 'Initialize' }],
+            }),
+          }),
+        }),
+      ]);
+      // The untrusted-workspace gate fail-closes the read path too: the
+      // includeWorkflows opt-in must not reach the child.
+      expect(bridge.lastSessionTasksOptions).toEqual({
+        includeWorkflows: false,
+      });
+      expect(bridge.lastCancelledTask).toBeUndefined();
+      expect(bridge.lastWorkflowAction).toBeUndefined();
+    });
+
+    it('_qwen/session/agents returns agents', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 58,
+        method: '_qwen/session/agents',
         params: { sessionId: 'sess-1' },
       });
       const frames = await takeFrames(await streamRes, 2);
       expect(frames[1]).toMatchObject({
         result: { sessionId: 'sess-1', tasks: [] },
+      });
+    });
+
+    it('_qwen/session/agent_trace returns persisted lineage', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 59,
+        method: '_qwen/session/agent_trace',
+        params: { sessionId: 'sess-1', rootAgentId: 'root-1' },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        result: {
+          sessionId: 'sess-1',
+          rootAgentIds: ['root-1'],
+          nodes: [],
+        },
+      });
+    });
+
+    it('_qwen/session/attachments returns attachments', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 59,
+        method: '_qwen/session/attachments',
+        params: { sessionId: 'sess-1' },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        result: {
+          attachments: [{ attachmentId: 'notes.txt', size: 5 }],
+        },
       });
     });
 
@@ -8549,6 +11097,67 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       });
     });
 
+    it('_qwen/session/saved_workflow returns the definition envelope', async () => {
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 63,
+        method: '_qwen/session/saved_workflow',
+        params: { sessionId: 'sess-1', name: 'deep-review' },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        id: 63,
+        result: {
+          sessionId: 'sess-1',
+          name: 'deep-review',
+          workflow: {
+            source: 'project',
+            meta: { name: 'deep-review', description: 'd' },
+          },
+        },
+      });
+      expect(bridge.lastSavedWorkflowRead).toEqual({
+        sessionId: 'sess-1',
+        name: 'deep-review',
+      });
+    });
+
+    it('_qwen/session/saved_workflow fails closed for an untrusted workspace', async () => {
+      await restartServer({ primaryTrusted: false });
+      const connId = await initialize();
+      const streamRes = openStream(connId);
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/new',
+        params: {},
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await post(connId, {
+        jsonrpc: '2.0',
+        id: 64,
+        method: '_qwen/session/saved_workflow',
+        params: { sessionId: 'sess-1', name: 'deep-review' },
+      });
+      const frames = await takeFrames(await streamRes, 2);
+      expect(frames[1]).toMatchObject({
+        id: 64,
+        result: { sessionId: 'sess-1', name: 'deep-review', workflow: null },
+      });
+      expect(bridge.lastSavedWorkflowRead).toBeUndefined();
+    });
+
     it('_qwen/session/artifacts returns the session artifact snapshot', async () => {
       const connId = await initialize();
       const streamRes = openStream(connId);
@@ -8564,7 +11173,11 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         jsonrpc: '2.0',
         id: 58,
         method: '_qwen/session/artifacts',
-        params: { sessionId: 'sess-1' },
+        params: {
+          sessionId: 'sess-1',
+          turnId: 'turn-1',
+          turnIds: ['turn,2', 'turn-3'],
+        },
       });
       const frames = await takeFrames(await streamRes, 2);
       expect(frames[1]).toMatchObject({
@@ -8579,6 +11192,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(bridge.lastArtifactListContext).toEqual({
         clientId: 'client-1',
         fromLoopback: true,
+      });
+      expect(bridge.lastArtifactListFilter).toEqual({
+        turnId: 'turn-1',
+        turnIds: ['turn,2', 'turn-3'],
       });
     });
 
@@ -8606,6 +11223,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           metadata: { table: 'fact_orders' },
           retention: 'ephemeral',
           clientRetained: false,
+          turnId: 'turn-rpc-1',
           source: 'tool',
           trustedPublisher: true,
           clientId: 'forged-client',
@@ -8626,6 +11244,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         metadata: { table: 'fact_orders' },
         retention: 'ephemeral',
         clientRetained: false,
+        turnId: 'turn-rpc-1',
       });
       const artifact = bridge.lastAddedArtifact?.artifact as
         | Record<string, unknown>
@@ -9351,7 +11970,9 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
               archiveState,
             },
           });
-          return reader.next();
+          return (await reader.next()) as {
+            result: { sessions: Array<Record<string, unknown>> };
+          };
         };
 
         await expect(list(75, 'active')).resolves.toMatchObject({
@@ -9375,9 +11996,15 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         await expect(list(78, 'active')).resolves.toMatchObject({
           result: { sessions: [] },
         });
-        await expect(list(79, 'archived')).resolves.toMatchObject({
-          result: { sessions: [{ sessionId, isArchived: true }] },
+        const archivedRow = (await list(79, 'archived')).result.sessions[0];
+        expect(archivedRow).toMatchObject({
+          sessionId,
+          isArchived: true,
+          archivedAt: expect.any(String),
         });
+        expect(
+          Number.isFinite(Date.parse(String(archivedRow?.['archivedAt']))),
+        ).toBe(true);
 
         await post(connId, {
           jsonrpc: '2.0',
@@ -9389,12 +12016,23 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           id: 80,
           result: { unarchived: [sessionId], errors: [] },
         });
-        await expect(list(81, 'active')).resolves.toMatchObject({
-          result: { sessions: [{ sessionId, isArchived: false }] },
+        const activeRow = (await list(81, 'active')).result.sessions[0];
+        expect(activeRow).toMatchObject({
+          sessionId,
+          isArchived: false,
         });
+        expect(activeRow).not.toHaveProperty('archivedAt');
         await expect(list(82, 'archived')).resolves.toMatchObject({
           result: { sessions: [] },
         });
+        const legacyId = '550e8400-e29b-41d4-a716-446655440019';
+        await writeStoredSession(legacyId, 'archived');
+        const legacyRow = (await list(825, 'archived')).result.sessions[0];
+        expect(legacyRow).toMatchObject({
+          sessionId: legacyId,
+          isArchived: true,
+        });
+        expect(legacyRow).not.toHaveProperty('archivedAt');
 
         await post(connId, {
           jsonrpc: '2.0',
@@ -9409,9 +12047,10 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         await expect(list(84, 'active')).resolves.toMatchObject({
           result: { sessions: [] },
         });
-        await expect(list(85, 'archived')).resolves.toMatchObject({
-          result: { sessions: [] },
-        });
+        // legacyId is never deleted, so it remains the sole archived row.
+        const finalRows = (await list(85, 'archived')).result.sessions;
+        expect(finalRows).toMatchObject([{ sessionId: legacyId }]);
+        expect(finalRows[0]).not.toHaveProperty('archivedAt');
         reader.close();
       });
     });
@@ -9892,6 +12531,31 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
       expect(deleteLog).not.toContain(bidiOverride);
     });
 
+    it('_qwen/sessions/delete forwards requireIdle: true to bridge.closeSession', async () => {
+      const sessionId = '550e8400-e29b-41d4-a716-446655440199';
+      await withRuntimeDir(async () => {
+        await writeStoredSession(sessionId);
+        const connId = await initialize();
+        const streamRes = openStream(connId);
+        await new Promise((r) => setTimeout(r, 30));
+        await post(connId, {
+          jsonrpc: '2.0',
+          id: 146,
+          method: '_qwen/sessions/delete',
+          params: { sessionIds: [sessionId], requireIdle: true },
+        });
+        const frames = await takeFrames(await streamRes, 1);
+        expect(frames[0]).toMatchObject({
+          id: 146,
+          result: { removed: [sessionId], notFound: [], errors: [] },
+        });
+        expect(bridge.closeSessionCalls.at(-1)).toEqual({
+          sessionId,
+          closeOpts: { forDeletion: true, requireIdle: true },
+        });
+      });
+    });
+
     it('_qwen/sessions/delete sanitizes stderr remove errors', async () => {
       const lineSep = '\u2028';
       const bidiOverride = '\u202e';
@@ -9939,6 +12603,51 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
           expect(deleteLog).not.toContain(bidiOverride);
         } finally {
           removeSessionSpy.mockRestore();
+        }
+      });
+    });
+
+    it('_qwen/sessions/delete warns via stderr when worktree sidecar unlink fails', async () => {
+      const sessionId = '550e8400-e29b-41d4-a716-44665544012a';
+      await withRuntimeDir(async () => {
+        await writeStoredSession(sessionId);
+        const sidecarPath = path.join(
+          new Storage(TEST_WORKSPACE).getProjectDir(),
+          'chats',
+          `${sessionId}.worktree.json`,
+        );
+        // A directory at the sidecar path makes unlinkSync fail on every
+        // platform (EISDIR / EPERM), even under root or Windows.
+        await fs.mkdir(sidecarPath);
+
+        try {
+          const connId = await initialize();
+          const streamRes = openStream(connId);
+          await new Promise((r) => setTimeout(r, 30));
+          await post(connId, {
+            jsonrpc: '2.0',
+            id: 6801,
+            method: '_qwen/sessions/delete',
+            params: { sessionIds: [sessionId] },
+          });
+          const frames = await takeFrames(await streamRes, 1);
+          expect(frames[0]).toMatchObject({
+            result: {
+              removed: [sessionId],
+              notFound: [],
+              errors: [],
+            },
+          });
+
+          const warningLog = stdioMocks.writeStderrLine.mock.calls
+            .map(([line]) => line)
+            .find((line) => line.includes('worktree sidecar not removed'));
+          expect(warningLog).toContain(
+            'qwen serve: worktree sidecar not removed:',
+          );
+          expect(warningLog).toContain(`${sessionId}.worktree.json`);
+        } finally {
+          await fs.rm(sidecarPath, { recursive: true, force: true });
         }
       });
     });
@@ -10200,45 +12909,95 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         };
         expect(completed.result).toMatchObject({
           status: 'completed',
-          result: { summary: 'No memory files updated.' },
+          result: { summary: 'Memory update completed.' },
         });
       } finally {
         reader.close();
       }
     });
 
-    it('_qwen/workspace/memory/forget queues and polls hidden tasks', async () => {
+    it.each([false, true])(
+      '_qwen/workspace/memory/forget queues and polls hidden tasks with availability %s',
+      async (available) => {
+        vi.spyOn(
+          bridge,
+          'isWorkspaceMemoryRememberAvailable',
+        ).mockResolvedValue(available);
+        const connId = await initialize();
+        const streamRes = openStream(connId);
+        const reader = frameReader(await streamRes);
+        try {
+          await post(connId, {
+            jsonrpc: '2.0',
+            id: 82,
+            method: '_qwen/workspace/memory/forget',
+            params: { query: 'old preference' },
+          });
+          const queued = (await reader.next()) as {
+            result: { taskId: string; status: string };
+          };
+          expect(queued.result).toMatchObject({
+            status: 'queued',
+          });
+
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          await post(connId, {
+            jsonrpc: '2.0',
+            id: 83,
+            method: '_qwen/workspace/memory/forget/get',
+            params: { taskId: queued.result.taskId },
+          });
+          const completed = (await reader.next()) as {
+            result: { status: string; result: { summary: string } };
+          };
+          expect(completed.result).toMatchObject({
+            status: 'completed',
+            result: { summary: 'forgot' },
+          });
+        } finally {
+          reader.close();
+        }
+      },
+    );
+
+    it('_qwen/workspace/memory/forget carries a scope through, and omits it when unscoped', async () => {
       const connId = await initialize();
       const streamRes = openStream(connId);
       const reader = frameReader(await streamRes);
       try {
         await post(connId, {
           jsonrpc: '2.0',
-          id: 82,
+          id: 84,
           method: '_qwen/workspace/memory/forget',
-          params: { query: 'old preference' },
+          params: { query: 'stale project note', scope: 'project' },
         });
-        const queued = (await reader.next()) as {
-          result: { taskId: string; status: string };
+        const scoped = (await reader.next()) as {
+          result: { taskId: string; status: string; scope?: string };
         };
-        expect(queued.result).toMatchObject({
-          status: 'queued',
-        });
+        // The dispatcher's `...(rawScope ? { scope: rawScope } : {})` is the
+        // only thing carrying the caller's scope into the destructive lane;
+        // until now no test over the wire drove either direction of it.
+        expect(scoped.result.scope).toBe('project');
 
-        await new Promise((resolve) => setTimeout(resolve, 30));
         await post(connId, {
           jsonrpc: '2.0',
-          id: 83,
-          method: '_qwen/workspace/memory/forget/get',
-          params: { taskId: queued.result.taskId },
+          id: 85,
+          method: '_qwen/workspace/memory/forget',
+          params: { query: 'anything' },
         });
-        const completed = (await reader.next()) as {
-          result: { status: string; result: { summary: string } };
+        const unscoped = (await reader.next()) as {
+          result: { taskId: string; status: string };
         };
-        expect(completed.result).toMatchObject({
-          status: 'completed',
-          result: { summary: 'forgot' },
-        });
+        expect(unscoped.result).not.toHaveProperty('scope');
+
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        // A `scope: undefined` reaching the bridge reads as a requested scope
+        // to anything checking for the key, so the omitted arm is asserted
+        // strictly rather than by value.
+        expect(bridge.workspaceMemoryForgetCalls).toStrictEqual([
+          { query: 'stale project note', scope: 'project' },
+          { query: 'anything' },
+        ]);
       } finally {
         reader.close();
       }
@@ -10362,7 +13121,7 @@ describe('ACP Streamable HTTP transport (over the wire)', () => {
         expect(completed!.result).toMatchObject({
           taskId: restTask.taskId,
           status: 'completed',
-          result: { summary: 'No memory files updated.' },
+          result: { summary: 'Memory update completed.' },
         });
       } finally {
         reader.close();
@@ -10856,6 +13615,8 @@ describe('ACP WebSocket transport security', () => {
   let lanPort: number;
   let bridge: FakeBridge;
   let previousCdpMcpCommand: string | undefined;
+  let credentialStore: CredentialStore | undefined;
+  let desktopRelayCredential: string | undefined;
 
   beforeEach(() => {
     previousCdpMcpCommand = process.env['QWEN_CDP_MCP_COMMAND'];
@@ -10868,11 +13629,24 @@ describe('ACP WebSocket transport security', () => {
   function startServer(
     opts: {
       token?: string;
-      allowedOrigins?: { allowAny: boolean; origins: Set<string> };
+      allowedOrigins?: {
+        allowAny: boolean;
+        origins: Set<string>;
+        loopbackPortWildcards?: Array<{
+          protocol: string;
+          hostname: string;
+        }>;
+      };
       checkRate?: (key: string, tier: string) => boolean;
       cdpTunnelOverWs?: boolean;
       daemonEnv?: Readonly<NodeJS.ProcessEnv>;
       localControlToken?: string;
+      webShellToken?: string;
+      hostname?: string;
+      reportedLocalPort?: number;
+      reportedRemoteAddress?: string;
+      managedTerminalUpgrade?: MountAcpHttpOptions['managedTerminalUpgrade'];
+      desktopRelaySessionId?: string;
     } = {},
   ) {
     return new Promise<void>((resolve) => {
@@ -10880,9 +13654,24 @@ describe('ACP WebSocket transport security', () => {
       const app = express();
       app.use(express.json());
       const archiveCoordinator = new SessionArchiveCoordinator();
-      const credentials = opts.localControlToken
-        ? new CredentialStore(opts.token)
+      const credentials =
+        opts.localControlToken ||
+        opts.webShellToken ||
+        opts.desktopRelaySessionId
+          ? new CredentialStore(opts.token)
+          : undefined;
+      credentialStore = credentials;
+      desktopRelayCredential = opts.desktopRelaySessionId
+        ? credentials!.createDesktopRelayCredential({
+            acpPath: '/acp',
+            sessionId: opts.desktopRelaySessionId,
+          })
         : undefined;
+      if (opts.webShellToken)
+        credentials!.addWebShellToken(
+          'test-web-shell-device',
+          opts.webShellToken,
+        );
       if (opts.localControlToken) {
         credentials!.addPairingToken('test-pairing', opts.localControlToken);
       }
@@ -10894,6 +13683,7 @@ describe('ACP WebSocket transport security', () => {
         token: opts.token,
         credentials,
         allowedOrigins: opts.allowedOrigins,
+        hostname: opts.hostname,
         workspaceRememberLane: new WorkspaceRememberTaskLane(
           bridge as unknown as HttpAcpBridge,
         ),
@@ -10910,6 +13700,8 @@ describe('ACP WebSocket transport security', () => {
         }),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         checkRate: opts.checkRate as any,
+        clientMcpOverWs: opts.desktopRelaySessionId !== undefined,
+        managedTerminalUpgrade: opts.managedTerminalUpgrade,
         ...(opts.cdpTunnelOverWs
           ? {
               cdpTunnelOverWs: true,
@@ -10919,6 +13711,22 @@ describe('ACP WebSocket transport security', () => {
       });
       const listeningServer = app.listen(0, '127.0.0.1', () => {
         port = (listeningServer.address() as AddressInfo).port;
+        if (opts.reportedLocalPort !== undefined) {
+          listeningServer.prependListener('upgrade', (_request, socket) => {
+            Object.defineProperty(socket, 'localPort', {
+              configurable: true,
+              value: opts.reportedLocalPort,
+            });
+          });
+        }
+        if (opts.reportedRemoteAddress !== undefined) {
+          listeningServer.prependListener('upgrade', (_request, socket) => {
+            Object.defineProperty(socket, 'remoteAddress', {
+              configurable: true,
+              value: opts.reportedRemoteAddress,
+            });
+          });
+        }
         handle?.attachServer(listeningServer);
         acpHandle = handle;
         if (!opts.localControlToken) {
@@ -10976,11 +13784,12 @@ describe('ACP WebSocket transport security', () => {
     host: string,
     origin?: string,
     extraHeaders: Record<string, string> = {},
+    requestPath = '/acp',
   ): Promise<{ code: number }> {
     return new Promise((resolve) => {
       const headers: Record<string, string> = { ...extraHeaders };
       if (origin) headers['Origin'] = origin;
-      const ws = new WebSocket(`ws://${host}:${port}/acp`, {
+      const ws = new WebSocket(`ws://${host}:${port}${requestPath}`, {
         headers,
         handshakeTimeout: 2000,
       });
@@ -10995,13 +13804,57 @@ describe('ACP WebSocket transport security', () => {
     });
   }
 
+  // Raw bytes keep dot-only selectors intact instead of normalizing them away
+  // during URL parsing. This is a fixture, not an HTTP client URL factory.
+  async function rawTerminalUpgrade(
+    requestPath: string,
+    authority = `127.0.0.1:${port}`,
+  ): Promise<{ statusLine: string; clientError?: string }> {
+    return await new Promise((resolve, reject) => {
+      let data = '';
+      let clientError: string | undefined;
+      const socket = connect({ port, host: '127.0.0.1' }, () => {
+        socket.write(
+          [
+            `GET ${requestPath} HTTP/1.1`,
+            `Host: ${authority}`,
+            'Connection: Upgrade',
+            'Upgrade: websocket',
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+            'Sec-WebSocket-Version: 13',
+            'Sec-WebSocket-Protocol: qwen-ws',
+            `Origin: http://127.0.0.1:${port}`,
+            '',
+            '',
+          ].join('\r\n'),
+        );
+      });
+      const timeout = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('Raw terminal upgrade timed out'));
+      }, 3000);
+      socket.setEncoding('latin1');
+      socket.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      socket.once('error', (error) => {
+        clientError = error.message;
+      });
+      socket.once('close', () => {
+        clearTimeout(timeout);
+        resolve({ statusLine: data.split('\r\n')[0] ?? '', clientError });
+      });
+    });
+  }
+
   function wsConnectLocalControl(
     token: string,
     headers: Record<string, string> = {},
+    requestPath = '/acp',
   ): Promise<{ code: number; socket?: WebSocket }> {
     return new Promise((resolve) => {
       const ws = new WebSocket(
-        `ws://127.0.0.1:${lanPort}/acp`,
+        `ws://127.0.0.1:${lanPort}${requestPath}`,
         ['qwen-ws', bearerProto(token)],
         {
           headers: {
@@ -11038,6 +13891,112 @@ describe('ACP WebSocket transport security', () => {
   }
 
   // ── Host allowlist ──────────────────────────────────────────────────
+  it('rejects a primary desktop relay credential on the local-control listener', async () => {
+    await startServer({
+      token: 'runtime-token',
+      localControlToken: 'pairing-token',
+      desktopRelaySessionId: 'session-1',
+    });
+    const result = await wsConnectLocalControl(desktopRelayCredential!);
+    result.socket?.close();
+    expect(result.code).toBe(401);
+    const primary = await wsConnect({
+      headers: { Authorization: `Bearer ${desktopRelayCredential!}` },
+    });
+    primary.close();
+  });
+
+  it('limits a desktop relay credential to one ACP connection, client, server, and session', async () => {
+    await startServer({
+      token: 'runtime-token',
+      desktopRelaySessionId: 'session-1',
+    });
+    const credential = desktopRelayCredential!;
+    const ws = await wsConnect({
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+
+    await expect(
+      sendRpc(ws, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          clientInfo: { name: 'qwen-desktop-relay', version: '1.0.0' },
+        },
+      }),
+    ).resolves.toMatchObject({ result: expect.any(Object) });
+    await expect(
+      sendRpc(ws, {
+        type: 'mcp_register',
+        server: 'desktop-node-repl',
+        sessionId: 'other-session',
+      }),
+    ).resolves.toMatchObject({ code: 'credential_scope_violation' });
+    await expect(
+      sendRpc(ws, {
+        type: 'mcp_register',
+        server: 'other-server',
+        sessionId: 'session-1',
+      }),
+    ).resolves.toMatchObject({ code: 'credential_scope_violation' });
+    await expect(
+      sendRpc(ws, {
+        type: 'mcp_register',
+        server: 'desktop-node-repl',
+        sessionId: 'session-1',
+      }),
+    ).resolves.toMatchObject({ code: 'not_wired' });
+
+    const replay = await wsConnectRaw('127.0.0.1', undefined, {
+      Authorization: `Bearer ${credential}`,
+    });
+    expect(replay.code).toBe(401);
+
+    const wrongClientCredential = credentialStore!.createDesktopRelayCredential(
+      {
+        acpPath: '/acp',
+        sessionId: 'session-1',
+      },
+    )!;
+    const wrongClient = await wsConnect({
+      headers: { Authorization: `Bearer ${wrongClientCredential}` },
+    });
+    await expect(
+      sendRpc(wrongClient, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { clientInfo: { name: 'other-client', version: '1.0.0' } },
+      }),
+    ).resolves.toMatchObject({ error: { code: -32600 } });
+
+    const frameOnlyCredential = credentialStore!.createDesktopRelayCredential({
+      acpPath: '/acp',
+      sessionId: 'session-1',
+    })!;
+    const frameOnly = await wsConnect({
+      headers: { Authorization: `Bearer ${frameOnlyCredential}` },
+    });
+    await sendRpc(frameOnly, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'qwen-desktop-relay', version: '1.0.0' },
+      },
+    });
+    const closed = new Promise<number>((resolve) =>
+      frameOnly.once('close', (code) => resolve(code)),
+    );
+    frameOnly.send(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/new' }),
+    );
+    await expect(closed).resolves.toBe(1008);
+    ws.close();
+    wrongClient.close();
+  });
+
   it('accepts WS upgrade with loopback Host header', async () => {
     await startServer();
     const result = await wsConnectRaw('127.0.0.1', undefined);
@@ -11045,11 +14004,275 @@ describe('ACP WebSocket transport security', () => {
     expect(result.code).toBe(101);
   });
 
+  it('accepts the exact IPv4 loopback Host and Origin the daemon binds', async () => {
+    await startServer({ hostname: '127.0.0.2' });
+    const result = await wsConnectRaw('127.0.0.1', `http://127.0.0.2:${port}`, {
+      Host: `127.0.0.2:${port}`,
+    });
+    expect(result.code).toBe(101);
+  });
+
+  it.each([
+    { port: 80, authority: 'localhost', scheme: 'http', expectedCode: 101 },
+    { port: 80, authority: 'localhost', scheme: 'https', expectedCode: 403 },
+    {
+      port: 80,
+      authority: '127.0.0.2',
+      scheme: 'http',
+      expectedCode: 101,
+    },
+    {
+      port: 80,
+      authority: '127.0.0.2',
+      scheme: 'https',
+      expectedCode: 403,
+    },
+    { port: 443, authority: 'localhost', scheme: 'https', expectedCode: 101 },
+    { port: 443, authority: 'localhost', scheme: 'http', expectedCode: 403 },
+    {
+      port: 443,
+      authority: '127.0.0.2',
+      scheme: 'https',
+      expectedCode: 101,
+    },
+    {
+      port: 443,
+      authority: '127.0.0.2',
+      scheme: 'http',
+      expectedCode: 403,
+    },
+  ])(
+    'handles port-less $scheme://$authority on reported port $port with code $expectedCode',
+    async ({ port: reportedLocalPort, authority, scheme, expectedCode }) => {
+      await startServer({
+        hostname: '127.0.0.2',
+        reportedLocalPort,
+      });
+      const result = await wsConnectRaw(
+        '127.0.0.1',
+        `${scheme}://${authority}`,
+        { Host: authority },
+      );
+      expect(result.code).toBe(expectedCode);
+    },
+  );
+
   // ── CSWSH origin check ─────────────────────────────────────────────
+  it.each([
+    ['http://qwen.test:4170', 'device-token', 101],
+    ['http://qwen.test:4170', 'wrong', 401],
+    ['http://evil.test', 'device-token', 403],
+    ['https://qwen.test:4170', 'device-token', 403],
+  ])(
+    'checks non-loopback primary device access from %s with %s',
+    async (origin, token, code) => {
+      await startServer({
+        hostname: '0.0.0.0',
+        token: 'runtime-token',
+        webShellToken: 'device-token',
+      });
+      const result = await wsConnectRaw('127.0.0.1', origin, {
+        Host: 'qwen.test:4170',
+        Authorization: `Bearer ${token}`,
+      });
+      expect(result.code).toBe(code);
+    },
+  );
+
+  it.each([
+    ['[fd00::1]:4170', 'http://[fd00::1]:4170', 101],
+    ['[fd00::1]:4170', 'http://fd00::1:4170', 403],
+    ['[fd00::1]:4170', 'http://[fd00::2]:4170', 403],
+    // RFC 7230 §5.4: a browser omits the scheme-default port from Origin;
+    // only the URL-parse normalization matches `Host: qwen.test:80` to it.
+    ['qwen.test:80', 'http://qwen.test', 101],
+    ['qwen.test:4170', 'http://qwen.test', 403],
+  ])(
+    'checks non-loopback primary device access with Host %s and origin %s',
+    async (host, origin, code) => {
+      await startServer({
+        hostname: '0.0.0.0',
+        token: 'runtime-token',
+        webShellToken: 'device-token',
+      });
+      const result = await wsConnectRaw('127.0.0.1', origin, {
+        Host: host,
+        Authorization: 'Bearer device-token',
+      });
+      expect(result.code).toBe(code);
+    },
+  );
+
+  it('applies the loopback Host allowlist on a short-spelled loopback bind', async () => {
+    // `127.1` is the inet_aton short form Node binds as 127.0.0.1: the
+    // listener is loopback, so a rebound Host/Origin pair must fail the
+    // loopback allowlist even with a valid device credential — the bind must
+    // not classify as an authenticated remote one.
+    await startServer({
+      hostname: '127.1',
+      token: 'runtime-token',
+      webShellToken: 'device-token',
+    });
+    const rebound = await wsConnectRaw('127.0.0.1', 'http://evil.test:4170', {
+      Host: 'evil.test:4170',
+      Authorization: 'Bearer device-token',
+    });
+    expect(rebound.code).toBe(403);
+    const legit = await wsConnectRaw('127.0.0.1', `http://127.0.0.1:${port}`, {
+      Authorization: 'Bearer device-token',
+    });
+    expect(legit.code).toBe(101);
+  });
+
+  it('applies the loopback Host allowlist on a token-less non-loopback bind', async () => {
+    // A token-less daemon never classifies as an authenticated remote bind:
+    // the upgrade carries no credential at all, so the rebound Host/Origin
+    // pair must fail the loopback Host allowlist rather than pass an
+    // "Origin agrees with Host" check.
+    await startServer({ hostname: '0.0.0.0' });
+    const rebound = await wsConnectRaw('127.0.0.1', 'http://evil.test:4170', {
+      Host: 'evil.test:4170',
+    });
+    expect(rebound.code).toBe(403);
+    const legit = await wsConnectRaw('127.0.0.1', `http://127.0.0.1:${port}`);
+    expect(legit.code).toBe(101);
+  });
+
+  it('applies the loopback Host allowlist on a token-less specific non-loopback bind', async () => {
+    await startServer({ hostname: '192.168.1.100' });
+    const rebound = await wsConnectRaw('127.0.0.1', 'http://evil.test:4170', {
+      Host: 'evil.test:4170',
+    });
+    expect(rebound.code).toBe(403);
+    const legit = await wsConnectRaw('127.0.0.1', `http://127.0.0.1:${port}`);
+    expect(legit.code).toBe(101);
+  });
+
   it('rejects WS upgrade with cross-origin Origin header', async () => {
     await startServer();
     const result = await wsConnectRaw('127.0.0.1', 'https://evil.com');
     expect(result.code).toBe(403);
+  });
+
+  it('refuses Managed terminal upgrades on a non-primary listener', async () => {
+    stdioMocks.writeStderrLine.mockClear();
+    const forward = vi.fn();
+    await startServer({
+      localControlToken: 'pairing',
+      managedTerminalUpgrade: { matches: () => true, forward },
+    });
+    const result = await wsConnectLocalControl(
+      'pairing',
+      {},
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+    );
+    expect(result.code).toBe(403);
+    expect(forward).not.toHaveBeenCalled();
+    expect(stdioMocks.writeStderrLine).toHaveBeenCalledWith(
+      expect.stringContaining('managed-terminal-primary-loopback-required'),
+    );
+  });
+
+  it('refuses Managed terminal upgrades on a non-loopback socket when bound to loopback', async () => {
+    stdioMocks.writeStderrLine.mockClear();
+    const forward = vi.fn();
+    await startServer({
+      hostname: '127.0.0.1',
+      token: 'runtime-token',
+      webShellToken: 'device-token',
+      reportedRemoteAddress: '203.0.113.10',
+      managedTerminalUpgrade: { matches: () => true, forward },
+    });
+    const result = await wsConnectRaw(
+      '127.0.0.1',
+      undefined,
+      { Authorization: 'Bearer device-token' },
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+    );
+    expect(result.code).toBe(403);
+    expect(forward).not.toHaveBeenCalled();
+    expect(stdioMocks.writeStderrLine).toHaveBeenCalledWith(
+      expect.stringContaining('managed-terminal-primary-loopback-required'),
+    );
+  });
+
+  it('leaves ordinary ACP and near-miss terminal paths outside the Managed relay', async () => {
+    const forward = vi.fn();
+    await startServer({
+      managedTerminalUpgrade: {
+        matches: isManagedTerminalUpgradePath,
+        forward,
+      },
+    });
+    const acp = await wsConnectRaw('127.0.0.1', undefined);
+    expect(acp.code).toBe(101);
+    expect(forward).not.toHaveBeenCalled();
+    const nearMiss = await wsConnectRaw(
+      '127.0.0.1',
+      undefined,
+      {},
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal/',
+    );
+    expect(nearMiss.code).not.toBe(101);
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it('keeps the Managed terminal Host allowlist on loopback binds', async () => {
+    const forwarded: string[] = [];
+    await startServer({
+      hostname: '127.0.0.1',
+      token: 'runtime-token',
+      managedTerminalUpgrade: {
+        matches: isManagedTerminalUpgradePath,
+        forward: (request, socket) => {
+          forwarded.push(request.url ?? '');
+          socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+        },
+      },
+    });
+    const rejected = await rawTerminalUpgrade(
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+      'attacker.invalid',
+    );
+    expect(rejected.statusLine).toBe('HTTP/1.1 403 Forbidden');
+    expect(forwarded).toEqual([]);
+    const accepted = await rawTerminalUpgrade(
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+    );
+    expect(accepted.statusLine).toBe('HTTP/1.1 101 Switching Protocols');
+    expect(forwarded).toEqual([
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+    ]);
+  });
+
+  it('rejects dot-only Managed terminal selectors while preserving ordinary dotted selectors', async () => {
+    const forwarded: string[] = [];
+    await startServer({
+      managedTerminalUpgrade: {
+        matches: isManagedTerminalUpgradePath,
+        forward: (request, socket) => {
+          forwarded.push(request.url ?? '');
+          socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+        },
+      },
+    });
+    for (const session of ['sess-1', 'tenant.v1']) {
+      const result = await rawTerminalUpgrade(
+        `/api/agent/web-shell/v1/sessions/${session}/terminal?terminalId=t1&replay=1`,
+      );
+      expect(result.statusLine).toBe('HTTP/1.1 101 Switching Protocols');
+      expect(result.clientError).toBeUndefined();
+    }
+    for (const selector of ['.', '..']) {
+      const result = await rawTerminalUpgrade(
+        `/api/agent/web-shell/v1/sessions/${selector}/terminal?terminalId=t1&replay=1`,
+      );
+      expect(result.statusLine).not.toContain('101');
+    }
+    expect(forwarded).toEqual([
+      '/api/agent/web-shell/v1/sessions/sess-1/terminal?terminalId=t1&replay=1',
+      '/api/agent/web-shell/v1/sessions/tenant.v1/terminal?terminalId=t1&replay=1',
+    ]);
   });
 
   it("rejects cross-origin WS upgrade even when allow-origin '*' is configured", async () => {
@@ -11077,6 +14300,27 @@ describe('ACP WebSocket transport security', () => {
       { Authorization: 'Bearer secret-token-123' },
     );
     expect(result.code).toBe(101);
+  });
+
+  it('allows a WS upgrade from a loopback port wildcard origin', async () => {
+    await startServer({
+      token: 'secret-token-123',
+      allowedOrigins: parseAllowOriginPatterns(['http://127.0.0.1:*']),
+    });
+    const wildcard = await wsConnectRaw('127.0.0.1', 'http://127.0.0.1:54321', {
+      Authorization: 'Bearer secret-token-123',
+    });
+    expect(wildcard.code).toBe(101);
+    for (const origin of [
+      'https://evil.com',
+      'http://localhost:54321',
+      'https://127.0.0.1:54321',
+    ]) {
+      const foreign = await wsConnectRaw('127.0.0.1', origin, {
+        Authorization: 'Bearer secret-token-123',
+      });
+      expect(foreign.code).toBe(403);
+    }
   });
 
   it('does not register chrome-devtools MCP without an explicit CDP MCP command', async () => {
@@ -11441,6 +14685,44 @@ describe('ACP WebSocket transport security', () => {
     ).toBe(403);
   });
 
+  it('uses remote listener origins and credentials without changing primary access', async () => {
+    await startServer({ token: 'operator', localControlToken: 'pairing' });
+    credentialStore!.setRemoteToken('remote-token');
+    const origin = `http://127.0.0.1:${lanPort}`;
+    tagListener(lanServer!, {
+      kind: 'remote-access',
+      authority: `127.0.0.1:${lanPort}`,
+      origin,
+      allowedOrigins: {
+        allows: (candidate) => candidate === 'http://localhost:5273',
+      },
+    });
+    const accepted = await wsConnectLocalControl('remote-token', {
+      Origin: 'http://localhost:5273',
+    });
+    expect(accepted.code).toBe(101);
+    const closed = new Promise<void>((resolve) =>
+      accepted.socket!.once('close', () => resolve()),
+    );
+    expect(
+      (
+        await wsConnectLocalControl('operator', {
+          Origin: 'http://localhost:5273',
+        })
+      ).code,
+    ).toBe(401);
+    expect(
+      (await wsConnectLocalControl('remote-token', { Origin: origin })).code,
+    ).toBe(403);
+    const primary = await wsConnect({
+      headers: { Authorization: 'Bearer operator' },
+    });
+    acpHandle!.detachServer(lanServer!);
+    await closed;
+    expect(primary.readyState).toBe(WebSocket.OPEN);
+    primary.terminate();
+  });
+
   it('terminates LAN WebSockets when their listener is detached', async () => {
     await startServer({ localControlToken: 'pairing-token' });
     const paired = await wsConnectLocalControl('pairing-token');
@@ -11480,15 +14762,6 @@ describe('ACP WebSocket transport security', () => {
       ws.once('error', () => resolve({ code: 0, protocol: '' }));
     });
   }
-
-  it('accepts WS upgrade with a valid token in the subprotocol', async () => {
-    await startServer({ token: 'secret-token-123' });
-    const result = await wsConnectWithSubprotocols([
-      WS_AUTH_SUBPROTOCOL,
-      bearerProto('secret-token-123'),
-    ]);
-    expect(result.code).toBe(101);
-  });
 
   it('falls back to bearer subprotocol when Authorization bearer is empty', async () => {
     await startServer({ token: 'secret-token-123' });
@@ -11706,6 +14979,38 @@ describe('ACP WebSocket transport security', () => {
     ws.close();
   });
 
+  it('classifies session definition reads as WS read methods', async () => {
+    const tiers: string[] = [];
+    await startServer({
+      checkRate: (_key, tier) => {
+        tiers.push(tier);
+        return true;
+      },
+    });
+    const ws = await wsConnect();
+    await sendRpc(ws, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {},
+    });
+    await sendRpc(ws, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: '_qwen/session/attachments',
+      params: { sessionId: 'session-1' },
+    });
+    await sendRpc(ws, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: '_qwen/session/saved_workflow',
+      params: { sessionId: 'missing-session', name: 'deep-review' },
+    });
+
+    expect(tiers).toEqual(['read', 'read']);
+    ws.close();
+  });
+
   it('classifies _qwen/workspace/trust/request as a WS mutation method', async () => {
     const tiers: string[] = [];
     await startServer({
@@ -11731,6 +15036,36 @@ describe('ACP WebSocket transport security', () => {
     expect(res).toMatchObject({
       id: 2,
       result: { accepted: true, desiredState: 'untrusted' },
+    });
+    expect(tiers).toEqual(['mutation']);
+    ws.close();
+  });
+
+  it('classifies _qwen/workspace/trust/grant as a WS mutation method', async () => {
+    const tiers: string[] = [];
+    await startServer({
+      checkRate: (_key, tier) => {
+        tiers.push(tier);
+        return true;
+      },
+    });
+    const ws = await wsConnect();
+    await sendRpc(ws, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {},
+    });
+    const res = await sendRpc(ws, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: '_qwen/workspace/trust/grant',
+      params: {},
+    });
+
+    expect(res).toMatchObject({
+      id: 2,
+      result: { effective: { state: 'trusted' } },
     });
     expect(tiers).toEqual(['mutation']);
     ws.close();

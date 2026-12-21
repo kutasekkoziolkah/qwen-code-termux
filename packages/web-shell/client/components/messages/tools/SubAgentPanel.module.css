@@ -20,8 +20,20 @@
   opacity: 0.85;
 }
 
+.documentHeader {
+  cursor: default;
+}
+
+.documentHeader:hover {
+  opacity: 1;
+}
+
 .desc {
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.45;
   color: var(--muted-foreground);
   flex: 1;
   overflow: hidden;
@@ -30,20 +42,28 @@
 }
 
 .toggle {
-  font-size: 10px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.4;
   color: var(--muted-foreground);
   flex-shrink: 0;
 }
 
 .meta {
-  font-size: 11px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.4;
   color: var(--muted-foreground);
   flex-shrink: 0;
 }
 
 .body {
   margin-top: 8px;
-  padding-left: 10px;
+  padding-inline-start: 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -53,7 +73,10 @@
 }
 
 .content {
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   line-height: 1.6;
   min-width: 0;
   max-width: 100%;
@@ -63,17 +86,29 @@
 .content pre {
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   color: var(--foreground);
 }
 
 .stream {
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   color: var(--foreground);
   max-height: 400px;
   overflow-y: auto;
+}
+
+:global([data-transcript-render-mode='document']) .stream,
+:global([data-transcript-render-mode='document']) .scrollWindow {
+  max-height: none;
+  overflow-y: visible;
 }
 
 /* Compact live stream: 5-line window pinned to the tail via JS. */
@@ -92,11 +127,16 @@
 
 .expandToggle {
   display: block;
-  margin: 2px 0 0 auto;
+  margin-block: 2px 0;
+  margin-inline: auto 0;
   background: none;
   border: none;
   color: color-mix(in srgb, var(--muted-foreground) 60%, transparent);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.4;
   cursor: pointer;
   padding: 0 4px;
 }
@@ -112,7 +152,11 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.4;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted-foreground);
@@ -132,7 +176,7 @@
 }
 
 .tools .panel {
-  border-left-width: 2px;
+  border-inline-start-width: 2px;
 }
 
 /* Step rail: a dot per step plus per-step segments of vertical line, so
@@ -141,13 +185,13 @@
    height is the scrollport, not the content. */
 .step {
   position: relative;
-  padding-left: 16px;
+  padding-inline-start: 16px;
 }
 
 .step::before {
   content: '';
   position: absolute;
-  left: 2px;
+  inset-inline-start: 2px;
   top: 7px;
   width: 7px;
   height: 7px;
@@ -159,7 +203,7 @@
 .step:not(:last-child)::after {
   content: '';
   position: absolute;
-  left: 5px;
+  inset-inline-start: 5px;
   top: 16px;
   bottom: -8px;
   width: 1px;
@@ -189,13 +233,31 @@
   position: relative;
 }
 
+/*
+ * Mirrors MessageTimestamp's `.tip`, and had the same defect in a worse form:
+ * it declared no `background` at all, so the chip's digits composited directly
+ * onto the row's text. `.lineArg` reaches the row's right edge and
+ * `.lineElapsed` sits there for every running sub-tool, so the collision is
+ * structural, not incidental.
+ *
+ * Only the background is fixed here. `.tip` also moved to the bottom of its
+ * row, which works because a message wraps and its last line is a ragged
+ * remainder -- this row cannot wrap (`.lineArg` is `white-space: nowrap`) and
+ * is roughly as tall as the chip, so it has no vertical slack to move into and
+ * `bottom` would land in the same place `top` does. The text under the chip is
+ * still covered; it is now cleanly covered rather than overprinted.
+ */
 .toolTimeRow > .toolTimeTip {
   position: absolute;
   top: 2px;
-  right: 4px;
+  inset-inline-end: 4px;
   z-index: 5;
   color: var(--muted-foreground);
-  font-size: 11px;
+  background: var(--background);
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   line-height: 1.4;
   white-space: nowrap;
   pointer-events: none;

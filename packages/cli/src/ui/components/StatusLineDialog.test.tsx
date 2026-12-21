@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { act } from 'react';
+import { act, type ComponentProps } from 'react';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import type { Config } from '@qwen-code/qwen-code-core';
@@ -12,9 +12,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { LoadedSettings, SettingScope } from '../../config/settings.js';
-import type { UIState } from '../contexts/UIStateContext.js';
 import { KeypressProvider } from '../contexts/KeypressContext.js';
-import { MessageType, StreamingState } from '../types.js';
+import { MessageType } from '../types.js';
+import { STATUS_LINE_PRESET_ITEMS } from '../statusLinePresets.js';
 import { StatusLineDialog } from './StatusLineDialog.js';
 
 function createSettings(): LoadedSettings {
@@ -56,35 +56,36 @@ const config = {
   }),
 } as Config;
 
-const uiState = {
-  currentModel: 'qwen3-code-plus',
-  branchName: 'feature/pr-4087-statusline',
-  streamingState: StreamingState.Idle,
-  sessionStats: {
-    sessionId: 'session-123',
-    lastPromptTokenCount: 250,
-    metrics: {
-      models: {},
-      files: { totalLinesAdded: 12, totalLinesRemoved: 3 },
-    },
-  },
-} as UIState;
+type DialogProps = ComponentProps<typeof StatusLineDialog>;
+
+function dialog(overrides: Partial<DialogProps> = {}) {
+  return (
+    <KeypressProvider kittyProtocolEnabled={false}>
+      <StatusLineDialog
+        settings={createSettings()}
+        config={config}
+        addItem={vi.fn()}
+        onClose={vi.fn()}
+        availableTerminalHeight={18}
+        {...overrides}
+      />
+    </KeypressProvider>
+  );
+}
+
+function renderDialog(overrides: Partial<DialogProps> = {}, columns?: number) {
+  const ui = dialog(overrides);
+  const result = render(ui);
+  if (columns !== undefined) {
+    Object.defineProperty(result.stdout, 'columns', { value: columns });
+    result.rerender(ui);
+  }
+  return result;
+}
 
 describe('StatusLineDialog', () => {
-  it('renders a searchable preset picker with preview', () => {
-    const settings = createSettings();
-    const { lastFrame } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={config}
-          uiState={uiState}
-          addItem={vi.fn()}
-          onClose={vi.fn()}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+  it('renders a searchable preset picker without an internal preview', () => {
+    const { lastFrame } = renderDialog({ availableTerminalHeight: 25 });
 
     expect(lastFrame()).toContain('Configure Status Line');
     expect(lastFrame()).toContain('Type to search');
@@ -109,8 +110,67 @@ describe('StatusLineDialog', () => {
     expect(frame.indexOf('context-remaining')).toBeLessThan(
       frame.indexOf('current-dir'),
     );
-    expect(lastFrame()).toContain('Preview');
-    expect(lastFrame()).toContain('Qwen3 Code Plus high');
+    expect(lastFrame()).not.toContain('Preview');
+    expect(lastFrame()).not.toContain('Qwen3 Code Plus high');
+  });
+
+  it('publishes draft changes without saving and clears the preview on unmount', async () => {
+    const settings = createSettings();
+    const setValue = vi.spyOn(settings, 'setValue');
+    const onPreviewChange = vi.fn();
+    const onClose = vi.fn();
+    const { stdin, unmount } = renderDialog({
+      settings,
+      onPreviewChange,
+      onClose,
+    });
+    await vi.waitFor(() =>
+      expect(onPreviewChange).toHaveBeenCalledWith({
+        type: 'preset',
+        useThemeColors: true,
+        items: [
+          'project-name',
+          'git-branch',
+          'model-with-reasoning',
+          'context-used',
+        ],
+      }),
+    );
+    act(() => stdin.write(' '));
+    await vi.waitFor(() =>
+      expect(onPreviewChange).toHaveBeenLastCalledWith({
+        type: 'preset',
+        useThemeColors: false,
+        items: [
+          'project-name',
+          'git-branch',
+          'model-with-reasoning',
+          'context-used',
+        ],
+      }),
+    );
+    act(() => stdin.write('\u001b'));
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(setValue).not.toHaveBeenCalled();
+    unmount();
+    expect(onPreviewChange).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it('keeps compact-picker search usable within twelve rows', async () => {
+    const { lastFrame, stdin, unmount } = renderDialog(
+      {
+        availableTerminalHeight: 12,
+      },
+      80,
+    );
+    act(() => stdin.write('context'));
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Type to search');
+      expect(lastFrame()).toContain('context-remaining');
+      expect(lastFrame()).not.toContain('model-only');
+    });
+    expect((lastFrame() ?? '').split('\n').length).toBeLessThanOrEqual(12);
+    unmount();
   });
 
   it('persists selected presets on enter', async () => {
@@ -123,19 +183,13 @@ describe('StatusLineDialog', () => {
       ...config,
       getChatRecordingService: () => ({ recordSlashCommand }),
     } as unknown as Config;
-    const { stdin } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={recordingConfig}
-          uiState={uiState}
-          addItem={addItem}
-          onSaved={onSaved}
-          onClose={onClose}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+    const { stdin } = renderDialog({
+      settings,
+      config: recordingConfig,
+      addItem,
+      onSaved,
+      onClose,
+    });
 
     act(() => {
       stdin.write('\r');
@@ -178,18 +232,8 @@ describe('StatusLineDialog', () => {
 
   it('keeps preset priority order after an item is toggled off and on', async () => {
     const settings = createSettings();
-    const { stdin, lastFrame } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={config}
-          uiState={uiState}
-          addItem={vi.fn()}
-          onClose={vi.fn()}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+    const onPreviewChange = vi.fn();
+    const { stdin } = renderDialog({ settings, onPreviewChange });
 
     const press = async (input: string) => {
       act(() => {
@@ -204,9 +248,16 @@ describe('StatusLineDialog', () => {
     await press(' ');
     await press(' ');
 
-    expect(lastFrame()).toContain(
-      '\u279c project · git:(feature/pr-4087-statusline) · Qwen3 Code Plus high · 1.0k Context 25% used',
-    );
+    expect(onPreviewChange).toHaveBeenLastCalledWith({
+      type: 'preset',
+      useThemeColors: true,
+      items: [
+        'project-name',
+        'git-branch',
+        'model-with-reasoning',
+        'context-used',
+      ],
+    });
 
     await press('\r');
 
@@ -237,18 +288,7 @@ describe('StatusLineDialog', () => {
       settings.workspace.originalSettings.ui = settings.workspace.settings.ui;
       settings.recomputeMerged();
       const addItem = vi.fn();
-      const { stdin } = render(
-        <KeypressProvider kittyProtocolEnabled={false}>
-          <StatusLineDialog
-            settings={settings}
-            config={config}
-            uiState={uiState}
-            addItem={addItem}
-            onClose={vi.fn()}
-            availableTerminalHeight={18}
-          />
-        </KeypressProvider>,
-      );
+      const { stdin } = renderDialog({ settings, addItem });
 
       act(() => {
         stdin.write('\r');
@@ -285,18 +325,7 @@ describe('StatusLineDialog', () => {
     };
     settings.workspace.originalSettings.ui = settings.workspace.settings.ui;
     settings.recomputeMerged();
-    const { stdin } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={config}
-          uiState={uiState}
-          addItem={vi.fn()}
-          onClose={vi.fn()}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+    const { stdin } = renderDialog({ settings });
 
     act(() => {
       stdin.write('\r');
@@ -324,18 +353,7 @@ describe('StatusLineDialog', () => {
       },
     };
     settings.recomputeMerged();
-    const { stdin } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={config}
-          uiState={uiState}
-          addItem={vi.fn()}
-          onClose={vi.fn()}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+    const { stdin } = renderDialog({ settings });
 
     act(() => {
       stdin.write('\r');
@@ -351,19 +369,7 @@ describe('StatusLineDialog', () => {
   });
 
   it('does not append navigation keys to the search query', async () => {
-    const settings = createSettings();
-    const { stdin, lastFrame } = render(
-      <KeypressProvider kittyProtocolEnabled={false}>
-        <StatusLineDialog
-          settings={settings}
-          config={config}
-          uiState={uiState}
-          addItem={vi.fn()}
-          onClose={vi.fn()}
-          availableTerminalHeight={18}
-        />
-      </KeypressProvider>,
-    );
+    const { stdin, lastFrame } = renderDialog();
 
     act(() => {
       stdin.write('m');
@@ -375,5 +381,136 @@ describe('StatusLineDialog', () => {
     expect(lastFrame()).toContain('> m');
     expect(lastFrame()).not.toContain('> mj');
     expect(lastFrame()).not.toContain('> mk');
+  });
+
+  it('excludes the separator from search results', async () => {
+    const { stdin, lastFrame } = renderDialog();
+
+    act(() => stdin.write('separator'));
+
+    await vi.waitFor(() =>
+      expect(lastFrame()).toContain('No preset items match.'),
+    );
+    expect(lastFrame()).not.toMatch(/›\s+─/);
+  });
+
+  it.each([
+    [16, true],
+    [15, false],
+    [14, false],
+    [13, false],
+    [12, false],
+  ] as const)(
+    'uses the expected layout at the %i-row boundary',
+    (availableTerminalHeight, hasFullLayout) => {
+      const { lastFrame } = renderDialog({ availableTerminalHeight });
+
+      const frame = lastFrame() ?? '';
+      expect(frame.split('\n').length).toBeLessThanOrEqual(
+        availableTerminalHeight,
+      );
+      expect(frame.includes('Configure Status Line')).toBe(hasFullLayout);
+      expect(frame).toContain('project-name');
+      expect(frame).toContain('git-branch');
+      if (!hasFullLayout) {
+        expect(frame).toContain('model-with-reasoning');
+        expect(frame).toContain('model-only');
+      }
+    },
+  );
+
+  it('uses every available row in an intermediate compact layout', () => {
+    const { lastFrame } = renderDialog({ availableTerminalHeight: 5 });
+
+    expect(lastFrame()?.split('\n').length).toBeLessThanOrEqual(5);
+    expect(lastFrame()).toContain('model-with-reasoning');
+  });
+
+  it('keeps every option reachable in a one-line layout', async () => {
+    const { stdin, lastFrame } = renderDialog({ availableTerminalHeight: 1 });
+
+    expect(lastFrame()?.split('\n').length).toBeLessThanOrEqual(1);
+    expect(lastFrame()).not.toContain('Configure Status Line');
+
+    for (let i = 0; i < STATUS_LINE_PRESET_ITEMS.length; i++) {
+      act(() => {
+        stdin.write('j');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(lastFrame()).toMatch(/›.*session-id/);
+  });
+
+  it('bypasses a hidden query in compact mode and restores it', async () => {
+    const settings = createSettings();
+    const renderAt = (availableTerminalHeight: number) =>
+      dialog({ settings, availableTerminalHeight });
+    const { stdin, lastFrame, rerender } = render(renderAt(18));
+
+    act(() => stdin.write('identifier'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(lastFrame()).toContain('> identifier');
+    expect(lastFrame()).toContain('session-id');
+    expect(lastFrame()).not.toContain('project-name');
+
+    rerender(renderAt(6));
+    expect(lastFrame()).not.toContain('Type to search');
+    expect(lastFrame()).toContain('project-name');
+
+    rerender(renderAt(18));
+    expect(lastFrame()).toContain('> identifier');
+    expect(lastFrame()).toContain('session-id');
+    expect(lastFrame()).not.toContain('project-name');
+  });
+
+  it('closes on escape in the compact layout', async () => {
+    // Below the search-layout threshold, query input and backspace are gated
+    // off and MultiSelect has no escape handling of its own — the
+    // fall-through to onClose() is the dialog's only dismissal path.
+    const onClose = vi.fn();
+    const { stdin } = renderDialog({
+      onClose,
+      availableTerminalHeight: 5,
+    });
+
+    act(() => {
+      stdin.write('\u001b');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('stays within the height budget at 10 columns', () => {
+    const { lastFrame, unmount } = renderDialog(
+      { availableTerminalHeight: 20 },
+      10,
+    );
+    try {
+      expect(lastFrame()).toContain('[x]');
+      expect((lastFrame() ?? '').split('\n').length).toBeLessThanOrEqual(20);
+    } finally {
+      unmount();
+    }
+  });
+
+  it('keeps the empty picker within its budget without an internal preview', () => {
+    const settings = createSettings();
+    settings.user.settings.ui = {
+      statusLine: { type: 'preset', useThemeColors: false, items: [] },
+    };
+    settings.recomputeMerged();
+    const { lastFrame, unmount } = renderDialog(
+      { settings, availableTerminalHeight: 20 },
+      50,
+    );
+    try {
+      const frame = lastFrame() ?? '';
+      expect(frame).not.toContain('Select at least one item');
+      expect(frame).not.toContain('Preview');
+      expect(frame.split('\n').length).toBeLessThanOrEqual(20);
+    } finally {
+      unmount();
+    }
   });
 });

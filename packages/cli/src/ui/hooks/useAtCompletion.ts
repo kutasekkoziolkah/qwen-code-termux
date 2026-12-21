@@ -5,8 +5,10 @@
  */
 
 import { useEffect, useReducer, useRef } from 'react';
-import type { Config, FileSearch } from '@qwen-code/qwen-code-core';
-import { FileSearchFactory, escapePath } from '@qwen-code/qwen-code-core';
+import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
+import type { FileSearch } from '@qwen-code/qwen-code-core/utils/filesearch/fileSearch.js';
+import { FileSearchFactory } from '@qwen-code/qwen-code-core/utils/filesearch/fileSearch.js';
+import { escapePath } from '@qwen-code/qwen-code-core/utils/paths.js';
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
 import { MAX_SUGGESTIONS_TO_SHOW } from '../components/SuggestionsDisplay.js';
 import { matchMcpServerPrefix, buildMcpResourceRef } from './mcpResourceRef.js';
@@ -450,7 +452,12 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
       // yields [] so it never blocks file/MCP/extension completion.
       // Merge order invariant: sessions are always appended LAST in every
       // SEARCH_SUCCESS dispatch path (mcp → file → session).
-      const sessionPromise = getSessionSuggestions(cwd, state.pattern);
+      const sessionPromise = getSessionSuggestions(
+        cwd,
+        state.pattern,
+        Date.now(),
+        config?.getWorktreeRoot?.(),
+      );
 
       if (!fileSearch.current) {
         // File index not ready yet; still surface non-file matches so they

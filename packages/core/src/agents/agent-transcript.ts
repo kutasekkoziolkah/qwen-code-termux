@@ -20,13 +20,19 @@
  *                            closes
  */
 
-import * as fs from 'node:fs';
+import {
+  TOOL_LIFECYCLE_DRAIN_MS,
+  type ToolLifecycleEvent,
+} from '../telemetry/tool-lifecycle.js';
+import fs from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   AgentEventType,
   type AgentEventEmitter,
   type AgentToolCallEvent,
+  type AgentToolOutputUpdateEvent,
   type AgentToolResponsesFinalizedEvent,
   type AgentRoundTextEvent,
   type AgentStreamTextEvent,
@@ -36,19 +42,34 @@ import type {
   AgentBootstrapRecordPayload,
   ChatRecord,
 } from '../services/chatRecordingService.js';
-import { MAX_SUBAGENT_DEPTH_LIMIT } from '../config/config.js';
+import { ToolNames } from '../tools/tool-names.js';
+import { MAX_SUBAGENT_DEPTH_LIMIT } from '../config/subagent-limits.js';
 import type { Config, SandboxConfig } from '../config/config.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { hasVerifiableInode } from '../utils/file-identity.js';
+import { sanitizeFilenameComponent } from '../utils/paths.js';
 import { getCachedGitBranch } from '../utils/gitUtils.js';
 import { _recoverObjectsFromLine } from '../utils/jsonl-utils.js';
+import {
+  openSyncNoFollow,
+  openSyncNoFollowWrite,
+  UNVERIFIABLE_IDENTITY_CODE,
+} from '../utils/no-follow-open.js';
 import type { Content } from '@google/genai';
+import type { SubagentExecutorSpec } from '../subagents/types.js';
+import type {
+  AgentCompletionStats,
+  BackgroundActivity,
+} from './background-tasks.js';
 
 const debugLogger = createDebugLogger('AGENT_TRANSCRIPT');
 const MAX_PENDING_STREAM_BYTES = 64 * 1024;
+// Kept in sync by hand with MAX_RECENT_ACTIVITIES in background-tasks.ts.
+// That module imports patchAgentMeta from this one, so importing the constant
+// back would turn a type-only edge into a runtime import cycle.
+const MAX_PERSISTED_RECENT_ACTIVITIES = 10;
 
-export function sanitizeFilenameComponent(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/g, '_');
-}
+export { sanitizeFilenameComponent } from '../utils/paths.js';
 
 /** Root dir holding every session's subagent transcripts: `<projectDir>/subagents/`. */
 export function getSubagentsRootDir(projectDir: string): string {
@@ -108,6 +129,8 @@ export interface AgentMeta {
   parentSessionId: string;
   /** Tool call in the parent session that launched this agent. */
   toolUseId?: string;
+  /** Root turn at launch, including when this agent was started by a child. */
+  rootPromptId?: string;
   /** AgentId of the launching subagent for nested forks; null for top-level. */
   parentAgentId: string | null;
   /** ISO 8601 creation time. */
@@ -123,22 +146,39 @@ export interface AgentMeta {
    * are never exposed as reusable background agents.
    */
   isBackgrounded?: boolean;
-  /** Whether the original launch used temporary worktree isolation. */
-  isolation?: 'worktree';
+  /** Workflow children have no background registry entry to attest liveness. */
+  workflowOwner?: { pid: number; hostname: string };
+  /** Container launches use this legacy field so older readers refuse resume. */
+  isolation?: 'worktree' | 'container';
+  executionBackend?: 'container';
+  workspaceIsolation?: 'worktree';
   /** ISO 8601 timestamp of the latest lifecycle transition. */
   lastUpdatedAt?: string;
   /** Resolved approval mode used when the agent was launched. */
   resolvedApprovalMode?: string;
+  /** Set at launch for a run that is never continued: a restart restores
+   * it as a task that cannot be resumed, for this reason. */
+  resumeBlockedReason?: string;
   /**
    * Immutable launch-time execution policy for a restricted fork.
    * Legacy absence allows every tool except the mandatory interaction-tool
    * exclusion; an empty list means deny-all.
    */
   executionAllowedTools?: string[];
+  /**
+   * Launch-time per-agent tool blocklist of a fork, persisted beside
+   * `executionAllowedTools`: the resume path rebuilds the fork's toolConfig
+   * from this sidecar alone, so dropping it would let a backgrounded fork
+   * resume past the blocklist — the only thing bounding a wildcard allowlist
+   * entry such as `mcp__*`. Legacy absence means no blocklist.
+   */
+  disallowedTools?: string[];
   /** Launch-time CLI/runtime flags that should survive process restart. */
   persistedCliFlags?: AgentPersistedCliFlags;
   /** Canonical subagent config name used to recreate this agent. */
   subagentName?: string;
+  /** External launch provenance; transcript replay cannot restore its session. */
+  executor?: SubagentExecutorSpec['kind'];
   /** UI hint preserved for resumed task rows. */
   agentColor?: string;
   /** Number of explicit resume attempts performed so far. */
@@ -155,6 +195,179 @@ export interface AgentMeta {
   model?: string;
   /** Last terminal error, if any. */
   lastError?: string;
+  /** This run belongs to an opted-in Session Workflow revision. */
+  sessionWorkflow?: boolean;
+  /** Terminal execution summary, when the run reached a known terminal state. */
+  stats?: AgentCompletionStats;
+  /** Capped terminal snapshot of the most recent tool activities. */
+  recentActivities?: BackgroundActivity[];
+}
+
+export interface AgentTraceNode {
+  agentId: string;
+  agentType: string;
+  description: string;
+  parentSessionId: string;
+  parentAgentId: string | null;
+  rootAgentId: string;
+  toolUseId?: string;
+  depth?: number;
+  status?: AgentMeta['status'];
+  createdAt: string;
+  lastUpdatedAt?: string;
+  lastError?: string;
+  lineageState: 'complete' | 'orphaned' | 'cycle';
+}
+
+export interface AgentTrace {
+  nodes: AgentTraceNode[];
+  rootAgentIds: string[];
+  warnings: string[];
+}
+
+const TRACE_WARNING_LIMIT = 20;
+export const MAX_AGENT_TRACE_NODES = 2_000;
+const TRACE_READ_CONCURRENCY = 8;
+
+export async function readAgentTrace(
+  projectDir: string,
+  sessionId: string,
+  rootAgentId?: string,
+): Promise<AgentTrace> {
+  const dir = getSubagentSessionDir(projectDir, sessionId);
+  const warnings: string[] = [];
+  let discovered: string[];
+  try {
+    discovered = (await fs.promises.readdir(dir))
+      .filter((name) => name.endsWith('.meta.json'))
+      .sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { nodes: [], rootAgentIds: [], warnings: [] };
+    }
+    throw error;
+  }
+
+  const fileNames = discovered.slice(0, MAX_AGENT_TRACE_NODES);
+  if (discovered.length > MAX_AGENT_TRACE_NODES) {
+    warnings.push(
+      `Trace contains more than ${MAX_AGENT_TRACE_NODES} metadata files; results were truncated`,
+    );
+  }
+
+  const metas = new Map<string, AgentMeta>();
+  for (
+    let offset = 0;
+    offset < fileNames.length;
+    offset += TRACE_READ_CONCURRENCY
+  ) {
+    const batch = fileNames.slice(offset, offset + TRACE_READ_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (fileName) => {
+        try {
+          const parsed = JSON.parse(
+            await fs.promises.readFile(path.join(dir, fileName), 'utf8'),
+          ) as AgentMeta;
+          if (
+            typeof parsed.agentId !== 'string' ||
+            parsed.agentId.length === 0 ||
+            typeof parsed.agentType !== 'string' ||
+            typeof parsed.description !== 'string' ||
+            typeof parsed.createdAt !== 'string' ||
+            !Number.isFinite(Date.parse(parsed.createdAt)) ||
+            (parsed.parentAgentId !== null &&
+              typeof parsed.parentAgentId !== 'string') ||
+            (parsed.toolUseId !== undefined &&
+              typeof parsed.toolUseId !== 'string') ||
+            (parsed.depth !== undefined && !Number.isFinite(parsed.depth)) ||
+            (parsed.status !== undefined &&
+              ![
+                'running',
+                'paused',
+                'completed',
+                'failed',
+                'cancelled',
+              ].includes(parsed.status)) ||
+            (parsed.lastUpdatedAt !== undefined &&
+              (typeof parsed.lastUpdatedAt !== 'string' ||
+                !Number.isFinite(Date.parse(parsed.lastUpdatedAt)))) ||
+            (parsed.lastError !== undefined &&
+              typeof parsed.lastError !== 'string') ||
+            parsed.parentSessionId !== sessionId ||
+            path.basename(
+              getAgentMetaPath(projectDir, sessionId, parsed.agentId),
+            ) !== fileName
+          ) {
+            throw new Error('invalid agent metadata identity');
+          }
+          metas.set(parsed.agentId, parsed);
+        } catch (error) {
+          if (warnings.length < TRACE_WARNING_LIMIT) {
+            warnings.push(
+              `${fileName}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  const nodes = [...metas.values()]
+    .sort(
+      (left, right) =>
+        left.createdAt.localeCompare(right.createdAt) ||
+        left.agentId.localeCompare(right.agentId),
+    )
+    .map((meta): AgentTraceNode => {
+      let cursor = meta;
+      const lineage: string[] = [];
+      const positions = new Map<string, number>();
+      let lineageState: AgentTraceNode['lineageState'] = 'complete';
+      let cycleRoot: string | undefined;
+      while (cursor.parentAgentId !== null) {
+        const previousPosition = positions.get(cursor.agentId);
+        if (previousPosition !== undefined) {
+          lineageState = 'cycle';
+          cycleRoot = [...lineage.slice(previousPosition)].sort()[0];
+          break;
+        }
+        positions.set(cursor.agentId, lineage.length);
+        lineage.push(cursor.agentId);
+        const parent = metas.get(cursor.parentAgentId);
+        if (!parent) {
+          lineageState = 'orphaned';
+          break;
+        }
+        cursor = parent;
+      }
+      const resolvedRoot =
+        lineageState === 'cycle'
+          ? (cycleRoot ?? cursor.agentId)
+          : cursor.agentId;
+      return {
+        agentId: meta.agentId,
+        agentType: meta.agentType,
+        description: meta.description,
+        parentSessionId: meta.parentSessionId,
+        parentAgentId: meta.parentAgentId,
+        rootAgentId: resolvedRoot,
+        ...(meta.toolUseId ? { toolUseId: meta.toolUseId } : {}),
+        ...(meta.depth !== undefined ? { depth: meta.depth } : {}),
+        ...(meta.status ? { status: meta.status } : {}),
+        createdAt: meta.createdAt,
+        ...(meta.lastUpdatedAt ? { lastUpdatedAt: meta.lastUpdatedAt } : {}),
+        ...(meta.lastError ? { lastError: meta.lastError } : {}),
+        lineageState,
+      };
+    });
+  const filtered = rootAgentId
+    ? nodes.filter((node) => node.rootAgentId === rootAgentId)
+    : nodes;
+  return {
+    nodes: filtered,
+    rootAgentIds: [...new Set(filtered.map((node) => node.rootAgentId))].sort(),
+    warnings,
+  };
 }
 
 export interface AgentPersistedCliFlags {
@@ -205,14 +418,345 @@ export function normalizeResumedAgentDepth(
     : MAX_SUBAGENT_DEPTH_LIMIT;
 }
 
+const OWNER_ONLY_FILE_MODE = 0o600;
+const OPEN_CREATE_ATTEMPTS = 8;
+
+/**
+ * Refusal raised by the hardening checks below. Carries a `code` so callers
+ * that retry I/O can tell a permanent refusal apart from a transient errno:
+ * `ELOOP` for an unsafe or swapped target (the same code a no-follow open
+ * produces), {@link UNVERIFIABLE_IDENTITY_CODE} when identity was never
+ * provable (inode 0).
+ */
+function transcriptRefusal(
+  message: string,
+  code: string = 'ELOOP',
+): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
+
+/**
+ * True iff `error` is a permanent refusal (coded `ELOOP` /
+ * {@link UNVERIFIABLE_IDENTITY_CODE}) rather than a transient errno
+ * (EMFILE/ENOSPC/EBUSY/…) that a later attempt may succeed past.
+ */
+function isPermanentRefusal(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ELOOP' || code === UNVERIFIABLE_IDENTITY_CODE;
+}
+
+function getCurrentProcessUid(): bigint | undefined {
+  if (typeof process.geteuid === 'function') {
+    return BigInt(process.geteuid());
+  }
+  if (typeof process.getuid === 'function') {
+    return BigInt(process.getuid());
+  }
+  return undefined;
+}
+
+function isSameFile(left: BigIntStats, right: BigIntStats): boolean {
+  return (
+    hasVerifiableInode(left.ino) &&
+    left.dev === right.dev &&
+    left.ino === right.ino
+  );
+}
+
+function assertSafeTranscriptStats(filePath: string, stats: BigIntStats): void {
+  if (!stats.isFile()) {
+    throw transcriptRefusal(
+      `Refusing to access non-regular transcript path '${filePath}'`,
+    );
+  }
+  if (stats.nlink !== 1n) {
+    throw transcriptRefusal(
+      `Refusing to access hard-linked transcript path '${filePath}'`,
+    );
+  }
+  if (!hasVerifiableInode(stats.ino)) {
+    throw transcriptRefusal(
+      `Refusing to access transcript path '${filePath}' with unverifiable inode identity`,
+      UNVERIFIABLE_IDENTITY_CODE,
+    );
+  }
+  const expectedUid = getCurrentProcessUid();
+  if (expectedUid !== undefined && stats.uid !== expectedUid) {
+    throw transcriptRefusal(
+      `Refusing to access transcript path '${filePath}' owned by uid ${stats.uid.toString()}`,
+    );
+  }
+}
+
+function assertPathStillNamesHandle(
+  filePath: string,
+  handleStats: BigIntStats,
+): void {
+  const pathStats = fs.lstatSync(filePath, { bigint: true });
+  if (pathStats.isSymbolicLink()) {
+    throw transcriptRefusal(
+      `Refusing to access symlinked transcript path '${filePath}'`,
+    );
+  }
+  assertSafeTranscriptStats(filePath, pathStats);
+  if (!isSameFile(pathStats, handleStats)) {
+    throw transcriptRefusal(
+      `Transcript path '${filePath}' changed identity while opening`,
+    );
+  }
+}
+
+function assertSafeReplaceableTarget(filePath: string): void {
+  let targetStats: BigIntStats;
+  try {
+    targetStats = fs.lstatSync(filePath, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (targetStats.isSymbolicLink()) {
+    throw transcriptRefusal(`Refusing to replace symlink path '${filePath}'`);
+  }
+  assertSafeTranscriptStats(filePath, targetStats);
+}
+
+function tightenExistingFileMode(
+  fd: number,
+  filePath: string,
+  stats: BigIntStats,
+): void {
+  if (process.platform === 'win32') return;
+  const fullMode = Number(stats.mode & 0o7777n);
+  if ((fullMode & 0o077) === 0) return;
+  const ownerPerm = fullMode & 0o700;
+  if ((ownerPerm & 0o200) === 0) {
+    throw transcriptRefusal(
+      `Refusing to tighten read-only transcript '${filePath}' without owner write permission`,
+    );
+  }
+  fs.fchmodSync(fd, fullMode & ~0o077);
+}
+
+function writeAllSync(fd: number, content: string): void {
+  const bytes = Buffer.from(content, 'utf8');
+  let offset = 0;
+  while (offset < bytes.length) {
+    offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
+  }
+}
+
+/**
+ * Best-effort removal of an entry this call just created but could not verify
+ * (e.g. the post-create identity check refused it). Only unlinks while the
+ * path still PROVABLY names the created entry: a regular, owner-owned,
+ * single-link entry whose dev/ino identity is verifiable (non-zero) on both
+ * sides and matches. When either inode is unverifiable (an inode-0
+ * filesystem) the identity cannot be proven and the entry — possibly swapped
+ * in during the open→verify window — is left in place: a zero-byte leftover
+ * is recoverable, deleting an entry we cannot prove we created is not.
+ */
+function unlinkOwnCreatedEntry(
+  filePath: string,
+  createdStats: BigIntStats,
+): void {
+  try {
+    if (!hasVerifiableInode(createdStats.ino)) return;
+    const atPath = fs.lstatSync(filePath, { bigint: true });
+    if (!atPath.isFile() || atPath.nlink !== 1n) return;
+    if (atPath.dev !== createdStats.dev) return;
+    if (!hasVerifiableInode(atPath.ino) || atPath.ino !== createdStats.ino) {
+      return;
+    }
+    const expectedUid = getCurrentProcessUid();
+    if (expectedUid !== undefined && atPath.uid !== expectedUid) return;
+    fs.unlinkSync(filePath);
+  } catch {
+    // Best-effort cleanup after the write failed.
+  }
+}
+
+function openHardenedTranscriptSync(
+  filePath: string,
+  access: 'append' | 'write',
+): { fd: number; created: boolean } {
+  for (let attempt = 0; attempt < OPEN_CREATE_ATTEMPTS; attempt++) {
+    let before: BigIntStats | undefined;
+    try {
+      before = fs.lstatSync(filePath, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+
+    if (before !== undefined) {
+      if (before.isSymbolicLink()) {
+        throw transcriptRefusal(
+          `Refusing to open symlinked transcript path '${filePath}'`,
+        );
+      }
+      assertSafeTranscriptStats(filePath, before);
+      let fd: number;
+      try {
+        fd = openSyncNoFollowWrite(filePath, {
+          access,
+          createExclusive: false,
+          nonBlocking: true,
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      try {
+        const opened = fs.fstatSync(fd, { bigint: true });
+        assertSafeTranscriptStats(filePath, opened);
+        if (!isSameFile(before, opened)) {
+          throw transcriptRefusal(
+            `Transcript path '${filePath}' changed identity while opening`,
+          );
+        }
+        assertPathStillNamesHandle(filePath, opened);
+        tightenExistingFileMode(fd, filePath, opened);
+        if (access === 'write') {
+          fs.ftruncateSync(fd, 0);
+        }
+        return { fd, created: false };
+      } catch (error) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Best-effort cleanup; the rejection below is the primary error.
+        }
+        throw error;
+      }
+    }
+
+    let fd: number;
+    try {
+      fd = openSyncNoFollowWrite(filePath, {
+        access,
+        createExclusive: true,
+        mode: OWNER_ONLY_FILE_MODE,
+        nonBlocking: true,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw error;
+    }
+    let createdStats: BigIntStats | undefined;
+    try {
+      createdStats = fs.fstatSync(fd, { bigint: true });
+      assertSafeTranscriptStats(filePath, createdStats);
+      assertPathStillNamesHandle(filePath, createdStats);
+      return { fd, created: true };
+    } catch (error) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort cleanup; the rejection below is the primary error.
+      }
+      if (createdStats !== undefined) {
+        unlinkOwnCreatedEntry(filePath, createdStats);
+      }
+      throw error;
+    }
+  }
+
+  throw transcriptRefusal(
+    `Transcript path '${filePath}' kept flapping between absent and present after ${OPEN_CREATE_ATTEMPTS} attempts`,
+  );
+}
+
+/**
+ * Best-effort removal of a stale `.stream` sidecar left by a previous run.
+ *
+ * Returns `null` when the path is absent or was removed; otherwise the error
+ * that prevented removal, so the caller can classify it: a permanent refusal
+ * (coded `ELOOP`/`EUNVERIFIABLE` — a planted symlink, a foreign or
+ * unverifiable entry) must latch streaming off, while a transient unlink
+ * errno (EPERM/EACCES/EBUSY/EMFILE/ENOSPC) only warns and the first flush
+ * falls back to opening — and truncating — the existing sidecar.
+ *
+ * The lstat → unlink window is safe here: `unlink` never dereferences the
+ * final symlink component — it removes the directory entry itself — so a path
+ * swapped for a symlink after the check is unlinked, not followed (unlike the
+ * open/rename paths, which need the no-follow + identity checks). The lstat
+ * guards merely refuse non-regular, hard-linked, foreign-owned, or
+ * inode-unverifiable entries before a removal whose failure only disables
+ * streaming; the window's safety does not depend on directory permissions.
+ */
+function removeSafeStaleStreamFile(
+  streamPath: string,
+): NodeJS.ErrnoException | null {
+  try {
+    const stats = fs.lstatSync(streamPath, { bigint: true });
+    if (stats.isSymbolicLink()) {
+      throw transcriptRefusal(
+        `Refusing to remove symlinked streaming transcript '${streamPath}'`,
+      );
+    }
+    assertSafeTranscriptStats(streamPath, stats);
+    fs.unlinkSync(streamPath);
+    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    debugLogger.warn(
+      `Failed to remove streaming transcript ${streamPath}:`,
+      error,
+    );
+    return error as NodeJS.ErrnoException;
+  }
+}
+
 /**
  * Best-effort — a failed sidecar write must not break the agent launch path.
  */
 export function writeAgentMeta(metaPath: string, meta: AgentMeta): void {
+  const tempPath = `${metaPath}.${process.pid}.${randomUUID()}.tmp`;
+  let tempFd: number | undefined;
+  let tempCreated = false;
   try {
     fs.mkdirSync(path.dirname(metaPath), { recursive: true });
-    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+    assertSafeReplaceableTarget(metaPath);
+    tempFd = openSyncNoFollowWrite(tempPath, {
+      access: 'write',
+      createExclusive: true,
+      mode: OWNER_ONLY_FILE_MODE,
+      nonBlocking: true,
+    });
+    tempCreated = true;
+    const tempStats = fs.fstatSync(tempFd, { bigint: true });
+    assertSafeTranscriptStats(tempPath, tempStats);
+    assertPathStillNamesHandle(tempPath, tempStats);
+    if (process.platform !== 'win32') {
+      const mode = Number(tempStats.mode & 0o777n);
+      if ((mode & 0o077) !== 0) {
+        fs.fchmodSync(tempFd, OWNER_ONLY_FILE_MODE);
+      }
+    }
+    writeAllSync(tempFd, JSON.stringify(meta, null, 2));
+    fs.closeSync(tempFd);
+    tempFd = undefined;
+    assertSafeReplaceableTarget(metaPath);
+    fs.renameSync(tempPath, metaPath);
+    tempCreated = false;
   } catch (error) {
+    if (tempFd !== undefined) {
+      try {
+        fs.closeSync(tempFd);
+      } catch {
+        // Best-effort cleanup after the write failed.
+      }
+    }
+    if (tempCreated) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // Best-effort cleanup after the write failed.
+      }
+    }
     debugLogger.warn(`Failed to write agent meta sidecar ${metaPath}:`, error);
     return;
   }
@@ -238,6 +782,121 @@ export function readAgentMeta(metaPath: string): AgentMeta | undefined {
   }
 }
 
+export type RootAgentToolOwnerResolver = (
+  agentId: string,
+) =>
+  | { promptId?: string; callId?: string; legacyLaunchId?: string }
+  | undefined;
+
+function legacyRootAgentLaunch(meta: AgentMeta) {
+  // Older Workflow sidecars kept the launch call only in the agent ID.
+  const callId =
+    typeof meta.toolUseId === 'string'
+      ? meta.toolUseId
+      : meta.workflowOwner
+        ? /^workflow-agent-[a-f0-9]{16}-(.+)$/.exec(meta.agentId)?.[1]
+        : undefined;
+  if (!callId) return undefined;
+  const legacyLaunchId =
+    // Workflow sidecars record child dispatch time, not root launch time.
+    !meta.workflowOwner &&
+    typeof meta.createdAt === 'string' &&
+    Number.isFinite(Date.parse(meta.createdAt))
+      ? JSON.stringify([meta.agentId, meta.createdAt, callId])
+      : undefined;
+  return { callId, legacyLaunchId };
+}
+
+export function findDeletedLegacyAgentLaunchIds(
+  projectDir: string,
+  sessionId: string,
+  wasCallDeleted: (callId: string, createdAt: number) => boolean,
+): string[] {
+  const dir = getSubagentSessionDir(projectDir, sessionId);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      debugLogger.warn('Failed to read legacy agent launch metadata:', error);
+    }
+    return [];
+  }
+  const ids: string[] = [];
+  for (const name of names) {
+    if (!name.endsWith('.meta.json')) continue;
+    const meta = readAgentMeta(path.join(dir, name));
+    if (
+      !meta ||
+      meta.parentSessionId !== sessionId ||
+      meta.parentAgentId !== null ||
+      meta.rootPromptId ||
+      typeof meta.agentId !== 'string' ||
+      path.basename(getAgentMetaPath(projectDir, sessionId, meta.agentId)) !==
+        name
+    )
+      continue;
+    const launch = legacyRootAgentLaunch(meta);
+    if (
+      launch?.legacyLaunchId &&
+      wasCallDeleted(launch.callId, Date.parse(meta.createdAt))
+    )
+      ids.push(launch.legacyLaunchId);
+  }
+  return ids;
+}
+
+export function createRootAgentToolOwnerResolver(
+  projectDir: string,
+  sessionId: string,
+): RootAgentToolOwnerResolver {
+  const sidecars = new Map<string, AgentMeta | undefined>();
+  return (agentId) => {
+    const visited = new Set<string>();
+    while (!visited.has(agentId)) {
+      visited.add(agentId);
+      if (!sidecars.has(agentId)) {
+        sidecars.set(
+          agentId,
+          readAgentMeta(getAgentMetaPath(projectDir, sessionId, agentId)),
+        );
+      }
+      const meta = sidecars.get(agentId);
+      if (meta?.agentId !== agentId || meta.parentSessionId !== sessionId)
+        return undefined;
+      if (typeof meta.rootPromptId === 'string' && meta.rootPromptId)
+        return { promptId: meta.rootPromptId };
+      if (meta.parentAgentId === null) return legacyRootAgentLaunch(meta);
+      if (typeof meta.parentAgentId !== 'string' || !meta.parentAgentId)
+        return undefined;
+      agentId = meta.parentAgentId;
+    }
+    return undefined;
+  };
+}
+
+export async function readAgentMetaAsync(
+  metaPath: string,
+  options?: { throwOnReadError?: boolean },
+): Promise<AgentMeta | undefined> {
+  let contents: string;
+  try {
+    contents = await fs.promises.readFile(metaPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      debugLogger.warn(`Failed to read agent meta sidecar ${metaPath}:`, error);
+      if (options?.throwOnReadError) throw error;
+    }
+    return undefined;
+  }
+  try {
+    return JSON.parse(contents) as AgentMeta;
+  } catch (error) {
+    debugLogger.warn(`Failed to read agent meta sidecar ${metaPath}:`, error);
+    return undefined;
+  }
+}
+
 export function patchAgentMeta(
   metaPath: string,
   updates: Partial<AgentMeta>,
@@ -252,11 +911,63 @@ export function patchAgentMeta(
   return next;
 }
 
+/**
+ * Returns the JSON-safe terminal summary persisted in an agent sidecar.
+ * Legacy sidecars simply omit these optional fields.
+ */
+export function getAgentMetaTerminalSummary(
+  stats?: AgentCompletionStats,
+  recentActivities?: readonly BackgroundActivity[],
+): Pick<AgentMeta, 'stats' | 'recentActivities'> {
+  const candidateStats = stats as unknown as
+    | Record<string, unknown>
+    | undefined;
+  const normalizedStats =
+    candidateStats &&
+    Number.isFinite(candidateStats['totalTokens']) &&
+    Number.isFinite(candidateStats['outputTokens']) &&
+    Number.isFinite(candidateStats['toolUses']) &&
+    Number.isFinite(candidateStats['durationMs'])
+      ? {
+          totalTokens: candidateStats['totalTokens'] as number,
+          outputTokens: candidateStats['outputTokens'] as number,
+          toolUses: candidateStats['toolUses'] as number,
+          durationMs: candidateStats['durationMs'] as number,
+        }
+      : undefined;
+  const normalizedActivities = Array.isArray(recentActivities)
+    ? recentActivities.filter(
+        (activity): activity is BackgroundActivity =>
+          activity !== null &&
+          typeof activity === 'object' &&
+          activity.pendingToolCallId === undefined &&
+          typeof activity.name === 'string' &&
+          typeof activity.description === 'string' &&
+          Number.isFinite(activity.at),
+      )
+    : undefined;
+
+  return {
+    ...(normalizedStats ? { stats: normalizedStats } : {}),
+    ...(normalizedActivities
+      ? {
+          recentActivities: normalizedActivities
+            .slice(-MAX_PERSISTED_RECENT_ACTIVITIES)
+            .map(({ name, description, at }) => ({ name, description, at })),
+        }
+      : {}),
+  };
+}
+
 export function readLastTranscriptRecordUuidSync(
   jsonlPath: string,
 ): string | null {
+  let fd: number | undefined;
   try {
-    const raw = fs.readFileSync(jsonlPath, 'utf8');
+    fd = openSyncNoFollow(jsonlPath, { nonBlocking: true });
+    const stats = fs.fstatSync(fd, { bigint: true });
+    assertSafeTranscriptStats(jsonlPath, stats);
+    const raw = fs.readFileSync(fd, 'utf8');
     const lines = raw.split('\n');
     for (let i = lines.length - 1; i >= 0; i--) {
       const trimmed = lines[i]?.trim();
@@ -278,6 +989,14 @@ export function readLastTranscriptRecordUuidSync(
         `Failed to read last transcript record UUID from ${jsonlPath}:`,
         error,
       );
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort cleanup.
+      }
     }
   }
   return null;
@@ -409,22 +1128,20 @@ export function attachJsonlTranscriptWriter(
   let pendingStreamBytes = 0;
   let streamFlushTimer: NodeJS.Timeout | null = null;
   let openFailed = false;
-
-  try {
-    fs.rmSync(streamPath, { force: true });
-  } catch (error) {
-    debugLogger.warn(
-      `Failed to reset streaming transcript ${streamPath}:`,
-      error,
-    );
-  }
+  // Latch streaming off only on a PERMANENT refusal (planted symlink, foreign
+  // or unverifiable entry — coded ELOOP/EUNVERIFIABLE). A transient removal
+  // failure (EPERM/EACCES/EBUSY/…) just warns; the first flush then opens
+  // and truncates the existing sidecar, the pre-hardening behavior.
+  let streamOpenFailed = isPermanentRefusal(
+    removeSafeStaleStreamFile(streamPath),
+  );
 
   const ensureOpen = (): boolean => {
     if (fd !== null) return true;
     if (openFailed) return false;
     try {
       fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
-      fd = fs.openSync(jsonlPath, 'a');
+      fd = openHardenedTranscriptSync(jsonlPath, 'append').fd;
       return true;
     } catch (error) {
       debugLogger.warn(`Failed to open JSONL transcript ${jsonlPath}:`, error);
@@ -451,7 +1168,7 @@ export function attachJsonlTranscriptWriter(
   const append = (record: ChatRecord) => {
     if (!ensureOpen()) return;
     try {
-      fs.writeSync(fd!, JSON.stringify(record) + '\n');
+      writeAllSync(fd!, JSON.stringify(record) + '\n');
       lastUuid = record.uuid;
     } catch (error) {
       debugLogger.warn(`Failed to append JSONL record to ${jsonlPath}:`, error);
@@ -464,17 +1181,33 @@ export function attachJsonlTranscriptWriter(
     const text = pendingStreamText;
     pendingStreamText = '';
     pendingStreamBytes = 0;
+    if (streamOpenFailed) return;
     try {
       if (streamFd === null) {
         fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
-        streamFd = fs.openSync(streamPath, 'w');
+        streamFd = openHardenedTranscriptSync(streamPath, 'write').fd;
       }
-      fs.writeSync(streamFd, text);
+      writeAllSync(streamFd, text);
     } catch (error) {
+      // A transient failure (EMFILE/ENOSPC/EBUSY) warns and is retried on
+      // the next flush; a permanent refusal (a symlink swapped in after
+      // attach, a foreign owner, an unverifiable identity) would fail
+      // identically on every ~100 ms flush, so it latches streaming off.
       debugLogger.warn(
         `Failed to append streaming transcript ${streamPath}:`,
         error,
       );
+      if (isPermanentRefusal(error)) {
+        if (streamFd !== null) {
+          try {
+            fs.closeSync(streamFd);
+          } catch {
+            // Best-effort; the process releases the descriptor at exit.
+          }
+          streamFd = null;
+        }
+        streamOpenFailed = true;
+      }
     }
   };
 
@@ -520,6 +1253,67 @@ export function attachJsonlTranscriptWriter(
     });
   };
 
+  const sessionReadiness = new Map<string, boolean>();
+  const recordSessionReadiness = (callId: string, ready: boolean) => {
+    if (sessionReadiness.get(callId) === ready) return;
+    sessionReadiness.set(callId, ready);
+    recordSystem('agent_session_ready', {
+      callId,
+      subagentSessionReady: ready,
+    });
+  };
+
+  const recordedLifecycle = new Set<string>();
+  const pendingLifecycle = new Set<string>();
+  let cleanedUp = false;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const closeLifecycle = () => {
+    if (drainTimer) clearTimeout(drainTimer);
+    drainTimer = undefined;
+    emitter.off(AgentEventType.TOOL_RESULT, onToolResult);
+    emitter.off(AgentEventType.TOOL_OUTPUT_UPDATE, onToolOutputUpdate);
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* best effort */
+      }
+      fd = null;
+    }
+  };
+  const recordLifecycle = (event: ToolLifecycleEvent | undefined) => {
+    if (!event || (cleanedUp && !pendingLifecycle.has(event.executionId)))
+      return;
+    const key = `${event.executionId}:${event.phase}`;
+    if (recordedLifecycle.has(key)) return;
+    recordedLifecycle.add(key);
+    if (event.phase === 'started') pendingLifecycle.add(event.executionId);
+    else pendingLifecycle.delete(event.executionId);
+    if (recordedLifecycle.size > 512)
+      recordedLifecycle.delete(recordedLifecycle.values().next().value!);
+    append({
+      ...baseFields('system'),
+      subtype: 'ui_telemetry',
+      systemPayload: { uiEvent: { ...event, 'event.name': 'tool_lifecycle' } },
+    });
+    if (cleanedUp && pendingLifecycle.size === 0) closeLifecycle();
+  };
+  const onToolResult = (event: { lifecycle?: ToolLifecycleEvent }) =>
+    recordLifecycle(event.lifecycle);
+  const onToolOutputUpdate = (event: AgentToolOutputUpdateEvent) => {
+    recordLifecycle(event.lifecycle);
+    if (cleanedUp) return;
+    const output = event.outputChunk;
+    if (
+      typeof output === 'object' &&
+      output !== null &&
+      'subagentSessionReady' in output &&
+      typeof output.subagentSessionReady === 'boolean'
+    ) {
+      recordSessionReadiness(event.callId, output.subagentSessionReady);
+    }
+  };
+
   const onToolCall = (event: AgentToolCallEvent) => {
     append({
       ...baseFields('assistant'),
@@ -529,13 +1323,16 @@ export function attachJsonlTranscriptWriter(
           {
             functionCall: {
               id: event.callId,
-              name: event.name,
-              args: event.args,
+              name: event.modelFacingName ?? event.name,
+              args: event.modelFacingArgs ?? event.args,
             },
           },
         ],
       },
     });
+    if (event.name === ToolNames.AGENT) {
+      recordSessionReadiness(event.callId, false);
+    }
   };
 
   const onToolResponsesFinalized = (
@@ -547,6 +1344,12 @@ export function attachJsonlTranscriptWriter(
         message: { role: 'user', parts: response.responseParts },
         toolCallResult: {
           callId: response.callId,
+          ...(sessionReadiness.has(response.callId) &&
+          response.responseParts.some(
+            (part) => part.functionResponse?.response?.['error'],
+          )
+            ? { status: 'error' as const }
+            : {}),
           ...(response.durationMs !== undefined
             ? { durationMs: response.durationMs }
             : {}),
@@ -607,10 +1410,14 @@ export function attachJsonlTranscriptWriter(
   emitter.on(AgentEventType.ROUND_TEXT, onRoundText);
   emitter.on(AgentEventType.STREAM_TEXT, appendStreamText);
   emitter.on(AgentEventType.TOOL_CALL, onToolCall);
+  emitter.on(AgentEventType.TOOL_RESULT, onToolResult);
+  emitter.on(AgentEventType.TOOL_OUTPUT_UPDATE, onToolOutputUpdate);
   emitter.on(AgentEventType.TOOL_RESPONSES_FINALIZED, onToolResponsesFinalized);
   emitter.on(AgentEventType.EXTERNAL_MESSAGE, onExternalMessage);
 
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     emitter.off(AgentEventType.ROUND_TEXT, onRoundText);
     emitter.off(AgentEventType.STREAM_TEXT, appendStreamText);
     emitter.off(AgentEventType.TOOL_CALL, onToolCall);
@@ -624,13 +1431,10 @@ export function attachJsonlTranscriptWriter(
       streamFlushTimer = null;
     }
     flushStreamText();
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // best effort
-      }
-      fd = null;
+    if (pendingLifecycle.size === 0) closeLifecycle();
+    else {
+      drainTimer = setTimeout(closeLifecycle, TOOL_LIFECYCLE_DRAIN_MS);
+      drainTimer.unref();
     }
     if (streamFd !== null) {
       try {
@@ -640,14 +1444,10 @@ export function attachJsonlTranscriptWriter(
       }
       streamFd = null;
     }
-    try {
-      fs.rmSync(streamPath, { force: true });
-    } catch (error) {
-      debugLogger.warn(
-        `Failed to remove streaming transcript ${streamPath}:`,
-        error,
-      );
-    }
+    // Unconditional: removeSafeStaleStreamFile is its own guard, so a stale
+    // sidecar left behind by a failed attach-time removal does not survive
+    // the run either.
+    removeSafeStaleStreamFile(streamPath);
   };
 
   return { cleanup };

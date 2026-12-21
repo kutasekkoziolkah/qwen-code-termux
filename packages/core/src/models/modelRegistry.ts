@@ -8,6 +8,14 @@ import { AuthType } from '../core/contentGenerator.js';
 import { defaultModalities } from '../core/modalityDefaults.js';
 import { tokenLimit } from '../core/tokenLimits.js';
 import { DEFAULT_OPENAI_BASE_URL } from '../core/openaiContentGenerator/constants.js';
+import { QWEN_SUBSCRIPTION_BASE_URL } from '../qwen/oauth-config.js';
+import {
+  readCachedSubscriptionCatalog,
+  synchronizeSubscriptionThinkingStrength,
+  type SubscriptionModelMetadata,
+  type SubscriptionScene,
+  type SubscriptionSceneCatalog,
+} from '../qwen/subscription-models.js';
 import {
   type ModelConfig,
   type ModelProvidersConfig,
@@ -50,7 +58,7 @@ function validateAuthTypeKey(key: string): AuthType | undefined {
  * Returns `undefined` for an unknown provider id with no mapping, or an explicit
  * mapping whose value is not a known protocol, so the caller skips it (keeping
  * the typo guard for hand-edited settings). Pure: callers decide how loudly to
- * report a skip. Additive — configs without `providerProtocol` behave as before.
+ * report a skip. Released Responses provider declarations remain readable.
  */
 export function resolveProviderProtocol(
   providerId: string,
@@ -66,8 +74,119 @@ export function resolveProviderProtocol(
   return validateAuthTypeKey(providerId);
 }
 
+export function resolveModelProtocol(
+  providerId: string,
+  model: Pick<ModelConfig, 'wireApi'>,
+  providerProtocol?: ProviderProtocolConfig,
+): AuthType | undefined {
+  const protocol = resolveProviderProtocol(providerId, providerProtocol);
+  if (!protocol || model.wireApi === undefined) return protocol;
+  if (model.wireApi !== 'chat-completions' && model.wireApi !== 'responses') {
+    throw new Error(
+      `Invalid wireApi "${model.wireApi}" for provider "${providerId}". Expected "chat-completions" or "responses".`,
+    );
+  }
+  if (
+    protocol !== AuthType.USE_OPENAI &&
+    protocol !== AuthType.USE_OPENAI_RESPONSES
+  ) {
+    throw new Error(
+      `Provider "${providerId}" uses protocol "${protocol}"; wireApi is only supported for OpenAI-compatible models.`,
+    );
+  }
+  return model.wireApi === 'responses'
+    ? AuthType.USE_OPENAI_RESPONSES
+    : AuthType.USE_OPENAI;
+}
+
+/**
+ * {@link resolveModelProtocol} for read paths: returns `undefined` instead of
+ * throwing for invalid provider protocols or `wireApi` values, so one entry
+ * cannot take down a whole listing or an unrelated install. Write and startup paths
+ * keep using the throwing resolver — an invalid value stays a config error
+ * there.
+ */
+export function tryResolveModelProtocol(
+  providerId: string,
+  model: Pick<ModelConfig, 'wireApi'>,
+  providerProtocol?: ProviderProtocolConfig,
+): AuthType | undefined {
+  try {
+    return resolveModelProtocol(providerId, model, providerProtocol);
+  } catch {
+    return undefined;
+  }
+}
+
+export function validateModelProvidersConfig(
+  modelProviders?: ModelProvidersConfig,
+  providerProtocol?: ProviderProtocolConfig,
+): void {
+  for (const providerId of new Set([
+    ...Object.keys(modelProviders ?? {}),
+    ...Object.keys(providerProtocol ?? {}),
+  ])) {
+    resolveProviderProtocol(providerId, providerProtocol);
+    const models = modelProviders?.[providerId];
+    if (!Array.isArray(models)) continue;
+    for (const model of models) {
+      resolveModelProtocol(providerId, model, providerProtocol);
+    }
+  }
+}
+
+/** Resolve the startup wire, including checks before persisting a selection. */
+export function resolveModelSelectionAuthType(
+  authType: AuthType,
+  modelId: string | undefined,
+  modelProviders?: ModelProvidersConfig,
+  providerProtocol?: ProviderProtocolConfig,
+  baseUrl?: string | null,
+): AuthType {
+  if (
+    !modelId ||
+    (authType !== AuthType.USE_OPENAI &&
+      authType !== AuthType.USE_OPENAI_RESPONSES)
+  ) {
+    return authType;
+  }
+  const candidates: Array<{ model: ModelConfig; authType: AuthType }> = [];
+  for (const [providerId, models] of Object.entries(modelProviders ?? {})) {
+    if (!Array.isArray(models)) continue;
+    for (const model of models) {
+      const protocol = resolveModelProtocol(
+        providerId,
+        model,
+        providerProtocol,
+      );
+      if (
+        model.id === modelId &&
+        (protocol === authType ||
+          ((model.wireApi !== undefined ||
+            resolveProviderProtocol(providerId, providerProtocol) ===
+              AuthType.USE_OPENAI_RESPONSES) &&
+            (protocol === AuthType.USE_OPENAI ||
+              protocol === AuthType.USE_OPENAI_RESPONSES)))
+      ) {
+        candidates.push({ model, authType: protocol });
+      }
+    }
+  }
+  const preferred = (entries: typeof candidates) =>
+    entries.find((entry) => entry.authType === authType) ?? entries[0];
+  const exact =
+    baseUrl === undefined
+      ? undefined
+      : preferred(
+          candidates.filter(
+            (entry) => (entry.model.baseUrl || null) === (baseUrl || null),
+          ),
+        );
+  return (exact ?? preferred(candidates))?.authType ?? authType;
+}
+
 function shouldUseCanonicalModalities(modelId: string): boolean {
-  return /^minimax-m3/i.test(modelId.trim().toLowerCase());
+  return /^minimax-m[34]/i.test(modelId.trim().toLowerCase());
 }
 
 /**
@@ -89,6 +208,14 @@ export class ModelRegistry {
   /** providerId -> SDK protocol mapping; persists across reloads. */
   private providerProtocolConfig: ProviderProtocolConfig;
 
+  /** Raw providers config this registry was last built from. */
+  private modelProvidersConfig?: ModelProvidersConfig;
+  private subscriptionModels?: string[];
+  private subscriptionMetadata?: SubscriptionModelMetadata[];
+  private subscriptionScenes?: SubscriptionSceneCatalog;
+  private subscriptionModelsUnavailable = false;
+  private subscriptionScenesUnavailable = false;
+
   private getDefaultBaseUrl(authType: AuthType): string {
     switch (authType) {
       case AuthType.QWEN_OAUTH:
@@ -104,14 +231,21 @@ export class ModelRegistry {
     modelProvidersConfig?: ModelProvidersConfig,
     providerProtocolConfig?: ProviderProtocolConfig,
   ) {
+    validateModelProvidersConfig(modelProvidersConfig, providerProtocolConfig);
     this.modelsByAuthType = new Map();
     this.providerProtocolConfig = providerProtocolConfig ?? {};
+    this.modelProvidersConfig = modelProvidersConfig;
+    const cached = readCachedSubscriptionCatalog();
+    this.subscriptionModels = cached?.models;
+    this.subscriptionMetadata = cached?.modelMetadata;
+    this.subscriptionScenes = cached?.scenes;
 
     // Always register qwen-oauth models (hard-coded, cannot be overridden)
     this.registerAuthTypeModels(AuthType.QWEN_OAUTH, QWEN_OAUTH_MODELS);
 
     // Register user-configured models for other providers
     this.registerProvidersConfig(modelProvidersConfig);
+    this.registerSubscriptionModels();
   }
 
   /**
@@ -132,7 +266,9 @@ export class ModelRegistry {
       );
 
       if (!protocol) {
-        const knownProtocols = Object.values(AuthType).join(', ');
+        const knownProtocols = Object.values(AuthType)
+          .filter((value) => value !== AuthType.USE_OPENAI_RESPONSES)
+          .join(', ');
         const mapped = Object.hasOwn(this.providerProtocolConfig, providerId)
           ? this.providerProtocolConfig[providerId]
           : undefined;
@@ -147,8 +283,20 @@ export class ModelRegistry {
         continue;
       }
 
-      // qwen-oauth uses hard-coded models and cannot be overridden
-      if (protocol === AuthType.QWEN_OAUTH) {
+      // Account routes are registered separately with the trusted gateway.
+      if (
+        protocol === AuthType.QWEN_OAUTH ||
+        protocol === AuthType.QWEN_SUBSCRIPTION
+      ) {
+        if (Array.isArray(models)) {
+          for (const model of models) {
+            resolveModelProtocol(
+              providerId,
+              model,
+              this.providerProtocolConfig,
+            );
+          }
+        }
         continue;
       }
 
@@ -185,27 +333,31 @@ export class ModelRegistry {
     // resolve to the same protocol (e.g. `openai` and a custom `idealab` both
     // routing to the openai protocol). First registration of a composite
     // (id + baseUrl) key wins.
-    const modelMap =
-      this.modelsByAuthType.get(authType) ??
-      new Map<string, ResolvedModelConfig>();
     const providerLabel =
       providerId && providerId !== authType
         ? ` (provider "${providerId}")`
         : '';
 
     for (const config of models) {
+      const modelAuthType = resolveModelProtocol(
+        providerId ?? authType,
+        config,
+        providerId ? this.providerProtocolConfig : undefined,
+      )!;
+      const modelMap =
+        this.modelsByAuthType.get(modelAuthType) ??
+        new Map<string, ResolvedModelConfig>();
       const key = modelRegistryKey(config.id, config.baseUrl);
       if (modelMap.has(key)) {
         debugLogger.warn(
-          `Duplicate model id "${config.id}"${config.baseUrl ? ` with baseUrl "${config.baseUrl}"` : ''} for protocol "${authType}"${providerLabel}. Using the first registered config.`,
+          `Duplicate model id "${config.id}"${config.baseUrl ? ` with baseUrl "${config.baseUrl}"` : ''} for protocol "${modelAuthType}"${providerLabel}. Using the first registered config.`,
         );
         continue;
       }
-      const resolved = this.resolveModelConfig(config, authType);
+      const resolved = this.resolveModelConfig(config, modelAuthType);
       modelMap.set(key, resolved);
+      this.modelsByAuthType.set(modelAuthType, modelMap);
     }
-
-    this.modelsByAuthType.set(authType, modelMap);
   }
 
   /**
@@ -216,29 +368,39 @@ export class ModelRegistry {
     const models = this.modelsByAuthType.get(authType);
     if (!models) return [];
 
-    return Array.from(models.values()).map((model) => ({
-      id: model.id,
-      label: model.name,
-      description: model.description,
-      capabilities: model.capabilities,
-      authType: model.authType,
-      isVision: model.capabilities?.vision ?? false,
-      contextWindowSize:
-        model.generationConfig.contextWindowSize ?? tokenLimit(model.id),
-      // `modalities` is auto-filled in `resolveModelConfig`, so it is
-      // always defined on `ResolvedModelConfig` — no fallback needed here.
-      modalities: model.generationConfig.modalities,
-      baseUrl: model.baseUrl,
-      ...(model.registryBaseUrl !== undefined
-        ? { registryBaseUrl: model.registryBaseUrl }
-        : {}),
-      envKey: model.envKey,
-      fastOnly: model.fastOnly,
-      voiceOnly: model.voiceOnly,
-      visionOnly: model.visionOnly,
-      supportsImageGeneration: model.supportsImageGeneration,
-      imageOnly: model.imageOnly,
-    }));
+    // A realtimeOnly route speaks a speech-to-speech protocol, not chat, and
+    // is picked only through the Live Voice setup. Dropping it at the source
+    // keeps it out of every selector built from this list; `getModel` still
+    // resolves it so naming it as a chat model fails with a clear error.
+    return Array.from(models.values())
+      .filter((model) => !model.realtimeOnly)
+      .map((model) => ({
+        id: model.id,
+        label: model.name,
+        description: model.description,
+        capabilities: model.capabilities,
+        authType: model.authType,
+        isVision: model.capabilities?.vision ?? false,
+        contextWindowSize:
+          model.generationConfig.contextWindowSize ??
+          tokenLimit(model.id, 'input', { baseUrl: model.baseUrl }),
+        // `modalities` is auto-filled in `resolveModelConfig`, so it is
+        // always defined on `ResolvedModelConfig` — no fallback needed here.
+        modalities: model.generationConfig.modalities,
+        baseUrl: model.baseUrl,
+        ...(model.registryBaseUrl !== undefined
+          ? { registryBaseUrl: model.registryBaseUrl }
+          : {}),
+        envKey: model.envKey,
+        fastOnly: model.fastOnly,
+        voiceOnly: model.voiceOnly,
+        visionOnly: model.visionOnly,
+        supportsImageGeneration: model.supportsImageGeneration,
+        imageOnly: model.imageOnly,
+        subscriptionScenes: model.subscriptionScenes,
+        thinkingStrength: model.thinkingStrength,
+        subscriptionChatModel: model.subscriptionChatModel,
+      }));
   }
 
   /**
@@ -297,7 +459,13 @@ export class ModelRegistry {
     }
     const models = this.modelsByAuthType.get(authType);
     if (!models || models.size === 0) return undefined;
-    return Array.from(models.values()).find((model) => !model.imageOnly);
+    return Array.from(models.values()).find(
+      (model) =>
+        !model.imageOnly &&
+        !model.voiceOnly &&
+        !model.realtimeOnly &&
+        model.subscriptionChatModel !== false,
+    );
   }
 
   /**
@@ -316,7 +484,8 @@ export class ModelRegistry {
     // the parent session's modalities instead of the agent's own.
     if (
       generationConfig.modalities === undefined ||
-      shouldUseCanonicalModalities(config.id)
+      (authType !== AuthType.QWEN_SUBSCRIPTION &&
+        shouldUseCanonicalModalities(config.id))
     ) {
       generationConfig.modalities = defaultModalities(config.id);
     }
@@ -346,12 +515,203 @@ export class ModelRegistry {
       config.voiceOnly,
       config.visionOnly,
       config.imageOnly,
+      config.realtimeOnly,
     ].filter(Boolean).length;
     if (selectorOnlyCount > 1) {
       debugLogger.warn(
         `Model "${config.id}" in authType "${authType}" has multiple selector-only flags. It will be unreachable in at least one model selector.`,
       );
     }
+  }
+
+  hasSubscriptionCatalog(scene?: SubscriptionScene): boolean {
+    return scene
+      ? !this.subscriptionScenesUnavailable &&
+          this.subscriptionScenes !== undefined
+      : !this.subscriptionModelsUnavailable &&
+          this.subscriptionModels !== undefined;
+  }
+
+  getSubscriptionModelIds(scene?: SubscriptionScene): string[] {
+    if (
+      scene
+        ? this.subscriptionScenesUnavailable
+        : this.subscriptionModelsUnavailable
+    )
+      return [];
+    return scene
+      ? (this.subscriptionScenes?.[scene]?.map(({ id }) => id) ?? [])
+      : [...(this.subscriptionModels ?? [])];
+  }
+
+  invalidateSubscriptionCatalog(scene: boolean): void {
+    if (scene) this.subscriptionScenesUnavailable = true;
+    else this.subscriptionModelsUnavailable = true;
+  }
+
+  setSubscriptionModels(
+    ids: string[] | undefined,
+    modelMetadata?: SubscriptionModelMetadata[],
+  ): void {
+    this.subscriptionModelsUnavailable = false;
+    this.subscriptionModels = ids;
+    this.subscriptionMetadata = modelMetadata;
+    this.synchronizeSubscriptionThinking('models');
+    this.registerSubscriptionModels();
+  }
+
+  setSubscriptionScenes(scenes: SubscriptionSceneCatalog | undefined): void {
+    this.subscriptionScenesUnavailable = false;
+    this.subscriptionScenes = scenes;
+    this.synchronizeSubscriptionThinking('scenes');
+    this.registerSubscriptionModels();
+  }
+
+  private synchronizeSubscriptionThinking(source: 'models' | 'scenes'): void {
+    const catalog = synchronizeSubscriptionThinkingStrength(
+      {
+        models: this.subscriptionModels ?? [],
+        modelMetadata: this.subscriptionMetadata,
+        scenes: this.subscriptionScenes,
+      },
+      source,
+    );
+    this.subscriptionMetadata = catalog.modelMetadata;
+    this.subscriptionScenes = catalog.scenes;
+  }
+
+  private registerSubscriptionModels(): void {
+    const metadataById = new Map(
+      this.subscriptionMetadata?.map((entry) => [entry.id, entry]),
+    );
+    const configs = new Map<string, ModelConfig>();
+    for (const id of this.subscriptionModels ?? []) {
+      const metadata = metadataById.get(id);
+      configs.set(id, {
+        id,
+        name: metadata?.name,
+        description: metadata?.description,
+        thinkingStrength: metadata?.thinkingStrength,
+        baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+        subscriptionChatModel: true,
+        subscriptionScenes:
+          this.subscriptionScenes === undefined ? undefined : [],
+        generationConfig: {
+          modalities: metadata?.modalities,
+          contextWindowSize: metadata?.contextWindowSize ?? tokenLimit(id),
+        },
+      });
+    }
+    for (const scene of [
+      'fast',
+      'compaction',
+      'vision',
+      'image',
+      'voice',
+    ] as const) {
+      for (const model of this.subscriptionScenes?.[scene] ?? []) {
+        let config = configs.get(model.id);
+        if (!config) {
+          const modalities =
+            model.input_modalities === undefined
+              ? undefined
+              : Object.fromEntries(
+                  model.input_modalities
+                    .filter((modality) => modality !== 'text')
+                    .map((modality) => [modality, true]),
+                );
+          config = {
+            id: model.id,
+            name: model.display_name,
+            description: model.description,
+            thinkingStrength: model.thinking_strength,
+            baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+            subscriptionChatModel: false,
+            subscriptionScenes: [],
+            generationConfig: {
+              modalities,
+              contextWindowSize:
+                model.context_window_tokens ?? tokenLimit(model.id),
+            },
+          };
+          configs.set(model.id, config);
+        }
+        const scenes: SubscriptionScene[] = config.subscriptionScenes ?? [];
+        if (!scenes.includes(scene)) scenes.push(scene);
+        config.subscriptionScenes = scenes;
+        config.name ??= model.display_name;
+        config.description ??= model.description;
+        config.thinkingStrength ??= model.thinking_strength;
+        if (scene === 'image') config.supportsImageGeneration = true;
+      }
+    }
+    for (const config of configs.values()) {
+      if (config.thinkingStrength?.length) {
+        const efforts = config.thinkingStrength.map(({ level }) => level);
+        config.capabilities = {
+          reasoning: {
+            thinking: true,
+            disableField: 'enable_thinking',
+            efforts,
+            defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0],
+          },
+        };
+      }
+      if (
+        !config.subscriptionChatModel &&
+        config.subscriptionScenes?.length === 1
+      ) {
+        const scene = config.subscriptionScenes[0];
+        if (scene === 'image') config.imageOnly = true;
+        if (scene === 'voice') config.voiceOnly = true;
+        if (scene === 'vision') config.visionOnly = true;
+        if (scene === 'fast') config.fastOnly = true;
+      }
+    }
+    const saved = this.modelProvidersConfig?.[AuthType.QWEN_SUBSCRIPTION];
+    if (Array.isArray(saved)) {
+      for (const model of saved) {
+        const discovered = configs.get(model.id);
+        if (discovered) {
+          if (
+            this.subscriptionModels === undefined &&
+            model.subscriptionChatModel
+          )
+            discovered.subscriptionChatModel = true;
+          if (this.subscriptionScenes === undefined) {
+            discovered.subscriptionScenes = model.subscriptionScenes;
+            discovered.supportsImageGeneration = model.supportsImageGeneration;
+          }
+          if (discovered.subscriptionChatModel) {
+            discovered.imageOnly = undefined;
+            discovered.voiceOnly = undefined;
+            discovered.visionOnly = undefined;
+            discovered.fastOnly = undefined;
+          }
+          continue;
+        }
+        configs.set(model.id, {
+          id: model.id,
+          name: model.name,
+          description: model.description,
+          thinkingStrength: model.thinkingStrength,
+          subscriptionChatModel: model.subscriptionChatModel,
+          subscriptionScenes: model.subscriptionScenes,
+          baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+          generationConfig: model.generationConfig,
+          capabilities: model.capabilities,
+          supportsImageGeneration: model.supportsImageGeneration,
+          imageOnly: model.imageOnly,
+          voiceOnly: model.voiceOnly,
+          visionOnly: model.visionOnly,
+          fastOnly: model.fastOnly,
+        });
+      }
+    }
+    this.modelsByAuthType.delete(AuthType.QWEN_SUBSCRIPTION);
+    this.registerAuthTypeModels(AuthType.QWEN_SUBSCRIPTION, [
+      ...configs.values(),
+    ]);
   }
 
   /**
@@ -369,18 +729,22 @@ export class ModelRegistry {
     modelProvidersConfig?: ModelProvidersConfig,
     providerProtocolConfig?: ProviderProtocolConfig,
   ): void {
-    if (providerProtocolConfig !== undefined) {
-      this.providerProtocolConfig = providerProtocolConfig;
-    }
+    const reloaded = new ModelRegistry(
+      modelProvidersConfig,
+      providerProtocolConfig ?? this.providerProtocolConfig,
+    );
+    this.modelsByAuthType = reloaded.modelsByAuthType;
+    this.providerProtocolConfig = reloaded.providerProtocolConfig;
+    this.modelProvidersConfig = reloaded.modelProvidersConfig;
+    this.registerSubscriptionModels();
+  }
 
-    // Clear existing user-configured models (preserve qwen-oauth)
-    for (const authType of this.modelsByAuthType.keys()) {
-      if (authType !== AuthType.QWEN_OAUTH) {
-        this.modelsByAuthType.delete(authType);
-      }
-    }
+  /** The raw providers config this registry was last built from. */
+  getModelProvidersConfig(): ModelProvidersConfig | undefined {
+    return this.modelProvidersConfig;
+  }
 
-    // Re-register user-configured models under their resolved protocol
-    this.registerProvidersConfig(modelProvidersConfig);
+  getProviderProtocolConfig(): ProviderProtocolConfig {
+    return this.providerProtocolConfig;
   }
 }

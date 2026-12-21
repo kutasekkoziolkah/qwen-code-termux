@@ -10,14 +10,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 import {
-  getAllGeminiMdFilenames,
-  Storage,
-  getAutoMemoryRoot,
-  getAutoMemoryProjectStateDir,
   getUserAutoMemoryRoot,
   AUTO_MEMORY_INDEX_FILENAME,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/memory/paths.js';
+import { getAllMemoryFilenames } from '@qwen-code/qwen-code-core/utils/memory-constants.js';
 import { useConfig } from '../contexts/ConfigContext.js';
 import { useSettings } from '../contexts/SettingsContext.js';
 import { SettingScope } from '../../config/settings.js';
@@ -26,6 +24,7 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import { keyMatchers, Command } from '../keyMatchers.js';
 import { theme } from '../semantic-colors.js';
 import { formatRelativeTime } from '../utils/formatters.js';
+import { getMemoryAdvisoryNotice } from '../utils/memory-advisory.js';
 import { t } from '../../i18n/index.js';
 
 type MemoryDialogTarget = 'project' | 'global';
@@ -47,7 +46,7 @@ async function resolvePreferredMemoryFile(
   dir: string,
   fallbackFilename: string,
 ): Promise<string> {
-  for (const filename of getAllGeminiMdFilenames()) {
+  for (const filename of getAllMemoryFilenames()) {
     const filePath = path.join(dir, filename);
     try {
       await fs.access(filePath);
@@ -150,28 +149,18 @@ export function MemoryDialog({ onClose }: MemoryDialogProps) {
     () =>
       path.join(
         Storage.getGlobalQwenDir(),
-        getAllGeminiMdFilenames()[0] ?? 'QWEN.md',
+        getAllMemoryFilenames()[0] ?? 'QWEN.md',
       ),
     [],
   );
-  const projectMemoryPath = useMemo(
-    () =>
-      path.join(
-        config.getWorkingDir(),
-        getAllGeminiMdFilenames()[0] ?? 'QWEN.md',
-      ),
-    [config],
+  const projectMemoryPath = path.join(
+    config.getWorkingDir(),
+    getAllMemoryFilenames()[0] ?? 'QWEN.md',
   );
-  const managedMemoryPath = useMemo(
-    () => getAutoMemoryRoot(config.getProjectRoot()),
-    [config],
-  );
+  const managedMemoryPath = config.getProjectAutoMemoryRoot();
   const managedUserMemoryPath = useMemo(() => getUserAutoMemoryRoot(), []);
 
-  const memoryStatePath = useMemo(
-    () => getAutoMemoryProjectStateDir(config.getProjectRoot()),
-    [config],
-  );
+  const memoryStatePath = path.dirname(managedMemoryPath);
 
   const items = useMemo<DialogItem[]>(() => {
     if (config.isManagedMemoryAvailable()) {
@@ -273,12 +262,12 @@ export function MemoryDialog({ onClose }: MemoryDialogProps) {
         case 'project':
           return resolvePreferredMemoryFile(
             config.getWorkingDir(),
-            getAllGeminiMdFilenames()[0] ?? 'QWEN.md',
+            getAllMemoryFilenames()[0] ?? 'QWEN.md',
           );
         case 'global':
           return resolvePreferredMemoryFile(
             Storage.getGlobalQwenDir(),
-            getAllGeminiMdFilenames()[0] ?? 'QWEN.md',
+            getAllMemoryFilenames()[0] ?? 'QWEN.md',
           );
         default: {
           const _exhaustive: never = item.value;
@@ -556,7 +545,8 @@ export function MemoryDialog({ onClose }: MemoryDialogProps) {
         })}
       </Box>
 
-      <Box marginTop={1}>
+      <Box marginTop={1} flexDirection="column">
+        <Text color={theme.text.secondary}>{getMemoryAdvisoryNotice()}</Text>
         <Text color={theme.text.secondary}>
           {t('Enter to confirm · Esc to cancel')}
         </Text>

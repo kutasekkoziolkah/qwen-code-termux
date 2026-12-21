@@ -4,53 +4,36 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { RequestHandler } from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type {
-  AcpHttpConnectionDiagnostic,
-  AcpHttpHandle,
-  AcpHttpSnapshot,
-} from './acp-http/index.js';
-import type {
-  AcpSessionBridge,
-  BridgeDaemonStatusSnapshot,
-} from './acp-session-bridge.js';
-import { DeviceFlowRegistry } from './auth/device-flow.js';
+import { resetSessionScannerCacheForTesting } from '@qwen-code/qwen-code-core/services/session-scanner.js';
+import type { AcpHttpConnectionDiagnostic } from './acp-http/index.js';
+import type { AcpSessionBridge } from './acp-session-bridge.js';
 import {
   buildDaemonStatusResponse,
+  sseMaxConnections,
   type BuildDaemonStatusOptions,
   type DaemonMetricsBucket,
 } from './daemon-status.js';
-import type { ChannelWorkerSnapshot } from './channel-worker-supervisor.js';
-import type { RateLimiterInstance, RateLimitTier } from './rate-limit.js';
+import {
+  BASE_BRIDGE_SNAPSHOT,
+  BASE_WORKSPACE,
+  makeOptions,
+  okStatus,
+} from './daemon-status.test-helpers.js';
+import type { DiskSpaceSnapshot } from './disk-space-monitor.js';
 import type { DaemonWorkspaceService } from './workspace-service/index.js';
 import type { DaemonLogger } from './daemon-logger.js';
+import {
+  DISABLED_LOAD_ADMISSION_SNAPSHOT,
+  type LoadAdmissionSnapshot,
+} from './load-admission.js';
 import { createChildHeapPolicy } from '@qwen-code/acp-bridge/childHeapPolicy';
 import { resolveDaemonMemoryBudget } from '@qwen-code/acp-bridge/daemonMemoryBudget';
 
-const BASE_WORKSPACE = '/work/status';
-
-const BASE_BRIDGE_SNAPSHOT: BridgeDaemonStatusSnapshot = {
-  limits: {
-    maxSessions: 20,
-    maxPendingPromptsPerSession: 5,
-    eventRingSize: 8000,
-    compactedReplayMaxBytes: 4 * 1024 * 1024,
-    maxJournalEvents: 10_000,
-    maxJournalBytes: 8 * 1024 * 1024,
-    journalGrowth: null,
-    channelIdleTimeoutMs: 0,
-    sessionIdleTimeoutMs: 1_800_000,
-  },
-  sessionCount: 0,
-  pendingPermissionCount: 0,
-  channelLive: true,
-  permissionPolicy: 'first-responder',
-  sessions: [],
-};
-
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
+  resetSessionScannerCacheForTesting();
 });
 
 describe('buildDaemonStatusResponse', () => {
@@ -124,12 +107,103 @@ describe('buildDaemonStatusResponse', () => {
     expect(JSON.stringify(response.issues)).not.toContain('/secret/path');
   });
 
+  it('exposes the bridge event ring byte cap and retention diagnostics', async () => {
+    const session = {
+      sessionId: 'retention-session',
+      workspaceCwd: BASE_WORKSPACE,
+      createdAt: '2026-07-01T00:00:00.000Z',
+      clientCount: 1,
+      subscriberCount: 0,
+      attachCount: 1,
+      pendingPromptCount: 0,
+      pendingPermissionCount: 0,
+      hasActivePrompt: false,
+      lastEventId: 10,
+      eventRingCount: 2,
+      eventRingBytes: 1024,
+      eventRingEarliestEventId: 9,
+      eventRingEvictedEvents: 8,
+      eventRingEvictedBytes: 4096,
+      availableCommandsSnapshotBytes: 128,
+      maxJournalEvents: 10_000,
+      maxJournalBytes: 8 * 1024 * 1024,
+    };
+    const options = makeOptions({
+      bridgeSnapshot: {
+        ...BASE_BRIDGE_SNAPSHOT,
+        limits: { ...BASE_BRIDGE_SNAPSHOT.limits, eventRingMaxBytes: 2048 },
+        sessionCount: 1,
+        sessions: [session],
+      },
+    });
+    options.opts.eventRingMaxBytes = 4096;
+    const summary = await buildDaemonStatusResponse('summary', options);
+    expect(summary.limits.eventRingMaxBytes).toBe(2048);
+    expect(summary.full).toBeUndefined();
+    const full = await buildDaemonStatusResponse('full', options);
+    expect(full.limits.eventRingMaxBytes).toBe(2048);
+    expect(full.full?.sessions).toEqual([session]);
+  });
+
   it('includes maxTotalSessions in daemon status limits', async () => {
     const options = makeOptions();
     options.opts.maxTotalSessions = 50;
     const response = await buildDaemonStatusResponse('summary', options);
 
     expect(response.limits.maxTotalSessions).toBe(50);
+  });
+
+  it.each(['admit', 'enforce'] as const)(
+    'managed heap mode %s',
+    async (mode) => {
+      const options = makeOptions();
+      const budget = resolveDaemonMemoryBudget({ availableMemoryMb: 7265 });
+      const policy = createChildHeapPolicy({ budget, mode });
+      options.opts.daemonMemoryBudget = budget;
+      options.getChildHeapPolicySnapshot = () => policy.snapshot();
+      options.childAdmissionEnforced = true;
+      options.getCommittedAcpChildCount = () => 6;
+      const response = await buildDaemonStatusResponse('summary', options);
+      expect(response.limits.memory).toMatchObject({
+        enforced: mode === 'enforce',
+        childHeap: {
+          mode,
+          admissionEnforced: true,
+          maxConcurrentChildren: 6,
+          perChildCeilingMb: 544,
+        },
+      });
+      expect(response.runtime.memory).toMatchObject({
+        committedAcpChildren: 6,
+      });
+    },
+  );
+
+  it('does not claim heap enforcement from an injected policy snapshot alone', async () => {
+    const options = makeOptions();
+    const budget = resolveDaemonMemoryBudget({ availableMemoryMb: 8192 });
+    const policy = createChildHeapPolicy({ budget, mode: 'enforce' });
+    options.opts.daemonMemoryBudget = budget;
+    options.opts.childHeapMode = 'enforce';
+    options.getChildHeapPolicySnapshot = () => policy.snapshot();
+    const response = await buildDaemonStatusResponse('summary', options);
+    expect(response.limits.memory).toMatchObject({
+      enforced: false,
+      childHeap: { mode: 'enforce', admissionEnforced: false },
+    });
+  });
+
+  it('does not claim heap enforcement during bootstrap without a policy', async () => {
+    const options = makeOptions();
+    options.opts.daemonMemoryBudget = resolveDaemonMemoryBudget({
+      availableMemoryMb: 8192,
+    });
+    options.opts.childHeapMode = 'enforce';
+    const response = await buildDaemonStatusResponse('summary', options);
+    expect(response.limits.memory).toMatchObject({
+      enforced: false,
+      childHeap: null,
+    });
   });
 
   it('reports the modeled partition without claiming it is applied', async () => {
@@ -292,6 +366,7 @@ describe('buildDaemonStatusResponse', () => {
 
     // The single bound workspace has a live channel in BASE_BRIDGE_SNAPSHOT.
     expect(response.runtime.memory).toEqual({
+      committedAcpChildren: null,
       registeredWorkspaces: 1,
       activeAcpChildren: 1,
       childRssCoverage: 'active_children',
@@ -343,6 +418,7 @@ describe('buildDaemonStatusResponse', () => {
     const response = await buildDaemonStatusResponse('summary', options);
 
     expect(response.runtime.memory).toEqual({
+      committedAcpChildren: null,
       registeredWorkspaces: 0,
       activeAcpChildren: 0,
       childRssCoverage: 'active_children',
@@ -508,6 +584,81 @@ describe('buildDaemonStatusResponse', () => {
     expect(response.runtime.memory!.children.sampled).toBeLessThan(
       response.runtime.memory!.activeAcpChildren,
     );
+  });
+
+  it('counts each live engine of a paired runtime as a child', async () => {
+    // A paired runtime holds one child per engine. Counting runtimes would
+    // under-report children to anything dividing a budget by them, and adding
+    // a reading that covers two children as one sample would misstate
+    // `sampled` in the other direction.
+    const reading = (children: number, heapReported?: number) => ({
+      rssBytes: 100 * children,
+      cpuPercent: 1,
+      ageMs: 10 * children,
+      children,
+      ...(heapReported !== undefined
+        ? {
+            heapReported,
+            heap: {
+              peakOldGenerationBytes: 900,
+              peakLiveSetBytes: 300,
+              peakTotalHeapBytes: 1_200,
+              majorGcCount: 4,
+              majorGcMs: 8,
+              unclassifiedSpaceNames: [],
+            },
+          }
+        : {}),
+    });
+    const bridge = (
+      liveChannelCount: number | undefined,
+      snapshot: ReturnType<typeof reading>,
+    ) =>
+      ({
+        getDaemonStatusSnapshot: () => BASE_BRIDGE_SNAPSHOT,
+        isChannelLive: () => (liveChannelCount ?? 1) > 0,
+        ...(liveChannelCount !== undefined ? { liveChannelCount } : {}),
+        getChildResourceSnapshot: () => snapshot,
+        lastActivityAt: null,
+      }) as unknown as AcpSessionBridge;
+    const bridges = [
+      // Both engines live and measured, both with heap marks.
+      bridge(2, reading(2, 2)),
+      // Both engines live, one of them not measured yet.
+      bridge(2, reading(1)),
+      // Deliberately unfaithful: claims more children and heap reporters than
+      // are live, which must not push `sampled` past `activeAcpChildren` or
+      // `heap.reported` past `sampled`.
+      bridge(1, reading(3, 3)),
+      // A bridge predating the count covers exactly one child.
+      bridge(undefined, reading(1)),
+    ];
+    const runtimes = bridges.map((b, i) => ({
+      workspaceId: `w${i}`,
+      workspaceCwd: i === 0 ? BASE_WORKSPACE : `/work/w${i}`,
+      bridge: b,
+    }));
+    const options = makeOptions();
+    options.bridge = bridges[0];
+    options.workspaceRegistry = {
+      primary: { workspaceCwd: BASE_WORKSPACE, bridge: bridges[0] },
+      list: () => runtimes,
+      listManaged: () => runtimes,
+      listEntries: () => runtimes.map(() => ({})),
+    } as unknown as BuildDaemonStatusOptions['workspaceRegistry'];
+    options.opts.daemonMemoryBudget = resolveDaemonMemoryBudget({
+      availableMemoryMb: 32_768,
+    });
+
+    const response = await buildDaemonStatusResponse('summary', options);
+
+    expect(response.runtime.memory?.activeAcpChildren).toBe(6);
+    expect(response.runtime.memory?.children).toMatchObject({
+      rssBytes: 700,
+      sampled: 5,
+      oldestReadingAgeMs: 30,
+      heap: expect.objectContaining({ reported: 3 }),
+    });
   });
 
   it('reports a zero age as zero, and ages a mixed-contract sum by the ones that can', async () => {
@@ -985,6 +1136,190 @@ describe('buildDaemonStatusResponse', () => {
     });
   });
 
+  it('reports the load admission snapshot and warns while overloaded', async () => {
+    const snapshot: LoadAdmissionSnapshot = {
+      enabled: true,
+      overloaded: true,
+      reason: 'cpu_load',
+      loadRatio: 2.5,
+      eventLoopLagP99Ms: 120,
+      sampledAtMs: 1_000,
+    };
+    const response = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ loadAdmissionSnapshot: snapshot }),
+    );
+
+    expect(response.runtime.loadAdmission).toEqual(snapshot);
+    expect(response).toMatchObject({
+      status: 'warning',
+      issues: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'system_overloaded',
+          severity: 'warning',
+        }),
+      ]),
+    });
+  });
+
+  it('reports a normal load admission snapshot without an issue', async () => {
+    const snapshot: LoadAdmissionSnapshot = {
+      enabled: true,
+      overloaded: false,
+      reason: null,
+      loadRatio: 0.3,
+      eventLoopLagP99Ms: 12,
+      sampledAtMs: 1_000,
+    };
+    const response = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ loadAdmissionSnapshot: snapshot }),
+    );
+
+    expect(response.runtime.loadAdmission).toEqual(snapshot);
+    expect(
+      response.issues.filter((issue) => issue.code === 'system_overloaded'),
+    ).toHaveLength(0);
+  });
+
+  it('reports the disabled snapshot without an issue', async () => {
+    const response = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({
+        loadAdmissionSnapshot: DISABLED_LOAD_ADMISSION_SNAPSHOT,
+      }),
+    );
+
+    expect(response.runtime.loadAdmission).toEqual(
+      DISABLED_LOAD_ADMISSION_SNAPSHOT,
+    );
+    expect(
+      response.issues.filter((issue) => issue.code === 'system_overloaded'),
+    ).toHaveLength(0);
+  });
+
+  it('stamps generatedAt at observation time, before full diagnostics resolve (R6-4)', async () => {
+    // A client arbitrating between summary and full by `generatedAt` must not
+    // see a slow full report outrank a newer summary: the load reading is taken
+    // before the await, so the stamp has to be taken there too.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const options = makeOptions({
+      loadAdmissionSnapshot: {
+        enabled: true,
+        overloaded: false,
+        reason: null,
+        loadRatio: 0.2,
+        eventLoopLagP99Ms: 5,
+        sampledAtMs: 1_000,
+      },
+    });
+    options.workspace = {
+      ...options.workspace,
+      getWorkspaceMcpStatus: async () => {
+        await gate;
+        return okStatus({ servers: [] });
+      },
+    } as unknown as DaemonWorkspaceService;
+
+    const pending = buildDaemonStatusResponse('full', options);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const releasedAt = Date.now();
+    release();
+    const full = await pending;
+    expect(Date.parse(full.generatedAt)).toBeLessThan(releasedAt);
+  });
+
+  it('omits the load admission section when no monitor is wired', async () => {
+    const response = await buildDaemonStatusResponse('summary', makeOptions());
+
+    expect(response.runtime.loadAdmission).toBeUndefined();
+    expect(response.runtime.diskSpace).toBeUndefined();
+  });
+
+  it('projects runtime.diskSpace and raises warning/error issues on low and critical mounts', async () => {
+    const GIB = 1024 ** 3;
+    const baseMount = {
+      deviceKey: 'dev:1',
+      probePath: '/home/dev',
+      paths: ['/home/dev/.qwen', '/home/dev/repo'],
+      roles: ['qwen_home', 'workspace'] as const,
+      freeBytes: 2 * GIB,
+      totalBytes: 200 * GIB,
+      freeRatio: 0.01,
+      freeInodes: 400_000,
+      totalInodes: 2_000_000,
+      freeInodeRatio: 0.2,
+      warnEnterBytes: 5 * GIB,
+      warnExitBytes: 6 * GIB,
+      critEnterBytes: 1 * GIB,
+      critExitBytes: 1.5 * GIB,
+      warnEnterInodes: 50_000,
+      warnExitInodes: 60_000,
+      critEnterInodes: 10_000,
+      critExitInodes: 15_000,
+    };
+
+    const warnSnapshot: DiskSpaceSnapshot = {
+      enabled: true,
+      level: 'warning',
+      sampledAtMs: 1_700_000_000_000,
+      mounts: [{ ...baseMount, level: 'warning', reason: 'bytes' }],
+    };
+    const warnRes = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ diskSpaceSnapshot: warnSnapshot }),
+    );
+    expect(warnRes.runtime.diskSpace).toEqual(warnSnapshot);
+    expect(warnRes.status).toBe('warning');
+    expect(warnRes.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'daemon_disk_low',
+          severity: 'warning',
+        }),
+      ]),
+    );
+    // The disk branch ran here, so this guard can fail: the shipped monitor
+    // must not also emit the removed parallel daemon_disk_pressure family.
+    expect(
+      warnRes.issues.filter(
+        (i) => (i.code as string) === 'daemon_disk_pressure',
+      ),
+    ).toEqual([]);
+
+    const critSnapshot: DiskSpaceSnapshot = {
+      enabled: true,
+      level: 'critical',
+      sampledAtMs: 1_700_000_001_000,
+      mounts: [
+        {
+          ...baseMount,
+          level: 'critical',
+          reason: 'bytes',
+          freeBytes: 512 * 1024 ** 2,
+          freeRatio: 0.0025,
+        },
+      ],
+    };
+    const critRes = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ diskSpaceSnapshot: critSnapshot }),
+    );
+    expect(critRes.runtime.diskSpace).toEqual(critSnapshot);
+    expect(critRes.status).toBe('error');
+    expect(critRes.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'daemon_disk_critical',
+          severity: 'error',
+        }),
+      ]),
+    );
+  });
+
   it('uses total admission live count for total session capacity warnings', async () => {
     const options = makeOptions({
       totalAdmissionLiveCount: 8,
@@ -1154,6 +1489,11 @@ describe('buildDaemonStatusResponse', () => {
             pendingPermissionCount: 0,
             hasActivePrompt: false,
             lastEventId: 0,
+            eventRingCount: 0,
+            eventRingBytes: 0,
+            eventRingEvictedEvents: 0,
+            eventRingEvictedBytes: 0,
+            availableCommandsSnapshotBytes: 0,
             maxJournalEvents: 10_000,
             maxJournalBytes: 8 * 1024 * 1024,
           },
@@ -1368,11 +1708,72 @@ describe('buildDaemonStatusResponse', () => {
       getMetricsSeries: () => [{ t: 1 } as DaemonMetricsBucket],
     });
     expect(withSeries.runtime.metrics?.series).toHaveLength(1);
+    expect(withSeries.runtime.metrics?.slowRoutes).toBeUndefined();
+
+    const withSlowRoutes = await buildDaemonStatusResponse('summary', {
+      ...base,
+      getMetricsSeries: () => [{ t: 1 } as DaemonMetricsBucket],
+      getSlowRoutes: () => [
+        {
+          route: 'GET /workspaces/:workspace/autofix-pr/watches',
+          count: 14,
+          maxMs: 1_820,
+          avgMs: 910,
+          slowCount: 14,
+          lastSeenAtMs: 123_456,
+        },
+      ],
+    });
+    expect(withSlowRoutes.runtime.metrics?.slowRoutes).toEqual([
+      {
+        route: 'GET /workspaces/:workspace/autofix-pr/watches',
+        count: 14,
+        maxMs: 1_820,
+        avgMs: 910,
+        slowCount: 14,
+        lastSeenAtMs: 123_456,
+      },
+    ]);
+
+    // Empty slowRoutes is emitted as `[]` so clients can distinguish a
+    // measured zero from an older daemon omitting the field (`undefined`).
+    const withEmptySlowRoutes = await buildDaemonStatusResponse('summary', {
+      ...base,
+      getMetricsSeries: () => [{ t: 1 } as DaemonMetricsBucket],
+      getSlowRoutes: () => [],
+    });
+    expect(withEmptySlowRoutes.runtime.metrics?.slowRoutes).toEqual([]);
 
     // Omitting the provider leaves no `metrics` key — backward compatible with
     // older clients that don't expect it.
     const without = await buildDaemonStatusResponse('summary', base);
     expect(without.runtime.metrics).toBeUndefined();
+  });
+
+  it('wires DaemonMetricsRing recordRequest into runtime.metrics.slowRoutes', async () => {
+    const { DaemonMetricsRing } = await import('./daemon-metrics-ring.js');
+    const ring = new DaemonMetricsRing({ capacity: 10 });
+    ring.recordRequest(
+      1_450,
+      200,
+      'GET /workspaces/:workspace/autofix-pr/watches',
+      10_000,
+    );
+    const response = await buildDaemonStatusResponse('summary', {
+      ...makeOptions({}),
+      getMetricsSeries: () => ring.snapshot(),
+      getSlowRoutes: () => ring.slowRoutesSnapshot({ nowMs: 10_000 }),
+    });
+    expect(response.runtime.metrics?.slowRoutes).toEqual([
+      {
+        route: 'GET /workspaces/:workspace/autofix-pr/watches',
+        count: 1,
+        maxMs: 1_450,
+        avgMs: 1_450,
+        slowCount: 1,
+        lastSeenAtMs: 10_000,
+      },
+    ]);
   });
 
   it('reports permanently failed channel worker snapshots as errors', async () => {
@@ -1666,6 +2067,73 @@ describe('buildDaemonStatusResponse', () => {
     });
   });
 
+  it('warns once per workspace about channels its serve.channels did not restore', async () => {
+    const response = await buildDaemonStatusResponse('summary', {
+      ...makeOptions(),
+      getChannelRestoreFailures: () => [
+        {
+          workspaceCwd: '/ws/a',
+          channel: 'feishu',
+          message: 'gateway did not answer',
+        },
+        {
+          workspaceCwd: '/ws/b',
+          channel: 'ghost',
+          message: 'not configured',
+        },
+        {
+          workspaceCwd: '/ws/a',
+          channel: 'dingtalk',
+          message: 'rolled back',
+        },
+      ],
+    });
+
+    expect(
+      response.issues.filter(
+        (issue) => issue.code === 'channel_restore_failed',
+      ),
+    ).toEqual([
+      {
+        code: 'channel_restore_failed',
+        severity: 'warning',
+        message:
+          'serve.channels for workspace /ws/a were not restored: ' +
+          'feishu (gateway did not answer); dingtalk (rolled back).',
+      },
+      {
+        code: 'channel_restore_failed',
+        severity: 'warning',
+        message:
+          'serve.channels for workspace /ws/b were not restored: ghost (not configured).',
+      },
+    ]);
+    expect(response.status).toBe('warning');
+  });
+
+  it('bounds the restore warning by entry count and channel-name length', async () => {
+    const response = await buildDaemonStatusResponse('summary', {
+      ...makeOptions(),
+      getChannelRestoreFailures: () =>
+        Array.from({ length: 70 }, (_, index) => ({
+          workspaceCwd: '/ws/a',
+          channel: `${'c'.repeat(200)}-${index}`,
+          message: 'down',
+        })),
+    });
+
+    const [issue, ...rest] = response.issues.filter(
+      (item) => item.code === 'channel_restore_failed',
+    );
+    expect(rest).toEqual([]);
+    // 64 entries shown, each name capped at 128, and the remainder counted
+    // rather than silently dropped.
+    expect(issue!.message.split('; ')).toHaveLength(65);
+    expect(issue!.message).toContain(`${'c'.repeat(128)} (down)`);
+    expect(issue!.message).not.toContain('c'.repeat(129));
+    expect(issue!.message).toMatch(/; and 6 more\.$/u);
+  });
+
   it('rolls up statuses inside tools, hooks, and extensions', async () => {
     const response = await buildDaemonStatusResponse(
       'full',
@@ -1911,6 +2379,12 @@ describe('buildDaemonStatusResponse', () => {
               pendingPermissionCount: 0,
               hasActivePrompt: true,
               lastEventId: 10,
+              eventRingCount: 2,
+              eventRingBytes: 1024,
+              eventRingEarliestEventId: 9,
+              eventRingEvictedEvents: 8,
+              eventRingEvictedBytes: 4096,
+              availableCommandsSnapshotBytes: 128,
               maxJournalEvents: 10_000,
               maxJournalBytes: 8 * 1024 * 1024,
             },
@@ -1925,6 +2399,11 @@ describe('buildDaemonStatusResponse', () => {
               pendingPermissionCount: 0,
               hasActivePrompt: false,
               lastEventId: 0,
+              eventRingCount: 0,
+              eventRingBytes: 0,
+              eventRingEvictedEvents: 0,
+              eventRingEvictedBytes: 0,
+              availableCommandsSnapshotBytes: 0,
               maxJournalEvents: 10_000,
               maxJournalBytes: 8 * 1024 * 1024,
             },
@@ -1960,6 +2439,12 @@ describe('buildDaemonStatusResponse', () => {
               pendingPermissionCount: 0,
               hasActivePrompt: false,
               lastEventId: 1,
+              eventRingCount: 1,
+              eventRingBytes: 128,
+              eventRingEarliestEventId: 1,
+              eventRingEvictedEvents: 0,
+              eventRingEvictedBytes: 0,
+              availableCommandsSnapshotBytes: 0,
               maxJournalEvents: 10_000,
               maxJournalBytes: 8 * 1024 * 1024,
             },
@@ -1990,6 +2475,12 @@ describe('buildDaemonStatusResponse', () => {
           pendingPermissionCount: 0,
           hasActivePrompt: true,
           lastEventId: 1,
+          eventRingCount: 1,
+          eventRingBytes: 128,
+          eventRingEarliestEventId: 1,
+          eventRingEvictedEvents: 0,
+          eventRingEvictedBytes: 0,
+          availableCommandsSnapshotBytes: 0,
           maxJournalEvents: 10_000,
           maxJournalBytes: 8 * 1024 * 1024,
         },
@@ -2010,6 +2501,12 @@ describe('buildDaemonStatusResponse', () => {
           pendingPermissionCount: 0,
           hasActivePrompt: false,
           lastEventId: 1,
+          eventRingCount: 1,
+          eventRingBytes: 128,
+          eventRingEarliestEventId: 1,
+          eventRingEvictedEvents: 0,
+          eventRingEvictedBytes: 0,
+          availableCommandsSnapshotBytes: 0,
           maxJournalEvents: 10_000,
           maxJournalBytes: 8 * 1024 * 1024,
         },
@@ -2078,6 +2575,12 @@ describe('buildDaemonStatusResponse', () => {
               pendingPermissionCount: 0,
               hasActivePrompt: true,
               lastEventId: 1,
+              eventRingCount: 1,
+              eventRingBytes: 128,
+              eventRingEarliestEventId: 1,
+              eventRingEvictedEvents: 0,
+              eventRingEvictedBytes: 0,
+              availableCommandsSnapshotBytes: 0,
               maxJournalEvents: 10_000,
               maxJournalBytes: 8 * 1024 * 1024,
             },
@@ -2136,172 +2639,70 @@ function makeAcpDiagnostic(
   };
 }
 
-interface MakeOptionsInput {
-  bridgeSnapshot?: BridgeDaemonStatusSnapshot;
-  acpSnapshot?: ReturnType<AcpHttpHandle['registry']['getSnapshot']>;
-  acpAggregate?: AcpHttpSnapshot;
-  rateLimitHits?: Record<RateLimitTier, number>;
-  rateLimitEnabled?: boolean;
-  mcpStatus?: unknown;
-  toolsStatus?: unknown;
-  hooksStatus?: unknown;
-  extensionsStatus?: unknown;
-  channelWorkerSnapshot?: ChannelWorkerSnapshot;
-  perfSnapshot?: {
-    eventLoop: { meanMs: number; p50Ms: number; p99Ms: number; maxMs: number };
-    promptQueueWait: {
-      count: number;
-      meanMs: number;
-      maxMs: number;
-      lastMs: number | null;
-    };
-    pipe: {
-      inbound: { count: number; totalBytes: number; maxBytes: number };
-      outbound: { count: number; totalBytes: number; maxBytes: number };
-    };
-  };
-  activePromptCount?: number;
-  pendingPromptTotal?: number;
-  lastActivityAt?: number | null;
-  totalAdmissionLiveCount?: number;
-  totalAdmissionInFlight?: number;
-  daemonLog?: DaemonLogger;
-}
-
-function makeOptions(input: MakeOptionsInput = {}): BuildDaemonStatusOptions {
-  const registry = new DeviceFlowRegistry({
-    events: { publish: () => {} },
-    resolveProvider: () => undefined,
-    scheduleInterval: () => fakeInterval(),
-    clearScheduledInterval: () => {},
+describe('SSE capacity normalization and effective writer-stall budget', () => {
+  it('derives the SSE cap from the listener headroom', () => {
+    expect(sseMaxConnections(256, undefined)).toBe(204);
+    expect(sseMaxConnections(10, undefined)).toBe(8);
+    expect(sseMaxConnections(1, undefined)).toBe(1);
+    expect(sseMaxConnections(0, undefined)).toBeNull();
+    expect(sseMaxConnections(undefined, undefined)).toBe(204);
   });
-  const bridge = {
-    getDaemonStatusSnapshot: () => input.bridgeSnapshot ?? BASE_BRIDGE_SNAPSHOT,
-    getWorkspaceToolsStatus: async () =>
-      input.toolsStatus ?? okStatus({ tools: [] }),
-    activePromptCount: input.activePromptCount ?? 0,
-    pendingPromptTotal: input.pendingPromptTotal,
-    lastActivityAt: input.lastActivityAt ?? null,
-  } as unknown as AcpSessionBridge;
-  const workspace = {
-    getWorkspaceMcpStatus: async () =>
-      input.mcpStatus ?? okStatus({ servers: [] }),
-    getWorkspaceSkillsStatus: async () => okStatus({ skills: [] }),
-    getWorkspaceProvidersStatus: async () => okStatus({ providers: [] }),
-    getWorkspaceEnvStatus: async () => okStatus({ cells: [] }),
-    getWorkspacePreflightStatus: async () => okStatus({ cells: [] }),
-    getWorkspaceHooksStatus: async () =>
-      input.hooksStatus ?? okStatus({ hooks: [], events: {} }),
-    getWorkspaceExtensionsStatus: async () =>
-      input.extensionsStatus ?? okStatus({ extensions: [] }),
-  } as unknown as DaemonWorkspaceService;
 
-  return {
-    opts: {
-      hostname: '127.0.0.1',
-      port: 4170,
-      mode: 'http-bridge',
-      rateLimit: input.rateLimitEnabled,
-    },
-    boundWorkspace: BASE_WORKSPACE,
-    bridge,
-    workspace,
-    qwenCodeVersion: 'test',
-    daemonLog: input.daemonLog,
-    ...(input.acpSnapshot
-      ? {
-          acpHandle: {
-            registry: { getSnapshot: () => input.acpSnapshot },
-            getSnapshot: () =>
-              input.acpAggregate ?? {
-                connectionCount: input.acpSnapshot!.connectionCount,
-                connectionStreams: input.acpSnapshot!.connectionStreams,
-                sessionStreams: input.acpSnapshot!.sessionStreams,
-                sseStreams: input.acpSnapshot!.sseStreams,
-                wsStreams: input.acpSnapshot!.wsStreams,
-                pendingClientRequests: input.acpSnapshot!.pendingClientRequests,
-                bufferedConnectionFrames:
-                  input.acpSnapshot!.bufferedConnectionFrames,
-                bufferedSessionFrames: input.acpSnapshot!.bufferedSessionFrames,
-                pendingDeliveryFrames: input.acpSnapshot!.pendingDeliveryFrames,
-                preAttach: {
-                  usedFrames: input.acpSnapshot!.preAttachOwnedFrames,
-                  usedBytes: input.acpSnapshot!.preAttachOwnedBytes,
-                  pendingDeliveryFrames:
-                    input.acpSnapshot!.pendingDeliveryFrames,
-                  highWaterFrames: input.acpSnapshot!.preAttachOwnedFrames,
-                  highWaterBytes: input.acpSnapshot!.preAttachOwnedBytes,
-                  guardFailures: input.acpSnapshot!.preAttachGuardFailures,
-                },
-                mounts: [
-                  {
-                    workspaceId: null,
-                    primary: true,
-                    connectionCount: input.acpSnapshot!.connectionCount,
-                    wsStreams: input.acpSnapshot!.wsStreams,
-                    preAttachGuardFailures:
-                      input.acpSnapshot!.preAttachGuardFailures,
-                  },
-                ],
-                connections: [],
-              },
-          } as unknown as AcpHttpHandle,
-        }
-      : {}),
-    ...(input.rateLimitHits
-      ? { rateLimiter: makeRateLimiter(input.rateLimitHits) }
-      : {}),
-    getRestSseActive: () => 0,
-    features: ['health', 'daemon_status'],
-    protocolVersions: { current: 'v1', supported: ['v1'] },
-    supportedDeviceFlowProviders: ['qwen-oauth'],
-    deviceFlowRegistry: registry,
-    sessionShellCommandEnabled: false,
-    ...(input.channelWorkerSnapshot
-      ? { getChannelWorkerSnapshot: () => input.channelWorkerSnapshot! }
-      : {}),
-    ...(input.perfSnapshot
-      ? { getPerfSnapshot: () => input.perfSnapshot! }
-      : {}),
-    ...(input.totalAdmissionInFlight === undefined
-      ? {}
-      : {
-          getTotalSessionAdmissionSnapshot: () => ({
-            liveCount:
-              input.totalAdmissionLiveCount ??
-              (input.bridgeSnapshot ?? BASE_BRIDGE_SNAPSHOT).sessionCount,
-            inFlight: input.totalAdmissionInFlight!,
-          }),
-        }),
-  };
-}
+  it('normalizes explicit caps: floor at one stream, clamp to headroom', () => {
+    // Fractional values must not collapse to 0 (the enforcement site
+    // treats 0 as unlimited while status would publish a third state).
+    expect(sseMaxConnections(256, 0.8)).toBe(1);
+    expect(sseMaxConnections(10, 0.8)).toBe(1);
+    // An explicit cap above the listener budget cannot erase the
+    // reserved short-request headroom.
+    expect(sseMaxConnections(256, 500)).toBe(204);
+    expect(sseMaxConnections(256, 5)).toBe(5);
+    // 0 / Infinity keep meaning unlimited, even with the listener cap
+    // disabled — an explicit cap still applies in that case.
+    expect(sseMaxConnections(256, 0)).toBeNull();
+    expect(sseMaxConnections(256, Infinity)).toBeNull();
+    expect(sseMaxConnections(0, 100)).toBe(100);
+    expect(sseMaxConnections(256, -3)).toBeNull();
+    expect(sseMaxConnections(256, Number.NaN)).toBeNull();
+  });
 
-function okStatus(extra: Record<string, unknown>): Record<string, unknown> {
-  return {
-    v: 1,
-    workspaceCwd: BASE_WORKSPACE,
-    initialized: true,
-    ...extra,
-  };
-}
+  it('reports the effective writer-stall budget, not the raw flag', async () => {
+    // The reaper is default-on: an unset flag must report the 60s
+    // default, not null (which would read as "no writer eviction").
+    const unset = await buildDaemonStatusResponse('summary', makeOptions({}));
+    expect(unset.limits.writerIdleTimeoutMs).toBe(60_000);
+    const explicit = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ writerIdleTimeoutMs: 30_000 }),
+    );
+    expect(explicit.limits.writerIdleTimeoutMs).toBe(30_000);
+    const disabled = await buildDaemonStatusResponse(
+      'summary',
+      makeOptions({ writerIdleTimeoutMs: 0 }),
+    );
+    expect(disabled.limits.writerIdleTimeoutMs).toBeNull();
+  });
+});
 
-function makeRateLimiter(
-  hits: Record<RateLimitTier, number>,
-): RateLimiterInstance {
-  const middleware: RequestHandler = (_req, _res, next) => next();
-  return {
-    middleware,
-    checkRate: () => true,
-    reset: () => {},
-    setDraining: () => {},
-    dispose: () => {},
-    getHitCounts: () => hits,
-  };
-}
-
-function fakeInterval(): ReturnType<typeof setInterval> {
-  return {
-    ref: () => {},
-    unref: () => {},
-  } as unknown as ReturnType<typeof setInterval>;
-}
+describe('daemon cleanup status projection', () => {
+  it('exposes runtime.cleanup and never a second disk field', async () => {
+    const cleanupSnapshot = {
+      enabled: true,
+      running: false,
+      intervalMs: 6 * 60 * 60 * 1000,
+      lastRun: null,
+    };
+    const response = await buildDaemonStatusResponse('summary', {
+      ...makeOptions(),
+      getCleanupSnapshot: () => cleanupSnapshot,
+    });
+    expect(response.runtime.cleanup).toEqual(cleanupSnapshot);
+    // The shipped disk-space monitor is the single disk surface; this change
+    // must not reintroduce a parallel runtime.disk field. The companion
+    // daemon_disk_pressure issue guard lives in the disk-space projection
+    // test, where the disk branch actually runs and the guard can fail.
+    expect(
+      (response.runtime as unknown as Record<string, unknown>)['disk'],
+    ).toBeUndefined();
+  });
+});

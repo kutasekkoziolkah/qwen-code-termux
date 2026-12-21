@@ -3,6 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nProvider } from '../../i18n';
+import {
+  ThemeProvider,
+  WebShellThemeId,
+  type WebShellTheme,
+} from '../../themeContext';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -12,34 +17,47 @@ if (!Element.prototype.scrollIntoView) {
 
 // A STABLE client object: the dialog's fetch effect depends on `client`, so a
 // fresh object per render (as a naive mock returns) would re-fire it in a loop.
-const { workspaceGitDiff, workspaceGitDiffFile, workspaceClient, shikiState } =
-  vi.hoisted(() => {
-    const workspaceGitDiff = vi.fn();
-    const workspaceGitDiffFile = vi.fn();
-    const workspaceClient = {
-      workspaceByCwd: () => ({ workspaceGitDiff, workspaceGitDiffFile }),
-    };
-    // Per-test switch for the highlighter path: `resolvedLang` steers whether
-    // buildRows even asks for a highlighter ('text' skips it), `highlighter`
-    // (when set) makes getCodeHighlighter resolve instead of reject.
-    const shikiState = {
-      resolvedLang: 'text',
-      highlighter: null as {
-        codeToTokens: (
-          code: string,
-          opts: { lang: string; theme: string },
-        ) => { tokens: Array<Array<{ content: string; color?: string }>> };
-      } | null,
-    };
-    return {
-      workspaceGitDiff,
-      workspaceGitDiffFile,
-      workspaceClient,
-      shikiState,
-    };
-  });
+const {
+  workspaceGitDiff,
+  workspaceGitDiffFile,
+  workspaceClient,
+  shikiState,
+  syntaxColorReplacements,
+} = vi.hoisted(() => {
+  const workspaceGitDiff = vi.fn();
+  const workspaceGitDiffFile = vi.fn();
+  const workspaceClient = {
+    workspaceByCwd: () => ({ workspaceGitDiff, workspaceGitDiffFile }),
+  };
+  const syntaxColorReplacements = {
+    'github-light-default': { '#cf222e': '#6545a5' },
+  };
+  // Per-test switch for the highlighter path: `resolvedLang` steers whether
+  // buildRows even asks for a highlighter ('text' skips it), `highlighter`
+  // (when set) makes getCodeHighlighter resolve instead of reject.
+  const shikiState = {
+    resolvedLang: 'text',
+    highlighter: null as {
+      codeToTokens: (
+        code: string,
+        opts: {
+          lang: string;
+          theme: string;
+          colorReplacements?: typeof syntaxColorReplacements;
+        },
+      ) => { tokens: Array<Array<{ content: string; color?: string }>> };
+    } | null,
+  };
+  return {
+    workspaceGitDiff,
+    workspaceGitDiffFile,
+    workspaceClient,
+    shikiState,
+    syntaxColorReplacements,
+  };
+});
 
-vi.mock('@qwen-code/webui/daemon-react-sdk', () => ({
+vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspace: () => ({ client: workspaceClient }),
 }));
 
@@ -47,6 +65,7 @@ vi.mock('@qwen-code/webui/daemon-react-sdk', () => ({
 // so buildRows takes the plain-text path. A test can install a fake
 // highlighter via `shikiState` to exercise the token-interleaving success path.
 vi.mock('../messages/codeHighlighter', () => ({
+  SYNTAX_COLOR_REPLACEMENTS: syntaxColorReplacements,
   getCodeHighlighter: vi.fn(() =>
     shikiState.highlighter
       ? Promise.resolve(shikiState.highlighter)
@@ -72,13 +91,19 @@ const { GitDiffDialog, GitDiffContent } = await import('./GitDiffDialog');
 let container: HTMLDivElement;
 let root: Root;
 
-function mount(workspaceCwd = '/repo', strict = false) {
+function mount(
+  workspaceCwd = '/repo',
+  strict = false,
+  theme: WebShellTheme = WebShellThemeId.Dark,
+) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   const dialog = (
     <I18nProvider language="en">
-      <GitDiffDialog workspaceCwd={workspaceCwd} onClose={vi.fn()} />
+      <ThemeProvider value={theme}>
+        <GitDiffDialog workspaceCwd={workspaceCwd} onClose={vi.fn()} />
+      </ThemeProvider>
     </I18nProvider>
   );
   act(() => {
@@ -183,6 +208,7 @@ describe('GitDiffDialog', () => {
       'src/a.ts',
       undefined,
       undefined,
+      undefined,
     );
     // Plain-text fallback: the line bodies render without the +/- prefix
     // (the marker is a separate column).
@@ -277,6 +303,7 @@ describe('GitDiffDialog', () => {
       'src/new.ts',
       'src/old.ts',
       undefined,
+      undefined,
     );
   });
 
@@ -353,6 +380,7 @@ describe('GitDiffDialog', () => {
 
     expect(workspaceGitDiffFile).toHaveBeenCalledWith(
       'src/a.ts',
+      undefined,
       undefined,
       undefined,
     );
@@ -473,6 +501,84 @@ describe('GitDiffDialog', () => {
     expect(texts).toContain('const a = 2');
   });
 
+  it('passes the graphite syntax replacements to light diff tokenization only', async () => {
+    shikiState.resolvedLang = 'ts';
+    const tokenCalls: Array<{
+      theme: string;
+      colorReplacements?: typeof syntaxColorReplacements;
+    }> = [];
+    shikiState.highlighter = {
+      codeToTokens: (
+        _code: string,
+        opts: {
+          theme: string;
+          colorReplacements?: typeof syntaxColorReplacements;
+        },
+      ) => {
+        tokenCalls.push({
+          theme: opts.theme,
+          colorReplacements: opts.colorReplacements,
+        });
+        return { tokens: [[{ content: 'x', color: '#ff0000' }]] };
+      },
+    };
+    workspaceGitDiff.mockResolvedValue(diffPayload());
+    workspaceGitDiffFile.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      path: 'src/a.ts',
+      available: true,
+      hunks: [
+        {
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 1,
+          lines: ['-const a = 1', '+const a = 2'],
+        },
+      ],
+    });
+
+    mount('/repo', false, WebShellThemeId.Light);
+    await flush();
+    const header = document.body.querySelector(
+      'button[aria-expanded="false"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      header.click();
+    });
+    await flush();
+    expect(tokenCalls.length).toBeGreaterThan(0);
+    expect(
+      tokenCalls.every(
+        (call) =>
+          call.theme === 'github-light-default' &&
+          call.colorReplacements === syntaxColorReplacements,
+      ),
+    ).toBe(true);
+
+    act(() => root.unmount());
+    container.remove();
+    tokenCalls.length = 0;
+    mount('/repo', false, WebShellThemeId.Dark);
+    await flush();
+    const darkHeader = document.body.querySelector(
+      'button[aria-expanded="false"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      darkHeader.click();
+    });
+    await flush();
+    expect(tokenCalls.length).toBeGreaterThan(0);
+    expect(
+      tokenCalls.every(
+        (call) =>
+          call.theme === 'github-dark-default' &&
+          !call.colorReplacements?.['github-dark-default'],
+      ),
+    ).toBe(true);
+  });
+
   it('forwards gitCwd to the diff list and file SDK calls', async () => {
     workspaceGitDiff.mockResolvedValue(
       diffPayload({
@@ -511,13 +617,20 @@ describe('GitDiffDialog', () => {
     act(() => {
       root.render(
         <I18nProvider language="en">
-          <GitDiffContent workspaceCwd="/repo" gitCwd="/worktrees/wt" />
+          <GitDiffContent
+            workspaceCwd="/repo"
+            gitCwd="/worktrees/wt"
+            gitSessionId="session-worktree"
+          />
         </I18nProvider>,
       );
     });
     await flush();
 
-    expect(workspaceGitDiff).toHaveBeenCalledWith('/worktrees/wt');
+    expect(workspaceGitDiff).toHaveBeenCalledWith(
+      '/worktrees/wt',
+      'session-worktree',
+    );
 
     const header = document.body.querySelector(
       'button[aria-expanded="false"]',
@@ -532,6 +645,7 @@ describe('GitDiffDialog', () => {
       'src/a.ts',
       undefined,
       '/worktrees/wt',
+      'session-worktree',
     );
   });
 });

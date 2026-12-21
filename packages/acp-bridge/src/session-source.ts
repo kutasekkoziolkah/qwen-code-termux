@@ -16,6 +16,43 @@ export function isReservedStandaloneSessionSourceType(
   return sourceType === STANDALONE_SESSION_SOURCE_TYPE;
 }
 
+/**
+ * Creator attribution of the fresh child session a per-run scheduled task
+ * dispatches each fire into. The child keeps the `default` source type so it
+ * lists alongside ordinary conversations (a task's bound controller session is
+ * `scheduled_task`, which the default session list filters out); the id prefix
+ * is what marks it as a task run. The web-shell sidebar mirrors the prefix
+ * literally — it cannot import this package.
+ */
+export const SCHEDULED_TASK_RUN_SOURCE_TYPE = 'default';
+export const SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX = 'scheduled_task_run:';
+
+export function isScheduledTaskRunSource(
+  source: SessionSourceMetadata,
+): boolean {
+  return (
+    source.sourceType === SCHEDULED_TASK_RUN_SOURCE_TYPE &&
+    source.sourceId?.startsWith(SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX) === true
+  );
+}
+
+/**
+ * Creator attribution the daemon gives a fresh workspace sub-session: made by
+ * a session's `create_sub_session` tool, or sent there by a person. Apart from
+ * attribution these children behave like sessions with no source, so lists
+ * under `default` and the lineage rules treat both values as absent. The
+ * web-shell mirrors them literally — it cannot import this package.
+ */
+export const SUB_SESSION_SOURCE_TYPE = 'sub_session';
+export const WORKSPACE_SEND_SOURCE_TYPE = 'workspace_send';
+
+export function isWorkspaceSubSessionSourceType(sourceType: unknown): boolean {
+  return (
+    sourceType === SUB_SESSION_SOURCE_TYPE ||
+    sourceType === WORKSPACE_SEND_SOURCE_TYPE
+  );
+}
+
 export function parseSessionSource(
   sourceType: unknown,
   sourceId: unknown,

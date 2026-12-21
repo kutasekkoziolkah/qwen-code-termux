@@ -1,3 +1,8 @@
+import {
+  useDaemonAvailability,
+  useDaemonAvailabilityController,
+} from '../daemon/availability-context.js';
+import { isDaemonUnavailableError } from '../daemon/availability.js';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   DaemonHttpError,
@@ -10,18 +15,27 @@ import {
   useConnection,
   useTranscriptBlocks,
   useWorkspace,
-} from '@qwen-code/webui/daemon-react-sdk';
-import { transcriptBlocksToDaemonMessages } from '../adapters/transcriptToMessages';
+} from '@qwen-code/web-shell/daemon-react-sdk';
+import {
+  transcriptBlocksToLocalizedMessages,
+  type Translator,
+} from '../adapters/localizedMessages';
 import type { Message } from '../adapters/types';
 import {
   isActiveToolStatus,
   isBackgroundSubAgentToolCall,
+  isTerminalBackgroundAgentStatus,
+  projectTerminalBackgroundAgentTool,
 } from '../adapters/toolClassification';
+import { publishBackgroundAgentResolutions } from './background-agent-resolutions.js';
 
-type Translator = (
-  key: string,
-  vars?: Record<string, string | number>,
-) => string;
+// Re-exported for existing callers. The projection itself lives in a leaf module
+// so the read-only transcript entry does not pull this file's daemon imports —
+// see adapters/localizedMessages.ts.
+export {
+  transcriptBlocksToLocalizedMessages,
+  type Translator,
+} from '../adapters/localizedMessages';
 
 const BACKGROUND_AGENT_RECONCILIATION_RETRY_BASE_MS = 3_000;
 const BACKGROUND_AGENT_RECONCILIATION_RETRY_MAX_MS = 60_000;
@@ -64,21 +78,108 @@ interface ReconciliationRound {
   succeeded: ReadonlyArray<string>;
 }
 
-export function transcriptBlocksToLocalizedMessages(
-  blocks: readonly DaemonTranscriptBlock[],
-  t: Translator,
-): Message[] {
-  return transcriptBlocksToDaemonMessages(blocks, {
-    labels: {
-      promptCancelled: t('request.cancelled'),
-      branchSuccess: (name) => t('branch.success', { name }),
-      modelStreamInterrupted: t('error.modelStreamInterrupted'),
-      loopDetected: t('error.loopDetected'),
-    },
-  });
+const MAX_PROJECTION_COMPARE_DEPTH = 8;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
-function reuseUnchangedProjectedPrefix(
+function areProjectedValuesEqual(
+  left: unknown,
+  right: unknown,
+  depth = 0,
+): boolean {
+  if (Object.is(left, right)) return true;
+  if (depth >= MAX_PROJECTION_COMPARE_DEPTH) return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!areProjectedValuesEqual(left[index], right[index], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!isPlainObject(left) || !isPlainObject(right)) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (
+      !Object.prototype.hasOwnProperty.call(right, key) ||
+      !areProjectedValuesEqual(left[key], right[key], depth + 1)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getBlockMetaRecord(
+  block: DaemonTranscriptBlock,
+): Record<string, unknown> | undefined {
+  const meta = (block as { meta?: unknown }).meta;
+  return isPlainObject(meta) ? meta : undefined;
+}
+
+function hasBlockBackgroundTurn(block: DaemonTranscriptBlock): boolean {
+  if ((block as { backgroundTurn?: unknown }).backgroundTurn !== undefined) {
+    return true;
+  }
+  return getBlockMetaRecord(block)?.['backgroundTurn'] !== undefined;
+}
+
+function isStandaloneAppendableUserBlock(
+  block: DaemonTranscriptBlock,
+): boolean {
+  if (block.kind !== 'user') return false;
+  if (hasBlockBackgroundTurn(block)) return false;
+  const source = getBlockMetaRecord(block)?.['source'];
+  return (
+    source !== 'background_task_completed' &&
+    source !== 'background_notification' &&
+    source !== 'background_notification_turn_started'
+  );
+}
+
+export function projectAppendedTailMessages(
+  previous: MessageProjection | undefined,
+  blocks: readonly DaemonTranscriptBlock[],
+  t: Translator,
+): Message[] | undefined {
+  if (!previous || previous.t !== t) return undefined;
+  const previousLength = previous.blocks.length;
+  if (previousLength === 0 || blocks.length <= previousLength) {
+    return undefined;
+  }
+  const appendedBlocks = blocks.slice(previousLength);
+  let hasAppendedPromptId = false;
+  const appendedIds = new Set<string>();
+  for (const block of appendedBlocks) {
+    if (!isStandaloneAppendableUserBlock(block)) return undefined;
+    if (appendedIds.has(block.id)) return undefined;
+    appendedIds.add(block.id);
+    if (block.promptId !== undefined) hasAppendedPromptId = true;
+  }
+  for (let index = 0; index < previousLength; index += 1) {
+    const previousBlock = previous.blocks[index];
+    if (previousBlock !== blocks[index]) return undefined;
+    if (appendedIds.has(previousBlock.id)) return undefined;
+    if (hasAppendedPromptId && hasBlockBackgroundTurn(previousBlock)) {
+      return undefined;
+    }
+  }
+  const appendedMessages = transcriptBlocksToLocalizedMessages(
+    appendedBlocks,
+    t,
+  );
+  if (appendedMessages.length === 0) return previous.messages;
+  return [...previous.messages, ...appendedMessages];
+}
+
+export function reuseUnchangedProjectedPrefix(
   previous: MessageProjection | undefined,
   blocks: readonly DaemonTranscriptBlock[],
   messages: Message[],
@@ -87,62 +188,45 @@ function reuseUnchangedProjectedPrefix(
   if (
     !previous ||
     previous.t !== t ||
-    previous.blocks.length !== blocks.length ||
-    previous.messages.length !== messages.length ||
-    messages.length === 0 ||
-    blocks.length === 0
+    previous.messages.length === 0 ||
+    messages.length === 0
   ) {
     return messages;
   }
-  for (let i = 0; i < blocks.length - 1; i += 1) {
-    if (previous.blocks[i] !== blocks[i]) return messages;
-  }
-  const before = previous.blocks[blocks.length - 1];
-  const after = blocks[blocks.length - 1];
-  if (
-    (before.kind !== 'assistant' && before.kind !== 'thought') ||
-    after.kind !== before.kind ||
-    before.id !== after.id ||
-    before.streaming !== true ||
-    after.streaming !== true ||
-    before.parentToolCallId !== undefined ||
-    after.parentToolCallId !== undefined ||
-    before.meta !== after.meta ||
-    before.usage !== after.usage ||
-    before.branchRecordId !== after.branchRecordId ||
-    before.clientReceivedAt !== after.clientReceivedAt ||
-    typeof before.text !== 'string' ||
-    typeof after.text !== 'string' ||
-    !after.text.startsWith(before.text) ||
-    after.text.includes(INSIGHT_CONTENT_MARKER)
+  let commonBlockPrefix = 0;
+  const minBlocks = Math.min(previous.blocks.length, blocks.length);
+  while (
+    commonBlockPrefix < minBlocks &&
+    previous.blocks[commonBlockPrefix] === blocks[commonBlockPrefix]
   ) {
-    return messages;
+    commonBlockPrefix += 1;
   }
-  for (let i = 0; i < messages.length - 1; i += 1) {
-    const previousMessage = previous.messages[i];
-    const message = messages[i];
+  if (commonBlockPrefix === 0) return messages;
+  const maxComparable = Math.min(previous.messages.length, messages.length);
+  let reusedAny = false;
+  const stabilized = messages.slice();
+  for (let index = 0; index < maxComparable; index += 1) {
+    const previousMessage = previous.messages[index];
+    const nextMessage = messages[index];
     if (
-      previousMessage.id !== message.id ||
-      previousMessage.role !== message.role
+      previousMessage.id !== nextMessage.id ||
+      previousMessage.role !== nextMessage.role
     ) {
-      return messages;
+      break;
+    }
+    if (areProjectedValuesEqual(previousMessage, nextMessage)) {
+      stabilized[index] = previousMessage;
+      reusedAny = true;
     }
   }
-  const previousTail = previous.messages[previous.messages.length - 1];
-  const tail = messages[messages.length - 1];
+  if (!reusedAny) return messages;
   if (
-    previousTail.id !== tail.id ||
-    previousTail.role !== tail.role ||
-    (tail.role !== 'assistant' && tail.role !== 'thinking') ||
-    tail.isStreaming !== true
+    stabilized.length === previous.messages.length &&
+    stabilized.every((message, index) => message === previous.messages[index])
   ) {
-    return messages;
+    return previous.messages;
   }
-  const result = messages.slice();
-  for (let i = 0; i < result.length - 1; i += 1) {
-    result[i] = previous.messages[i];
-  }
-  return result;
+  return stabilized;
 }
 
 export function projectStreamingTailMessages(
@@ -161,6 +245,21 @@ export function projectStreamingTailMessages(
     return undefined;
   }
 
+  let blockIndex = blocks.length - 1;
+  let messageIndex = previous.messages.length - 1;
+  for (; blockIndex > 0 && messageIndex > 0; blockIndex--, messageIndex--) {
+    const block = blocks[blockIndex];
+    if (block.kind !== 'status' || block.source !== 'mod_log') break;
+    const message = previous.messages[messageIndex];
+    if (
+      previous.blocks[blockIndex] !== block ||
+      message.id !== block.id ||
+      message.role !== 'system' ||
+      message.source !== 'mod_log'
+    )
+      return undefined;
+  }
+
   const previousSummary = previous.blockChangeSummary;
   let summaryProvesTailAppend = false;
   if (previousSummary && blockChangeSummary) {
@@ -174,14 +273,14 @@ export function projectStreamingTailMessages(
     }
     summaryProvesTailAppend = true;
   } else {
-    for (let i = 0; i < blocks.length - 1; i += 1) {
+    for (let i = 0; i < blockIndex; i += 1) {
       if (previous.blocks[i] !== blocks[i]) return undefined;
     }
   }
 
-  const before = previous.blocks[blocks.length - 1];
-  const after = blocks[blocks.length - 1];
-  const previousTail = previous.messages[previous.messages.length - 1];
+  const before = previous.blocks[blockIndex];
+  const after = blocks[blockIndex];
+  const previousTail = previous.messages[messageIndex];
   if (
     (before.kind !== 'assistant' && before.kind !== 'thought') ||
     after.kind !== before.kind ||
@@ -229,14 +328,16 @@ export function projectStreamingTailMessages(
   if (
     (previousTail.role !== 'assistant' && previousTail.role !== 'thinking') ||
     previousTail.isStreaming !== true ||
-    (after.kind === 'assistant') !== (previousTail.role === 'assistant')
+    (after.kind === 'assistant') !== (previousTail.role === 'assistant') ||
+    (previousTail.role === 'assistant' &&
+      previousTail.parentToolCallId !== undefined)
   ) {
     return undefined;
   }
 
   const messages = previous.messages.slice();
   const appendedText = after.text.slice(before.text.length);
-  messages[messages.length - 1] = {
+  messages[messageIndex] = {
     ...previousTail,
     content: previousTail.content + appendedText,
     isStreaming: true,
@@ -245,15 +346,6 @@ export function projectStreamingTailMessages(
       : {}),
   };
   return messages;
-}
-
-function isTerminalBackgroundAgentStatus(status: string): boolean {
-  return (
-    status === 'completed' ||
-    status === 'failed' ||
-    status === 'cancelled' ||
-    status === 'canceled'
-  );
 }
 
 function getRecord(value: unknown): Record<string, unknown> | undefined {
@@ -361,30 +453,18 @@ export function reconcileBackgroundAgentResolutions(
       ) {
         return tool;
       }
+      const endTime =
+        tool.startTime !== undefined
+          ? tool.startTime + (resolution.durationMs ?? 0)
+          : undefined;
+      const reconciledTool = projectTerminalBackgroundAgentTool(
+        tool,
+        resolution.status,
+        endTime,
+      );
+      if (reconciledTool === tool) return tool;
       toolsChanged = true;
-      const cancelled =
-        resolution.status === 'cancelled' || resolution.status === 'canceled';
-      const status: typeof tool.status =
-        resolution.status === 'failed' ? 'failed' : 'completed';
-      return {
-        ...tool,
-        status,
-        ...(tool.startTime !== undefined
-          ? { endTime: tool.startTime + (resolution.durationMs ?? 0) }
-          : {}),
-        ...(cancelled
-          ? {
-              rawOutput: {
-                ...(typeof tool.rawOutput === 'object' &&
-                tool.rawOutput !== null &&
-                !Array.isArray(tool.rawOutput)
-                  ? tool.rawOutput
-                  : {}),
-                status: 'cancelled',
-              },
-            }
-          : {}),
-      };
+      return reconciledTool;
     });
     if (!toolsChanged) return message;
     changed = true;
@@ -400,6 +480,8 @@ export function useMessagesFromBlocks(
 ): Message[] {
   const workspace = useWorkspace();
   const connection = useConnection();
+  const available = useDaemonAvailability() === 'available';
+  const availability = useDaemonAvailabilityController();
   const [resolutionSnapshot, setResolutionSnapshot] = useState<{
     sessionId: string;
     resolutions: ReadonlyMap<string, BackgroundAgentResolution>;
@@ -409,30 +491,21 @@ export function useMessagesFromBlocks(
   );
   const projection = useMemo(() => {
     const previous = previousProjectionRef.current;
-    const streamingTailMessages = projectStreamingTailMessages(
-      previous,
-      blocks,
-      t,
-      blockChangeSummary,
-    );
+    const fastTailMessages =
+      projectStreamingTailMessages(previous, blocks, t, blockChangeSummary) ??
+      projectAppendedTailMessages(previous, blocks, t);
     return {
       previous,
-      reusedStreamingTail: streamingTailMessages !== undefined,
+      reusedTailProjection: fastTailMessages !== undefined,
       messages:
-        streamingTailMessages ??
-        reuseUnchangedProjectedPrefix(
-          previous?.resolutions === undefined ? previous : undefined,
-          blocks,
-          transcriptBlocksToLocalizedMessages(blocks, t),
-          t,
-        ),
+        fastTailMessages ?? transcriptBlocksToLocalizedMessages(blocks, t),
     };
   }, [blockChangeSummary, blocks, t]);
   const messages = projection.messages;
   const reconciledMessages = useMemo(() => {
     const previous = projection.previous;
     if (
-      projection.reusedStreamingTail &&
+      projection.reusedTailProjection &&
       previous !== undefined &&
       previous.connectionSessionId === connection.sessionId &&
       previous.resolutionSessionId === resolutionSnapshot?.sessionId &&
@@ -440,17 +513,30 @@ export function useMessagesFromBlocks(
     ) {
       return messages;
     }
-    if (
+    const reconciled =
       !resolutionSnapshot ||
       resolutionSnapshot.sessionId !== connection.sessionId
-    ) {
-      return messages;
-    }
-    return reconcileBackgroundAgentResolutions(
-      messages,
-      resolutionSnapshot.resolutions,
+        ? messages
+        : reconcileBackgroundAgentResolutions(
+            messages,
+            resolutionSnapshot.resolutions,
+          );
+    return reuseUnchangedProjectedPrefix(
+      previous?.connectionSessionId === connection.sessionId
+        ? previous
+        : undefined,
+      blocks,
+      reconciled,
+      t,
     );
-  }, [connection.sessionId, messages, projection, resolutionSnapshot]);
+  }, [
+    blocks,
+    connection.sessionId,
+    messages,
+    projection,
+    resolutionSnapshot,
+    t,
+  ]);
   useLayoutEffect(() => {
     previousProjectionRef.current = {
       blocks,
@@ -469,6 +555,16 @@ export function useMessagesFromBlocks(
     resolutionSnapshot,
     t,
   ]);
+  // Root surfaces read the transcript through a sparse summary that does not
+  // mount this probe, so share the overlay with them; without it a probe-resolved
+  // agent keeps the root's task-activity flag set for the session lifetime.
+  useEffect(() => {
+    if (!resolutionSnapshot) return;
+    publishBackgroundAgentResolutions(
+      resolutionSnapshot.sessionId,
+      resolutionSnapshot.resolutions,
+    );
+  }, [resolutionSnapshot]);
   const reconciliationKeysRef = useRef<
     | {
         source?: object;
@@ -568,6 +664,13 @@ export function useMessagesFromBlocks(
       };
     }
     const sessionId = connection.sessionId;
+    if (
+      !available ||
+      (availability && availability.getSnapshot() !== 'available')
+    ) {
+      reconciliationRequestRef.current = undefined;
+      return;
+    }
     if (
       !sessionId ||
       connection.status !== 'connected' ||
@@ -679,6 +782,15 @@ export function useMessagesFromBlocks(
     request
       .then(({ resolutions, errors, notFounds, succeeded }) => {
         if (!active) return;
+        if (
+          (availability && availability.getSnapshot() !== 'available') ||
+          errors.some((entry) => isDaemonUnavailableError(entry.error))
+        ) {
+          if (reconciliationRequestRef.current?.request === request) {
+            reconciliationRequestRef.current = undefined;
+          }
+          return;
+        }
         round.processed = true;
         // Grace-miss accounting lives in the active handler, not the per-call
         // closure: a superseded round's late 404 must not consume grace that
@@ -810,6 +922,8 @@ export function useMessagesFromBlocks(
       clearTimeout(retryTimer);
     };
   }, [
+    availability,
+    available,
     backgroundAgentNotificationKey,
     connection.catchingUp,
     connection.loadingTranscript,

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { runWithCodeModeFields } from '../code-mode/tool-call-runtime.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -11,10 +12,11 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TeamCreateTool } from './team-create.js';
 
-vi.mock('../config/storage.js', () => {
+vi.mock('../config/storage.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/storage.js')>();
   let mockDir = '/tmp/test';
   return {
-    QWEN_DIR: '.qwen',
+    ...actual,
     Storage: {
       getGlobalQwenDir: () => mockDir,
     },
@@ -32,8 +34,10 @@ let tmpDir: string;
 function makeConfig(overrides?: {
   arenaManager?: unknown;
   teamManager?: unknown;
+  agentExecutionBackend?: 'container';
 }) {
   return {
+    getAgentExecutionBackend: () => overrides?.agentExecutionBackend,
     getArenaManager: () => overrides?.arenaManager ?? null,
     getTeamManager: () => overrides?.teamManager ?? null,
     getSubagentManager: () => null,
@@ -86,8 +90,11 @@ describe('TeamCreateTool', () => {
   it('creates a team and sets manager on config', async () => {
     const config = makeConfig();
     const tool = new TeamCreateTool(config);
-    const invocation = tool.build({ team_name: 'my-team' });
-    const result = await invocation.execute(new AbortController().signal);
+    const invocation = tool.build({ team_name: 'My Team' });
+    const result = await runWithCodeModeFields(() =>
+      invocation.execute(new AbortController().signal),
+    );
+    expect(result.codeModeData).toEqual({ fields: { team_name: 'my-team' } });
 
     expect(result.error).toBeUndefined();
     expect(result.llmContent).toContain('my-team');
@@ -106,6 +113,57 @@ describe('TeamCreateTool', () => {
     expect(result.error).toBeUndefined();
     expect(result.llmContent).toContain('A dev team');
   });
+
+  it.each(['empty', 'orphan', 'stale'])(
+    'refuses required-container teams without changing %s state',
+    async (state) => {
+      const teamDir = path.join(tmpDir, 'teams', 'protected-team');
+      const files = new Map<string, string>();
+      if (state !== 'empty') {
+        files.set(
+          path.join(tmpDir, 'tasks', 'protected-team', '1.json'),
+          JSON.stringify({ id: '1', subject: 'Existing task' }),
+        );
+        files.set(
+          path.join(teamDir, 'inboxes', 'leader.json'),
+          JSON.stringify([{ text: 'Existing message' }]),
+        );
+      }
+      if (state === 'stale') {
+        const child = spawnSync(process.execPath, ['-e', '']);
+        files.set(
+          path.join(teamDir, 'config.json'),
+          JSON.stringify({
+            name: 'protected-team',
+            leadPid: child.pid,
+            members: [],
+          }),
+        );
+      }
+      for (const [file, content] of files) {
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, content);
+      }
+      const before = (await fs.readdir(tmpDir, { recursive: true })).sort();
+      const config = makeConfig({ agentExecutionBackend: 'container' });
+      const result = await new TeamCreateTool(config)
+        .build({ team_name: 'protected-team' })
+        .execute(new AbortController().signal);
+
+      expect(result.error?.message).toContain(
+        'Container execution is required',
+      );
+      expect(result.llmContent).not.toContain('created');
+      expect(config.setTeamManager).not.toHaveBeenCalled();
+      expect(config.setTeamContext).not.toHaveBeenCalled();
+      expect((await fs.readdir(tmpDir, { recursive: true })).sort()).toEqual(
+        before,
+      );
+      for (const [file, content] of files) {
+        expect(await fs.readFile(file, 'utf-8')).toBe(content);
+      }
+    },
+  );
 
   it('returns error for empty team name', async () => {
     const tool = new TeamCreateTool(makeConfig());

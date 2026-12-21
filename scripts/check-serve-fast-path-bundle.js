@@ -46,6 +46,21 @@ const ACP_RUNTIME_ROOT = {
   ],
 };
 
+// Shared by every list below that forbids these modules: a stale suffix would
+// match nothing and let the guard pass a closure it no longer checks.
+const GEMINI_RUNTIME_INPUT = {
+  label: 'Gemini runtime',
+  suffixes: ['packages/cli/src/llm.tsx', 'packages/cli/dist/src/llm.js'],
+};
+
+const ACP_STARTUP_PROFILER_INPUT = {
+  label: 'ACP startup profiler',
+  suffixes: [
+    'packages/cli/src/utils/acp-startup-profiler.ts',
+    'packages/cli/dist/src/utils/acp-startup-profiler.js',
+  ],
+};
+
 // The telemetry protocol split (issue #7264) keeps the OTLP exporter chains
 // behind dynamic import()s inside sdk-impl.ts itself. Its static closure may
 // keep NodeSDK and the instrumentations, but must not reach the gRPC cluster
@@ -61,26 +76,15 @@ const SDK_IMPL_ROOT = {
 
 const FORBIDDEN_SOURCE_INPUTS = [
   {
-    label: 'Gemini runtime',
+    label: 'SDK daemon root barrel',
     suffixes: [
-      'packages/cli/src/gemini.tsx',
-      'packages/cli/dist/src/gemini.js',
+      'packages/sdk-typescript/src/daemon/index.ts',
+      'packages/sdk-typescript/dist/daemon/index.js',
     ],
   },
-  {
-    label: 'ACP agent runtime',
-    suffixes: [
-      'packages/cli/src/acp-integration/acpAgent.ts',
-      'packages/cli/dist/src/acp-integration/acpAgent.js',
-    ],
-  },
-  {
-    label: 'ACP startup profiler',
-    suffixes: [
-      'packages/cli/src/utils/acp-startup-profiler.ts',
-      'packages/cli/dist/src/utils/acp-startup-profiler.js',
-    ],
-  },
+  GEMINI_RUNTIME_INPUT,
+  ACP_RUNTIME_ROOT,
+  ACP_STARTUP_PROFILER_INPUT,
   {
     label: 'Serve ACP compatibility shim',
     suffixes: [
@@ -93,6 +97,10 @@ const FORBIDDEN_SOURCE_INPUTS = [
     suffixes: [
       'packages/acp-bridge/src/bridge.ts',
       'packages/acp-bridge/dist/bridge.js',
+      'packages/acp-bridge/src/session-control-plane.ts',
+      'packages/acp-bridge/dist/session-control-plane.js',
+      'packages/acp-bridge/src/channel-harness.ts',
+      'packages/acp-bridge/dist/channel-harness.js',
     ],
   },
   {
@@ -139,9 +147,12 @@ const FORBIDDEN_VENDOR_PACKAGES = [
   { label: 'fzf vendor package', packageName: 'fzf' },
 ];
 
+const INK_UI_PACKAGE = { label: 'Ink TUI runtime', packageName: 'ink' };
+const REACT_UI_PACKAGE = { label: 'React runtime', packageName: 'react' };
+
 const FORBIDDEN_ACP_UI_PACKAGES = [
-  { label: 'Ink TUI runtime', packageName: 'ink' },
-  { label: 'React runtime', packageName: 'react' },
+  INK_UI_PACKAGE,
+  REACT_UI_PACKAGE,
   { label: 'React reconciler runtime', packageName: 'react-reconciler' },
   { label: 'Yoga layout runtime', packageName: 'yoga-layout' },
 ];
@@ -219,6 +230,9 @@ const FORBIDDEN_ACP_PACKAGES = [
   // first use (issue #7264 candidate 3). Keep the SDK out of the ACP bootstrap
   // closure.
   { label: 'Google GenAI SDK', packageName: '@google/genai' },
+  // The MCP client loads its Google credential providers only for servers
+  // configured with them (issue #16234).
+  { label: 'Google auth library', packageName: 'google-auth-library' },
   // Encoding tables, terminal emulation, and git orchestration load at their
   // first real use (issue #7264 candidate 5).
   { label: 'iconv-lite encoding tables', packageName: 'iconv-lite' },
@@ -230,6 +244,34 @@ const FORBIDDEN_ACP_PACKAGES = [
     label: 'jsonc-parser UMD build',
     packageName: 'jsonc-parser/lib/umd',
   },
+];
+
+const FORBIDDEN_ENTRY_BOOTSTRAP_SOURCE_INPUTS = [
+  {
+    label: 'Core package barrel',
+    suffixes: [
+      'packages/core/index.ts',
+      'packages/core/dist/index.js',
+      'packages/core/src/index.ts',
+      'packages/core/dist/src/index.js',
+    ],
+  },
+  {
+    label: 'Core config runtime',
+    suffixes: [
+      'packages/core/src/config/config.ts',
+      'packages/core/dist/src/config/config.js',
+    ],
+  },
+  GEMINI_RUNTIME_INPUT,
+  ACP_RUNTIME_ROOT,
+  ACP_STARTUP_PROFILER_INPUT,
+];
+
+const FORBIDDEN_ENTRY_BOOTSTRAP_PACKAGES = [
+  { label: 'yargs CLI parser', packageName: 'yargs' },
+  INK_UI_PACKAGE,
+  REACT_UI_PACKAGE,
 ];
 
 export function normalizeMetafilePath(filePath) {
@@ -400,9 +442,40 @@ function findRootClosureOffenders(metafile, root, forbiddenPackages) {
   return offenders;
 }
 
+export function findEntryBootstrapOffenders(metafile) {
+  const outputs = normalizeOutputs(metafile);
+  if (!outputs.has(ENTRY_OUTPUT)) {
+    throw new Error(
+      `Missing ${ENTRY_OUTPUT} in the esbuild metafile. ` +
+        `Run \`${METAFILE_BUILD_COMMAND}\` to regenerate it.`,
+    );
+  }
+
+  return collectClosureOffenders(
+    outputs,
+    [ENTRY_OUTPUT],
+    FORBIDDEN_ENTRY_BOOTSTRAP_SOURCE_INPUTS,
+    FORBIDDEN_ENTRY_BOOTSTRAP_PACKAGES,
+  );
+}
+
 export function findServeFastPathBundleOffenders(metafile) {
   const outputs = normalizeOutputs(metafile);
   const entryOutputs = findServePreListenRootOutputs(outputs);
+  return collectClosureOffenders(
+    outputs,
+    entryOutputs,
+    FORBIDDEN_SOURCE_INPUTS,
+    FORBIDDEN_VENDOR_PACKAGES,
+  );
+}
+
+function collectClosureOffenders(
+  outputs,
+  entryOutputs,
+  forbiddenSources,
+  forbiddenPackages,
+) {
   const { closure, parent } = collectStaticClosure(outputs, entryOutputs);
   const offenders = [];
   const seen = new Set();
@@ -412,7 +485,7 @@ export function findServeFastPathBundleOffenders(metafile) {
     const inputs = Object.keys(output?.inputs ?? {});
 
     for (const input of inputs) {
-      const sourceMatch = FORBIDDEN_SOURCE_INPUTS.find(({ suffixes }) =>
+      const sourceMatch = forbiddenSources.find(({ suffixes }) =>
         inputMatchesAnySuffix(input, suffixes),
       );
       if (sourceMatch) {
@@ -423,7 +496,7 @@ export function findServeFastPathBundleOffenders(metafile) {
         );
       }
 
-      const vendorMatch = FORBIDDEN_VENDOR_PACKAGES.find(({ packageName }) =>
+      const vendorMatch = forbiddenPackages.find(({ packageName }) =>
         inputMatchesPackage(input, packageName),
       );
       if (vendorMatch) {
@@ -508,11 +581,18 @@ export function checkSdkImplProtocolBoundary({
   return { ok: offenders.length === 0, offenders };
 }
 
+export function checkEntryBootstrapBoundary({
+  metafilePath = DEFAULT_METAFILE_PATH,
+} = {}) {
+  const offenders = findEntryBootstrapOffenders(readMetafile(metafilePath));
+  return { ok: offenders.length === 0, offenders };
+}
+
 /**
  * `cli.ts` bootstraps only when it is the main module, comparing
  * `import.meta.url` against `process.argv[1]`. The bundle is built with
  * `splitting: true`, so a *static* `import ... from './cli.js'` in any module
- * the entry loads lazily (e.g. `gemini.tsx`) makes esbuild move the entry's
+ * the entry loads lazily (e.g. `llm.tsx`) makes esbuild move the entry's
  * body into a shared chunk and leave `dist/cli.js` as a re-export stub. Inside
  * a chunk that comparison can never hold, so the bundled CLI exits 0 without
  * running anything — with `tsc`, eslint and every src-based unit test still
@@ -578,7 +658,22 @@ function main() {
       process.exitCode = 1;
     }
 
-    if (serveResult.ok && acpResult.ok && sdkImplResult.ok && entryResult.ok) {
+    const entryBoundaryResult = checkEntryBootstrapBoundary();
+    if (!entryBoundaryResult.ok) {
+      console.error(
+        'CLI bootstrap entry static closure includes forbidden runtime modules:\n' +
+          formatServeFastPathBundleOffenders(entryBoundaryResult.offenders),
+      );
+      process.exitCode = 1;
+    }
+
+    if (
+      serveResult.ok &&
+      acpResult.ok &&
+      sdkImplResult.ok &&
+      entryResult.ok &&
+      entryBoundaryResult.ok
+    ) {
       console.log('Startup bundle closure checks passed.');
     }
   } catch (error) {

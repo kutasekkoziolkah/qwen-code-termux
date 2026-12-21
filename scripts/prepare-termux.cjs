@@ -9,6 +9,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+// Upstream replaced scripts/prepare.js with an ESM module. On Node the
+// extensionless specifier below would be resolved as CommonJS, so use the
+// explicit .cjs wrapper for local clones and skip husky/build on Termux.
 const isTermux =
   os.platform() === 'android' ||
   process.env.TERMUX_VERSION ||
@@ -19,9 +22,11 @@ if (isTermux) {
   process.exit(0);
 }
 
-const result = spawnSync(process.execPath, [path.join(__dirname, 'prepare.js')], {
-  stdio: 'inherit',
-});
+const result = spawnSync(
+  process.execPath,
+  [path.join(__dirname, 'prepare.cjs')],
+  { stdio: 'inherit' },
+);
 
 if (result.error) {
   throw result.error;

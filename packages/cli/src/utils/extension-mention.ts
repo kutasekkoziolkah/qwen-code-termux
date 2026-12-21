@@ -6,11 +6,10 @@
 
 import * as fs from 'node:fs/promises';
 import type { Extension } from '@qwen-code/qwen-code-core';
-import {
-  getErrorMessage,
-  isSubpath,
-  stripTerminalControlSequences,
-} from '@qwen-code/qwen-code-core';
+import { getErrorMessage } from '@qwen-code/qwen-code-core/utils/errors.js';
+import { isSubpath } from '@qwen-code/qwen-code-core/utils/paths.js';
+import { qualifySkillName } from '@qwen-code/qwen-code-core/skills/types.js';
+import { stripTerminalControlSequences } from '@qwen-code/qwen-code-core/utils/terminalSafe.js';
 
 export const EXTENSION_REF_PREFIX = 'ext:';
 export const EXTENSION_CONTEXT_BUDGET = 200_000;
@@ -78,8 +77,15 @@ export function buildExtensionContextText(extension: Extension): string {
   const capabilities: string[] = [];
 
   if (extension.skills && extension.skills.length > 0) {
+    // The hint must name the command that exists: registration qualifies
+    // extension skills, so advertising the authored spelling sends the model
+    // to a slash command that was never created.
     const skillNames = extension.skills
-      .map((s) => sanitizeDisplayText(s.name) || s.name)
+      .map(
+        (s) =>
+          sanitizeDisplayText(qualifySkillName(extension.name, s.name)) ||
+          s.name,
+      )
       .join(', ');
     capabilities.push(`- Skills: ${skillNames} (invoke via /<skill-name>)`);
   }

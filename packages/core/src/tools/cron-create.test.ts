@@ -1,3 +1,8 @@
+import { runWithCodeModeFields } from '../code-mode/tool-call-runtime.js';
+import { assert } from 'vitest';
+import { CronDeleteTool } from './cron-delete.js';
+import { CronListTool } from './cron-list.js';
+import { LoopWakeupTool } from './loop-wakeup.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -50,6 +55,67 @@ describe('CronCreateTool', () => {
     expect(tool.name).toBe('cron_create');
   });
 
+  it('cancels scheduled jobs using only their Code Mode handles', async () => {
+    const signal = new AbortController().signal;
+    const cron = await runWithCodeModeFields(() =>
+      tool.build({ cron: '*/5 * * * *', prompt: 'check' }).execute(signal),
+    );
+    const prompt = 'x'.repeat(60) + ' omitted wakeup suffix';
+    const wakeup = await runWithCodeModeFields(() =>
+      new LoopWakeupTool(config)
+        .build({ delaySeconds: 90, prompt })
+        .execute(signal),
+    );
+    const listing = new CronListTool(config).build({});
+    const direct = await listing.execute(signal);
+    expect(direct.codeModeData).toBeUndefined();
+    const listed = await runWithCodeModeFields(() => listing.execute(signal));
+    expect(listed.llmContent).toEqual(direct.llmContent);
+    expect(listed.returnDisplay).toEqual(direct.returnDisplay);
+    const cronFields = cron.codeModeData;
+    const wakeupFields = wakeup.codeModeData;
+    assert(
+      cronFields &&
+        'fields' in cronFields &&
+        typeof cronFields.fields['id'] === 'string',
+    );
+    assert(
+      wakeupFields &&
+        'fields' in wakeupFields &&
+        typeof wakeupFields.fields['id'] === 'string',
+    );
+    expect(wakeupFields.fields).toMatchObject({
+      delay_seconds: 90,
+      scheduled_for: expect.any(String),
+    });
+    expect(listed.codeModeData).toEqual({
+      fields: {
+        jobs: expect.arrayContaining([
+          expect.objectContaining({
+            id: cronFields.fields['id'],
+            schedule: '*/5 * * * *',
+            prompt: 'check',
+          }),
+          expect.objectContaining({
+            id: wakeupFields.fields['id'],
+            scheduled_for: wakeupFields.fields['scheduled_for'],
+            prompt: 'x'.repeat(57) + '...',
+            prompt_truncated: true,
+          }),
+        ]),
+      },
+    });
+    const remove = new CronDeleteTool(config);
+    for (const id of [cronFields.fields['id'], wakeupFields.fields['id']]) {
+      expect(
+        (await remove.build({ id }).execute(signal)).error,
+      ).toBeUndefined();
+    }
+    expect(
+      (await runWithCodeModeFields(() => listing.execute(signal))).codeModeData,
+    ).toEqual({ fields: { jobs: [] } });
+  });
+
   it('creates a recurring job by default', async () => {
     const invocation = tool.build({
       cron: '*/5 * * * *',
@@ -61,6 +127,9 @@ describe('CronCreateTool', () => {
     expect(result.llmContent).toContain('Auto-expires after 7 days');
     expect(result.llmContent).toContain('Session-only');
     expect(config._scheduler.list()).toHaveLength(1);
+    // The interactive cron E2E gates on this confirmation text appearing on
+    // screen, so pin the session-only recurring shape of it here.
+    expect(result.returnDisplay).toMatch(/^Scheduled \S+ \(/);
   });
 
   it('reports a configured recurring max age in days', async () => {

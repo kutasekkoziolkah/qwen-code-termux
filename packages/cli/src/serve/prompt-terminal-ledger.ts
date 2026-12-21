@@ -4,21 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Content } from '@google/genai';
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import fs from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import type { ResumedSessionData } from '@qwen-code/qwen-code-core';
 import {
-  buildApiHistoryFromConversation,
-  detectTurnInterruption,
-  SessionService,
-  TURN_INTERRUPTION_HISTORY_TAIL_COUNT,
-  type ChatRecord,
-  type ResumedSessionData,
-} from '@qwen-code/qwen-code-core';
+  openNoFollow,
+  openSyncNoFollow,
+  readRangeAsync,
+} from '@qwen-code/qwen-code-core/utils/no-follow-open.js';
+import { buildSessionHistoryFromConversation } from '@qwen-code/qwen-code-core/services/session-api-history.js';
+import {
+  classifySessionPromptReconciliation,
+  matchesSessionPromptReconciliationTarget,
+  type SessionPromptReconciliationResult,
+  type SessionPromptReconciliationTarget,
+} from '@qwen-code/qwen-code-core/services/session-prompt-reconciliation.js';
+import { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
 import {
   appendPromptLedgerRecord,
   danglingInFlightPromptIds,
   isPromptLedgerTerminalRecord,
-  readPromptLedgerRecords,
+  readPromptLedgerRecordsAsync,
   recentPromptTerminalRecords,
   type PromptLedgerInFlightRecord,
   type PromptLedgerRecord,
@@ -26,6 +32,100 @@ import {
 } from '@qwen-code/acp-bridge/promptLedger';
 import type { PromptLedgerSink } from '@qwen-code/acp-bridge/bridgeOptions';
 import type { BridgeRestoredSession } from '@qwen-code/acp-bridge/bridgeTypes';
+import { writeStderrLineSafe } from '@qwen-code/serve/support/utils/stdioHelpers.js';
+import { notifyRestartRecoveryLedgerChanged } from './restart-recovery-cache.js';
+
+export interface PrimedTranscriptTailUuid {
+  readonly value: string | undefined;
+}
+
+interface PromptLedgerSinkAsyncHooks {
+  readonly readTailUuidAsync: (
+    sessionId: string,
+  ) => Promise<string | undefined>;
+  readonly primedTailUuids: Map<string, string | undefined>;
+}
+
+const sinkAsyncHooks = new WeakMap<
+  PromptLedgerSink,
+  PromptLedgerSinkAsyncHooks
+>();
+const bridgePromptLedgerHooks = new WeakMap<
+  object,
+  PromptLedgerSinkAsyncHooks
+>();
+
+/**
+ * Associate a bridge instance with its prompt ledger sink so async prompt
+ * entry points can pre-read the transcript tail UUID via `fs.promises` before
+ * entering `AcpSessionBridge.sendPrompt`'s synchronous admission check.
+ */
+export function bindBridgePromptLedger<T extends object>(
+  bridge: T,
+  sink: PromptLedgerSink | undefined,
+): T {
+  if (sink !== undefined) {
+    const hooks = sinkAsyncHooks.get(sink);
+    if (hooks !== undefined) {
+      bridgePromptLedgerHooks.set(bridge, hooks);
+    }
+  }
+  return bridge;
+}
+
+/**
+ * Asynchronously read the transcript tail UUID for `sessionId` when `bridge`
+ * has a bound prompt ledger sink. Returns `undefined` when no sink is bound.
+ */
+export async function prefetchBridgeTranscriptTailUuid(
+  bridge: object,
+  sessionId: string,
+): Promise<PrimedTranscriptTailUuid | undefined> {
+  const hooks = bridgePromptLedgerHooks.get(bridge);
+  if (hooks === undefined) return undefined;
+  return { value: await hooks.readTailUuidAsync(sessionId) };
+}
+
+/**
+ * Bind a prefetched tail UUID for the duration of a single synchronous
+ * admission call (`sendPrompt`), clearing/restoring it unconditionally in
+ * `finally` so no value can leak or go stale across turns.
+ */
+export function withPrimedTranscriptTailUuid<T>(
+  bridge: object,
+  sessionId: string,
+  primed: PrimedTranscriptTailUuid | undefined,
+  fn: () => T,
+): T {
+  if (primed === undefined) return fn();
+  const hooks = bridgePromptLedgerHooks.get(bridge);
+  if (hooks === undefined) return fn();
+  const hadPrevious = hooks.primedTailUuids.has(sessionId);
+  const previous = hooks.primedTailUuids.get(sessionId);
+  hooks.primedTailUuids.set(sessionId, primed.value);
+  try {
+    return fn();
+  } finally {
+    if (hadPrevious) {
+      hooks.primedTailUuids.set(sessionId, previous);
+    } else {
+      hooks.primedTailUuids.delete(sessionId);
+    }
+  }
+}
+
+/**
+ * Prefetch the transcript tail UUID asynchronously and immediately invoke `fn`
+ * with the primed value bound for synchronous admission.
+ */
+export async function runWithAsyncTranscriptTailUuid<T>(
+  bridge: object,
+  sessionId: string,
+  fn: () => T,
+): Promise<Awaited<T>> {
+  const primed = await prefetchBridgeTranscriptTailUuid(bridge, sessionId);
+  return await withPrimedTranscriptTailUuid(bridge, sessionId, primed, fn);
+}
 
 /**
  * Serve-layer assembly of the bridge's ledger sink: the bridge only calls
@@ -39,66 +139,414 @@ export function createPromptLedgerSink(
   const sessionService = new SessionService(workspaceCwd, {
     runtimeBaseDir: sessionRuntimeBaseDir,
   });
-  return {
+  const primedTailUuids = new Map<string, string | undefined>();
+  const sink: PromptLedgerSink = {
     appendSync(sessionId, record) {
-      appendPromptLedgerRecord(
-        sessionService.getPromptLedgerPath(sessionId),
-        record,
-      );
+      const ledgerPath = sessionService.getPromptLedgerPath(sessionId);
+      appendPromptLedgerRecord(ledgerPath, record);
+      notifyRestartRecoveryLedgerChanged(ledgerPath);
     },
     transcriptTailUuid(sessionId) {
+      if (primedTailUuids.has(sessionId)) {
+        const value = primedTailUuids.get(sessionId);
+        primedTailUuids.delete(sessionId);
+        return value;
+      }
       return readTranscriptTailUuid(
         sessionService.getSessionTranscriptPath(sessionId),
       );
     },
   };
+  sinkAsyncHooks.set(sink, {
+    readTailUuidAsync: (sessionId) =>
+      readTranscriptTailUuidAsync(
+        sessionService.getSessionTranscriptPath(sessionId),
+      ),
+    primedTailUuids,
+  });
+  return sink;
 }
 
 /**
- * Byte window for the dispatch-marker read: only the trailing record
- * matters, so the hot admission path never reads (or JSON-parses) a whole
- * multi-megabyte transcript. A final record larger than the window (or a
- * torn tail) simply yields no marker — admission and reconciliation both
- * degrade to the marker-less evidence chain.
+ * Byte windows for the dispatch-marker read: only the trailing record
+ * matters, so the hot admission path reads an 8 KiB tail first and only falls
+ * back to 64 KiB when the trailing record spans more than 8 KiB. A final
+ * record larger than 64 KiB (or a torn tail) simply yields no marker —
+ * admission and reconciliation both degrade to the marker-less evidence chain.
  */
+const TRANSCRIPT_TAIL_FAST_BYTES = 8 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+const TRANSCRIPT_TAIL_CACHE_MAX_ENTRIES = 512;
+// Guard against coarse kernel file timestamps (e.g. Linux jiffies) where a
+// same-size in-place overwrite inside the same tick leaves (ino, size,
+// mtimeNs, ctimeNs) unchanged. Once a file's mtime is older than this window,
+// any subsequent content write is guaranteed to advance mtimeNs.
+const TRANSCRIPT_TAIL_RACY_WINDOW_NS = 25_000_000n;
+
+interface TranscriptTailCacheEntry {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly tailUuid: string | undefined;
+}
+
+const transcriptTailUuidCache = new Map<string, TranscriptTailCacheEntry>();
+
+export function resetTranscriptTailUuidCacheForTesting(): void {
+  transcriptTailUuidCache.clear();
+}
+
+function getCachedTranscriptTailUuid(
+  transcriptPath: string,
+  st: fs.BigIntStats,
+): { hit: true; value: string | undefined } | { hit: false } {
+  const cached = transcriptTailUuidCache.get(transcriptPath);
+  if (
+    cached !== undefined &&
+    st.ino !== 0n &&
+    cached.dev === st.dev &&
+    cached.ino === st.ino &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs
+  ) {
+    transcriptTailUuidCache.delete(transcriptPath);
+    transcriptTailUuidCache.set(transcriptPath, cached);
+    return { hit: true, value: cached.tailUuid };
+  }
+  return { hit: false };
+}
+
+function setCachedTranscriptTailUuid(
+  transcriptPath: string,
+  st: fs.BigIntStats,
+  tailUuid: string | undefined,
+): void {
+  if (st.ino === 0n) return;
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  if (nowNs - st.mtimeNs < TRANSCRIPT_TAIL_RACY_WINDOW_NS) {
+    transcriptTailUuidCache.delete(transcriptPath);
+    return;
+  }
+  transcriptTailUuidCache.delete(transcriptPath);
+  transcriptTailUuidCache.set(transcriptPath, {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    tailUuid,
+  });
+  while (transcriptTailUuidCache.size > TRANSCRIPT_TAIL_CACHE_MAX_ENTRIES) {
+    const oldestKey = transcriptTailUuidCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    transcriptTailUuidCache.delete(oldestKey);
+  }
+}
+
+interface ParsedBufferTailLine {
+  readonly complete: boolean;
+  readonly tailUuid: string | undefined;
+}
+
+function parseTranscriptTailUuidFromBuffer(
+  buffer: Buffer,
+  bytesRead: number,
+  canExpand: boolean,
+): ParsedBufferTailLine {
+  let end = bytesRead;
+  while (end > 0 && buffer[end - 1] === 0x0a) {
+    end--;
+  }
+  if (end === 0) {
+    return { complete: !canExpand, tailUuid: undefined };
+  }
+  const prevNewline = buffer.lastIndexOf(0x0a, end - 1);
+  if (prevNewline === -1 && canExpand) {
+    return { complete: false, tailUuid: undefined };
+  }
+  const start = prevNewline === -1 ? 0 : prevNewline + 1;
+  const line = buffer.toString('utf8', start, end);
+  try {
+    const uuid = (JSON.parse(line) as { uuid?: unknown }).uuid;
+    return {
+      complete: true,
+      tailUuid: typeof uuid === 'string' && uuid.length > 0 ? uuid : undefined,
+    };
+  } catch {
+    return { complete: true, tailUuid: undefined }; // Torn or corrupt final line: no reliable marker.
+  }
+}
 
 /**
- * Uuid of the transcript's last record, or `undefined` without readable
- * evidence (missing file, empty file, torn/corrupt tail). Best-effort by
- * contract: any failure maps to "no marker", never to an admission error.
+ * Async uuid reader for the transcript's last record without blocking the
+ * event loop, refusing symlinks and non-regular files (such as FIFOs or
+ * directories). Best-effort by contract: any failure maps to `undefined`.
+ */
+export async function readTranscriptTailUuidAsync(
+  transcriptPath: string,
+): Promise<string | undefined> {
+  if (transcriptTailUuidCache.has(transcriptPath)) {
+    try {
+      const lstat = await fs.promises.lstat(transcriptPath, { bigint: true });
+      if (!lstat.isFile() || lstat.size === 0n) {
+        transcriptTailUuidCache.delete(transcriptPath);
+        return undefined;
+      }
+      const cached = getCachedTranscriptTailUuid(transcriptPath, lstat);
+      if (cached.hit) return cached.value;
+      transcriptTailUuidCache.delete(transcriptPath);
+    } catch {
+      transcriptTailUuidCache.delete(transcriptPath);
+      return undefined;
+    }
+  }
+
+  let handle: FileHandle | null = null;
+  try {
+    handle = await openNoFollow(transcriptPath, { nonBlocking: true });
+    const st = await handle.stat({ bigint: true });
+    if (
+      !st.isFile() ||
+      st.size === 0n ||
+      st.size > BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      transcriptTailUuidCache.delete(transcriptPath);
+      return undefined;
+    }
+    const fileSize = Number(st.size);
+    let windowBytes = Math.min(fileSize, TRANSCRIPT_TAIL_FAST_BYTES);
+    let startOffset = fileSize - windowBytes;
+    let buffer = Buffer.allocUnsafe(windowBytes);
+    let bytesRead = await readRangeAsync(
+      handle,
+      buffer,
+      windowBytes,
+      startOffset,
+    );
+    if (bytesRead === 0) return undefined;
+    const canExpand =
+      bytesRead === windowBytes && fileSize > TRANSCRIPT_TAIL_FAST_BYTES;
+    let parsed = parseTranscriptTailUuidFromBuffer(
+      buffer,
+      bytesRead,
+      canExpand,
+    );
+    if (!parsed.complete && canExpand) {
+      windowBytes = Math.min(fileSize, TRANSCRIPT_TAIL_BYTES);
+      startOffset = fileSize - windowBytes;
+      buffer = Buffer.allocUnsafe(windowBytes);
+      bytesRead = await readRangeAsync(
+        handle,
+        buffer,
+        windowBytes,
+        startOffset,
+      );
+      if (bytesRead === 0) return undefined;
+      parsed = parseTranscriptTailUuidFromBuffer(buffer, bytesRead, false);
+    }
+    if (bytesRead === windowBytes) {
+      setCachedTranscriptTailUuid(transcriptPath, st, parsed.tailUuid);
+    }
+    return parsed.tailUuid;
+  } catch {
+    transcriptTailUuidCache.delete(transcriptPath);
+    return undefined;
+  } finally {
+    if (handle !== null) {
+      await handle.close().catch(() => {});
+    }
+  }
+}
+
+function readRangeSync(
+  fd: number,
+  buffer: Buffer,
+  windowBytes: number,
+  startOffset: number,
+): number {
+  let totalRead = 0;
+  while (totalRead < windowBytes) {
+    const bytesRead = fs.readSync(
+      fd,
+      buffer,
+      totalRead,
+      windowBytes - totalRead,
+      startOffset + totalRead,
+    );
+    if (bytesRead === 0) break;
+    totalRead += bytesRead;
+  }
+  return totalRead;
+}
+
+/**
+ * Synchronous fallback for direct callers of `PromptLedgerSink.transcriptTailUuid`
+ * that did not prefetch via {@link prefetchBridgeTranscriptTailUuid}. Uses a
+ * single non-blocking no-follow descriptor to avoid stat→open races and FIFO
+ * hangs.
  */
 export function readTranscriptTailUuid(
   transcriptPath: string,
 ): string | undefined {
-  let contents: string;
-  try {
-    const size = statSync(transcriptPath).size;
-    if (size === 0) return undefined;
-    const windowBytes = Math.min(size, TRANSCRIPT_TAIL_BYTES);
-    const buffer = Buffer.alloc(windowBytes);
-    const fd = openSync(transcriptPath, 'r');
+  if (transcriptTailUuidCache.has(transcriptPath)) {
     try {
-      readSync(fd, buffer, 0, windowBytes, size - windowBytes);
-    } finally {
-      closeSync(fd);
+      const lstat = fs.lstatSync(transcriptPath, { bigint: true });
+      if (!lstat.isFile() || lstat.size === 0n) {
+        transcriptTailUuidCache.delete(transcriptPath);
+        return undefined;
+      }
+      const cached = getCachedTranscriptTailUuid(transcriptPath, lstat);
+      if (cached.hit) return cached.value;
+      transcriptTailUuidCache.delete(transcriptPath);
+    } catch {
+      transcriptTailUuidCache.delete(transcriptPath);
+      return undefined;
     }
-    contents = buffer.toString('utf8');
+  }
+
+  let fd: number | null = null;
+  try {
+    fd = openSyncNoFollow(transcriptPath, { nonBlocking: true });
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (
+      !st.isFile() ||
+      st.size === 0n ||
+      st.size > BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      transcriptTailUuidCache.delete(transcriptPath);
+      return undefined;
+    }
+    const fileSize = Number(st.size);
+    let windowBytes = Math.min(fileSize, TRANSCRIPT_TAIL_FAST_BYTES);
+    let startOffset = fileSize - windowBytes;
+    let buffer = Buffer.allocUnsafe(windowBytes);
+    let bytesRead = readRangeSync(fd, buffer, windowBytes, startOffset);
+    if (bytesRead === 0) return undefined;
+    const canExpand =
+      bytesRead === windowBytes && fileSize > TRANSCRIPT_TAIL_FAST_BYTES;
+    let parsed = parseTranscriptTailUuidFromBuffer(
+      buffer,
+      bytesRead,
+      canExpand,
+    );
+    if (!parsed.complete && canExpand) {
+      windowBytes = Math.min(fileSize, TRANSCRIPT_TAIL_BYTES);
+      startOffset = fileSize - windowBytes;
+      buffer = Buffer.allocUnsafe(windowBytes);
+      bytesRead = readRangeSync(fd, buffer, windowBytes, startOffset);
+      if (bytesRead === 0) return undefined;
+      parsed = parseTranscriptTailUuidFromBuffer(buffer, bytesRead, false);
+    }
+    if (bytesRead === windowBytes) {
+      setCachedTranscriptTailUuid(transcriptPath, st, parsed.tailUuid);
+    }
+    return parsed.tailUuid;
+  } catch {
+    transcriptTailUuidCache.delete(transcriptPath);
+    return undefined;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
+}
+
+/**
+ * Derives the single dangling-prompt reconciliation target from a ledger
+ * snapshot, or `undefined` when reconciliation must fail closed:
+ * - zero or multiple dangling prompts (under FIFO admission the visible tail
+ *   belongs to the oldest running prompt, so with several prompts dangling the
+ *   tail's owner cannot be verified — see
+ *   `docs/design/2026-08-19-prompt-terminal-ledger-design.md`);
+ * - attribution guard: skips `in_flight` records of settled prompts and
+ *   requires the last remaining `in_flight` record to match the sole dangling
+ *   prompt (so `[A if, B if, B cancelled]` still attributes the tail to A).
+ */
+export function danglingPromptReconciliationTarget(
+  records: readonly PromptLedgerRecord[],
+): SessionPromptReconciliationTarget | undefined {
+  const dangling = danglingInFlightPromptIds(records);
+  if (dangling.length !== 1) return undefined;
+  const promptId = dangling[0];
+  if (promptId === undefined) return undefined;
+  const settledPromptIds = new Set(
+    records.filter(isPromptLedgerTerminalRecord).map((r) => r.promptId),
+  );
+  let admission: PromptLedgerInFlightRecord | undefined;
+  for (const record of records) {
+    if (
+      !isPromptLedgerTerminalRecord(record) &&
+      !settledPromptIds.has(record.promptId)
+    ) {
+      admission = record;
+    }
+  }
+  if (admission === undefined || admission.promptId !== promptId) {
+    return undefined;
+  }
+  let latestOtherTerminalAt = 0;
+  let wedgedOtherTerminal = false;
+  for (const record of records) {
+    if (isPromptLedgerTerminalRecord(record) && record.promptId !== promptId) {
+      wedgedOtherTerminal ||= record.code === 'prompt_deadline_exceeded';
+      latestOtherTerminalAt = Math.max(latestOtherTerminalAt, record.at);
+    }
+  }
+  return {
+    v: 1,
+    promptId,
+    at: admission.at,
+    ...(admission.tailUuid !== undefined
+      ? { tailUuid: admission.tailUuid }
+      : {}),
+    latestOtherTerminalAt,
+    wedgedOtherTerminal,
+  };
+}
+
+export async function readDanglingPromptReconciliationTarget(
+  sessionService: SessionService,
+  sessionId: string,
+): Promise<SessionPromptReconciliationTarget | undefined> {
+  try {
+    return danglingPromptReconciliationTarget(
+      await readPromptLedgerRecordsAsync(
+        sessionService.getPromptLedgerPath(sessionId),
+        { maxBytes: RECONCILE_LEDGER_MAX_BYTES },
+      ),
+    );
   } catch {
     return undefined;
   }
-  const lines = contents.split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (line === undefined || line.length === 0) continue;
-    try {
-      const uuid = (JSON.parse(line) as { uuid?: unknown }).uuid;
-      return typeof uuid === 'string' && uuid.length > 0 ? uuid : undefined;
-    } catch {
-      return undefined; // Torn or corrupt final line: no reliable marker.
-    }
+}
+
+/**
+ * Maximum ledger size reconciled on cold `POST /session/:id/load`. Both the
+ * initial read and the TOCTOU refetch fail closed above this ceiling so an
+ * unbounded or planted `.ledger.jsonl` cannot drive a large allocation while
+ * keeping exact whole-ledger dangling-prompt and length-equality TOCTOU
+ * semantics intact for normal sessions (1 MiB holds ~5,000–10,000 records).
+ */
+export const RECONCILE_LEDGER_MAX_BYTES = 1024 * 1024;
+
+function warnIfLedgerOversized(
+  error: unknown,
+  sessionId: string,
+  phase: 'initial' | 'refetch',
+): void {
+  if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EFBIG') {
+    return;
   }
-  return undefined;
+  writeStderrLineSafe(
+    `qwen serve: skipped prompt-ledger reconciliation (${phase} read exceeded ${RECONCILE_LEDGER_MAX_BYTES} bytes, session=${sessionId})`,
+  );
 }
 
 /**
@@ -130,47 +578,37 @@ export function readTranscriptTailUuid(
 export async function reconcileDanglingPromptTerminals(
   sessionService: SessionService,
   sessionId: string,
+  projectedReconciliation?: SessionPromptReconciliationResult,
 ): Promise<void> {
   const ledgerPath = sessionService.getPromptLedgerPath(sessionId);
   let records: PromptLedgerRecord[];
   try {
-    records = readPromptLedgerRecords(ledgerPath);
-  } catch {
-    return; // Unreadable ledger: no evidence, fail-closed.
+    records = await readPromptLedgerRecordsAsync(ledgerPath, {
+      maxBytes: RECONCILE_LEDGER_MAX_BYTES,
+    });
+  } catch (error) {
+    warnIfLedgerOversized(error, sessionId, 'initial');
+    return; // Unreadable or oversized ledger: no evidence, fail-closed.
   }
   const snapshotLength = records.length;
-  const dangling = danglingInFlightPromptIds(records);
-  if (dangling.length === 0) return;
-  // Fail closed on multiple dangling prompts. Under FIFO admission the
-  // visible transcript tail belongs to the OLDEST running prompt, but with
-  // several prompts dangling the tail's owner cannot be verified (the
-  // queued ones never wrote a turn): synthesizing a terminal for any of
-  // them — including the newest — could attribute an earlier prompt's turn
-  // to the wrong id. They all stay `unknown`
-  // (see docs/design/2026-08-19-prompt-terminal-ledger-design.md).
-  if (dangling.length > 1) return;
-  const target = dangling[0];
-  if (target === undefined) return;
-  // Attribution guard: skip the in_flight records of prompts that settled
-  // (a terminal record exists for them) and require the last remaining
-  // in_flight record to be target's own admission. In `[A if, B if,
-  // B cancelled]` (B queued then cancelled while A still ran) the tail
-  // belongs to A even though B's in_flight is the later record — the naive
-  // "last in_flight must match target" guard wrongly vetoed A with B's
-  // settled in_flight.
-  const settledPromptIds = new Set(
-    records.filter(isPromptLedgerTerminalRecord).map((r) => r.promptId),
-  );
-  let targetAdmission: PromptLedgerInFlightRecord | undefined;
-  for (const record of records) {
-    if (
-      !isPromptLedgerTerminalRecord(record) &&
-      !settledPromptIds.has(record.promptId)
-    ) {
-      targetAdmission = record;
-    }
-  }
-  if (targetAdmission === undefined || targetAdmission.promptId !== target) {
+  const reconciliationTarget = danglingPromptReconciliationTarget(records);
+  if (!reconciliationTarget) return;
+  const target = reconciliationTarget.promptId;
+  if (
+    projectedReconciliation !== undefined &&
+    matchesSessionPromptReconciliationTarget(
+      projectedReconciliation,
+      reconciliationTarget,
+    )
+  ) {
+    if (projectedReconciliation.outcome === 'unknown') return;
+    await appendReconciledTerminal(
+      ledgerPath,
+      sessionId,
+      snapshotLength,
+      target,
+      projectedReconciliation.outcome,
+    );
     return;
   }
   let resumed: ResumedSessionData | undefined;
@@ -181,153 +619,65 @@ export async function reconcileDanglingPromptTerminals(
   }
   if (resumed === undefined) return;
   const messages = resumed.conversation.messages;
-  // Dispatch marker evidence: when admission recorded the transcript tail
-  // uuid, the target's turn must have written at least one visible record
-  // beyond it (the transcript is append-only, so anything after the marker
-  // postdates admission). This is an identity/ordering check immune to
-  // clock skew; a marker missing from the projection, or present with no
-  // visible write after it, fails closed.
-  const admissionMarker = targetAdmission.tailUuid;
-  let markerIndex = -1;
-  if (admissionMarker !== undefined) {
-    markerIndex = messages.findIndex(
-      (record) => record.uuid === admissionMarker,
-    );
-    let wroteAfterMarker = false;
-    for (let i = markerIndex + 1; i < messages.length; i++) {
-      const record = messages[i];
-      if (record === undefined || record.type === 'system') continue;
-      if (!record.message || record.subtype === 'realtime_message') continue;
-      wroteAfterMarker = true;
-      break;
-    }
-    if (markerIndex < 0 || !wroteAfterMarker) return;
-  }
-  // Projection-consistent temporal evidence: only records that actually
-  // enter the api history the verdict runs on can prove the target's turn
-  // wrote anything. System records (ui_telemetry, custom_title, ...) stay
-  // outside the projection, and a compression candidate replaces it wholesale
-  // (mirrors SessionApiHistoryAccumulator, packages/core). Measuring the
-  // last write on the raw stream instead would let evidence that the
-  // verdict never sees pass the guard.
-  let lastVisibleWriteMs = NaN;
-  let compressedAfterAdmission = false;
-  for (let idx = 0; idx < messages.length; idx++) {
-    const record = messages[idx];
-    const writeMs = Date.parse(record.timestamp);
-    if (record.type === 'system') {
-      if (isCompressionResetRecord(record)) {
-        // Marker-bearing admissions order by position: anything past the
-        // marker postdates admission, so a backward clock step cannot hide
-        // a post-admission compression. Marker-less admissions fall back
-        // to the wall clock.
-        const afterAdmission =
-          admissionMarker !== undefined
-            ? idx > markerIndex
-            : Number.isFinite(writeMs) && writeMs >= targetAdmission.at;
-        if (afterAdmission) compressedAfterAdmission = true;
-      }
-      continue;
-    }
-    if (!record.message || record.subtype === 'realtime_message') continue;
-    if (Number.isFinite(writeMs)) lastVisibleWriteMs = writeMs;
-  }
-  // FIFO evidence: under FIFO admission the target's turn can only start
-  // after every other prompt settled, so any visible tail not strictly
-  // newer than some other prompt's terminal belongs to that prompt's turn
-  // — a queued prompt that never dispatched and a stale dangling left by a
-  // restore path that skips reconciliation both fail here. Equality is
-  // vetoed as well: both clocks are 1 ms-granularity `Date.now()` reads, so
-  // a same-millisecond tail cannot be attributed with confidence.
-  let lastOtherTerminalAt = 0;
-  for (const record of records) {
-    if (isPromptLedgerTerminalRecord(record) && record.promptId !== target) {
-      // A `prompt_deadline_exceeded` terminal does not fence its turn's
-      // writes: the deadline path releases the FIFO while the wedged agent
-      // is explicitly allowed to keep streaming (DAEMON-003), so stale
-      // writes postdating the terminal could be attributed to the target.
-      if (record.code === 'prompt_deadline_exceeded') return;
-      lastOtherTerminalAt = Math.max(lastOtherTerminalAt, record.at);
-    }
-  }
-  if (
-    compressedAfterAdmission ||
-    !Number.isFinite(lastVisibleWriteMs) ||
-    lastVisibleWriteMs <= targetAdmission.at ||
-    lastVisibleWriteMs <= lastOtherTerminalAt
-  ) {
-    return;
-  }
-  const apiHistory = buildApiHistoryFromConversation(resumed.conversation);
-  const historyTail = apiHistory.slice(-TURN_INTERRUPTION_HISTORY_TAIL_COUNT);
-  const verdict = detectTurnInterruption(historyTail);
-  // Id-less tool-call guard: `detectTurnInterruption` ignores functionCalls
-  // without an id (they cannot be paired on the wire), but reconciliation
-  // needs no wire pairing — a model tail holding ANY functionCall means the
-  // daemon died mid tool-run, so upgrade the verdict to interrupted
-  // (`interrupted_turn` semantics).
-  const interrupted =
-    verdict.kind !== 'none' || tailHoldsAnyFunctionCall(historyTail);
-  // TOCTOU fence: a prompt admitted while `loadSession` ran appended its
-  // `in_flight` after the snapshot above, and the visible tail may now
-  // belong to it — the verdict computed from the snapshot must not be
-  // stamped onto the old dangling id. The ledger is append-only, so an
-  // unchanged length proves no record landed during the window.
-  let refetch: PromptLedgerRecord[];
-  try {
-    refetch = readPromptLedgerRecords(ledgerPath);
-  } catch {
-    return;
-  }
-  if (refetch.length !== snapshotLength) return;
-  const record: PromptLedgerTerminalRecord = interrupted
-    ? {
-        v: 1,
-        promptId: target,
-        terminal: 'interrupted',
-        code: 'daemon_lost',
-        at: Date.now(),
-      }
-    : {
-        v: 1,
-        promptId: target,
-        terminal: 'completed',
-        stopReason: 'reconstructed_from_transcript',
-        at: Date.now(),
-      };
-  try {
-    appendPromptLedgerRecord(ledgerPath, record);
-  } catch {
-    // Best-effort: the dangling prompt stays unknown.
-  }
-}
-
-/**
- * Whether a system record resets the api history projection: a
- * `chat_compression` record carrying a `compressedHistory` payload (the
- * accumulator swaps the whole history for it). Kept inline instead of
- * importing `isApiHistoryCompressionCandidate` so this module stays inside
- * the cli package; the predicate mirrors that helper.
- */
-function isCompressionResetRecord(record: ChatRecord): boolean {
-  if (record.type !== 'system' || record.subtype !== 'chat_compression') {
-    return false;
-  }
-  return Boolean(
-    (record.systemPayload as { compressedHistory?: unknown } | undefined)
-      ?.compressedHistory,
+  const { apiHistory, completedToolCallIds } =
+    buildSessionHistoryFromConversation(resumed.conversation);
+  const outcome = classifySessionPromptReconciliation({
+    target: reconciliationTarget,
+    messages,
+    apiHistory,
+    completedToolCallIds,
+  });
+  if (outcome === 'unknown') return;
+  await appendReconciledTerminal(
+    ledgerPath,
+    sessionId,
+    snapshotLength,
+    target,
+    outcome,
   );
 }
 
-/**
- * Whether the history tail's last entry is a model turn holding at least
- * one `functionCall` part (id or not). See the id-less tool-call guard in
- * {@link reconcileDanglingPromptTerminals}.
- */
-function tailHoldsAnyFunctionCall(history: Content[]): boolean {
-  const last = history[history.length - 1];
-  if (last?.role !== 'model') return false;
-  return (last.parts ?? []).some((part) => part.functionCall !== undefined);
+async function appendReconciledTerminal(
+  ledgerPath: string,
+  sessionId: string,
+  snapshotLength: number,
+  promptId: string,
+  outcome: 'completed' | 'interrupted',
+): Promise<void> {
+  // An unchanged length proves no newer input landed during restore, so the
+  // precomputed verdict cannot be stamped onto a different prompt's tail.
+  let refetch: PromptLedgerRecord[];
+  try {
+    refetch = await readPromptLedgerRecordsAsync(ledgerPath, {
+      maxBytes: RECONCILE_LEDGER_MAX_BYTES,
+    });
+  } catch (error) {
+    warnIfLedgerOversized(error, sessionId, 'refetch');
+    return;
+  }
+  if (refetch.length !== snapshotLength) return;
+  const record: PromptLedgerTerminalRecord =
+    outcome === 'interrupted'
+      ? {
+          v: 1,
+          promptId,
+          terminal: 'interrupted',
+          code: 'daemon_lost',
+          at: Date.now(),
+        }
+      : {
+          v: 1,
+          promptId,
+          terminal: 'completed',
+          stopReason: 'reconstructed_from_transcript',
+          at: Date.now(),
+        };
+  try {
+    appendPromptLedgerRecord(ledgerPath, record);
+    notifyRestartRecoveryLedgerChanged(ledgerPath);
+  } catch {
+    // Best-effort: the dangling prompt stays unknown.
+  }
 }
 
 /**
@@ -346,15 +696,16 @@ const RECENT_TERMINALS_TAIL_BYTES = 256 * 1024;
  * when there is no ledger evidence (field omitted entirely — old clients
  * and no-ledger sessions see the exact pre-existing response shape).
  */
-export function readRecentPromptTerminals(
+export async function readRecentPromptTerminals(
   sessionService: SessionService,
   sessionId: string,
-): PromptLedgerTerminalRecord[] | undefined {
+): Promise<PromptLedgerTerminalRecord[] | undefined> {
   try {
     const terminals = recentPromptTerminalRecords(
-      readPromptLedgerRecords(sessionService.getPromptLedgerPath(sessionId), {
-        tailBytes: RECENT_TERMINALS_TAIL_BYTES,
-      }),
+      await readPromptLedgerRecordsAsync(
+        sessionService.getPromptLedgerPath(sessionId),
+        { tailBytes: RECENT_TERMINALS_TAIL_BYTES },
+      ),
     );
     return terminals.length > 0 ? terminals : undefined;
   } catch {

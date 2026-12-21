@@ -17,11 +17,17 @@
  * `qwen-serve-streaming.test.ts`, backed by the local fake OpenAI server.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs';
@@ -34,12 +40,19 @@ import {
   DaemonHttpError,
   type DaemonSessionSummary,
 } from '@qwen-code/sdk';
+import { isNonBlockingAccepted } from '@qwen-code/sdk/daemon';
 import { AcpWsTransport } from '@qwen-code/sdk/daemon/transports';
 import {
   SESSION_TRANSCRIPT_MAX_INDEX_BYTES,
   Storage,
   type ChatRecord,
 } from '@qwen-code/qwen-code-core';
+import { isNativeDirectoryPickerAvailable } from '../../packages/cli/src/serve/native-directory-picker.js';
+import {
+  isLocalPathOpenAvailable,
+  isLocalTerminalAvailable,
+} from '../../packages/cli/src/serve/local-path-open.js';
+import { isGitAvailable } from '../../packages/cli/src/serve/git-availability.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Match the rest of the integration suite: prefer the bundled CLI
@@ -53,13 +66,35 @@ const CLI_BIN =
   process.env['TEST_CLI_PATH'] ??
   path.resolve(__dirname, '../../packages/cli/dist/index.js');
 const TOKEN = 'integration-test-token';
+// The ACP child's `initialize` handshake gets 10s by default, which is a
+// budget for an interactive desktop, not for a shard sharing a 128-core ECS
+// host with ~30 other jobs. Run 33633418567 lost `honors and reserves a
+// normalized caller-supplied session ID` to three ~10s
+// `AcpSessionBridge initialize timed out` attempts and a 504 on the
+// sandbox:docker leg while the same commit's sandbox:none shards passed —
+// the same signature #10605 diagnosed in run 33351032808. Nothing here
+// asserts the handshake budget, so raise it for the spawned daemon only.
+const ACP_INITIALIZE_TIMEOUT_MS = 60_000;
 const REPO_ROOT = path.resolve(__dirname, '../..');
 
 let daemon: ChildProcess;
+let daemonStderr = '';
 let homeDir = '';
 let port = 0;
 let base = '';
 let client: DaemonClient;
+// The daemon evaluates isNativeDirectoryPickerAvailable() in its own process
+// at boot. Probe once at spawn time (same host, same uid, same relevant env)
+// so the expectation matches the daemon's boot-time view; re-probing at
+// assertion time minutes later diverged when the host's GUI session state
+// drifted mid-run (red macOS E2E runs after #9406, tracked in #10453).
+let nativeDirectoryPickerAtBoot = false;
+// Same boot-time probe pinning as above, for the workspace_local_open tag.
+let localPathOpenAtBoot = false;
+// Same boot-time probe pinning as above, for the workspace_local_terminal tag.
+let localTerminalOpenAtBoot = false;
+// Same boot-time probe pinning as above, for the git_workspace_clone tag.
+let gitAvailableAtBoot = false;
 
 function writePersistedTranscript(
   sessionId: string,
@@ -111,6 +146,36 @@ function chatRecord(
 
 beforeAll(async () => {
   homeDir = mkdtempSync(path.join(tmpdir(), 'qwen-serve-routes-home-'));
+  mkdirSync(path.join(homeDir, '.qwen'));
+  writeFileSync(
+    path.join(homeDir, '.qwen', 'settings.json'),
+    JSON.stringify({
+      model: { reasoningEffort: 'none' },
+      modelProviders: {
+        openai: [
+          {
+            id: 'qwen-startup-test',
+            name: 'Startup test',
+            baseUrl: 'http://127.0.0.1:9/v1',
+            envKey: 'OPENAI_API_KEY',
+            generationConfig: { contextWindowSize: 200_000 },
+            capabilities: {
+              reasoning: {
+                thinking: true,
+                efforts: ['low', 'high'],
+                defaultEffort: 'low',
+                disableField: 'reasoning_effort',
+              },
+            },
+          },
+        ],
+      },
+    }),
+  );
+  nativeDirectoryPickerAtBoot = isNativeDirectoryPickerAvailable();
+  localPathOpenAtBoot = isLocalPathOpenAvailable();
+  localTerminalOpenAtBoot = isLocalTerminalAvailable();
+  gitAvailableAtBoot = isGitAvailable();
   daemon = spawn(
     process.execPath,
     [
@@ -130,6 +195,11 @@ beforeAll(async () => {
       // / IDE-launcher environments.
       '--workspace',
       REPO_ROOT,
+      // This fixture creates fresh children to exercise unrelated route
+      // contracts, whose setup must remain deterministic on loaded CI hosts.
+      '--no-load-admission',
+      '--initialize-timeout-ms',
+      String(ACP_INITIALIZE_TIMEOUT_MS),
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -163,6 +233,10 @@ beforeAll(async () => {
       },
     },
   );
+  daemonStderr = '';
+  daemon.stderr!.on('data', (chunk: Buffer) => {
+    daemonStderr += chunk.toString();
+  });
   // Read stdout until we see the listening line + parse the port.
   port = await new Promise<number>((resolve, reject) => {
     let buf = '';
@@ -284,7 +358,7 @@ describe('qwen serve — capabilities envelope', () => {
     expect(caps.v).toBe(1);
     expect(caps.mode).toBe('http-bridge');
     // Order must match `SERVE_CAPABILITY_REGISTRY` in
-    // `packages/cli/src/serve/capabilities.ts` and the unit-level
+    // `packages/sdk-typescript/src/daemon/capabilities.ts` and the unit-level
     // baseline features in `packages/cli/src/serve/server.test.ts`.
     //
     // Conditional tags absent under this suite's spawn flags (no
@@ -292,7 +366,13 @@ describe('qwen serve — capabilities envelope', () => {
     // rate-limit opt-in, no `--channel`, no configured batch ASR model):
     // `require_auth`, `allow_origin`, `cdp_tunnel_over_ws`,
     // `prompt_absolute_deadline`, `writer_idle_timeout`,
-    // `workspace_voice_transcription`, `rate_limit`, `channel_reload`.
+    // `workspace_voice_transcription`, `rate_limit`.
+    // `native_directory_picker` is host-conditional (the daemon host's GUI
+    // environment, not a spawn flag) and is spliced at its registry
+    // position below, using the boot-time probe captured when the daemon
+    // was spawned rather than a fresh probe at assertion time.
+    // `git_workspace_clone` is host-conditional too (the daemon host's
+    // `git` binary) and is spliced the same way.
     // Pool tags (`mcp_workspace_pool`, `mcp_pool_restart`) ARE present
     // because the workspace MCP pool is on by default, as are
     // `workspace_settings`, `workspace_permissions`, `workspace_voice`,
@@ -300,33 +380,73 @@ describe('qwen serve — capabilities envelope', () => {
     // `scheduled_task_session_reuse` appears only after the managed runtime
     // mounts, so the fast-path bootstrap and runtime envelopes legitimately
     // differ by that tag. Its transition is covered by the serve startup tests.
+    // `workspace_runtime_stop` skews the same way (#12490): stop readiness
+    // depends on the mounted runtime's bridge, which the bootstrap envelope
+    // cannot see, so the tag appears only once the runtime app serves the
+    // envelope.
+    // `channel_reload` also appears once the runtime channel manager mounts.
+    // `turn_skill_file_snapshot`, `turn_skill_session_effects_check`,
+    // `turn_extension_store_lease`, and `session_retire_if_idle` skew the same
+    // way: each depends on the mounted runtime's trusted local bridge, which
+    // the bootstrap envelope cannot inspect.
     expect(
       caps.features.filter(
-        (feature) => feature !== 'scheduled_task_session_reuse',
+        (feature) =>
+          feature !== 'scheduled_task_session_reuse' &&
+          feature !== 'workspace_runtime_stop' &&
+          feature !== 'channel_reload' &&
+          feature !== 'turn_skill_file_snapshot' &&
+          feature !== 'turn_skill_session_effects_check' &&
+          feature !== 'turn_extension_store_lease' &&
+          feature !== 'session_retire_if_idle',
       ),
     ).toEqual([
       'health',
       'daemon_status',
+      'daemon_status_lightweight',
+      'daemon_update',
       'capabilities',
       'session_create',
+      'session_startup_config',
       'session_id_override',
       'session_scope_override',
       'session_load',
       'session_resume',
       'unstable_session_resume',
       'session_list',
+      'session_last_user_prompt_sort',
+      'session_recency_sort',
+      'session_parent_activity_sort',
+      'session_created_at_sort',
+      'session_archived_at_sort',
+      'session_catalog_batch',
       'session_info',
       'session_source_metadata',
       'session_side_task',
+      'session_sub_session_send',
+      'session_sub_session_send_daemon',
       'session_prompt',
+      'session_references',
       'session_turn_status',
+      'session_turn_feedback',
       'session_attachments',
+      'session_attachment_chunk_upload',
+      'session_attachment_list',
       'session_mid_turn_message_mutation',
       'session_mid_turn_message_query',
+      'session_mid_turn_send_now',
+      'session_mid_turn_reorder',
+      'session_async_user_questions',
       'session_cancel',
       'session_events',
+      'session_events_multiplex',
       'session_artifacts',
       'session_artifacts_persistence',
+      'session_artifact_library',
+      'workspace_artifact_library',
+      'workspace_artifact_library_stream',
+      'session_sources',
+      'generated_ui_state',
       'slow_client_warning',
       'typed_event_schema',
       'session_set_model',
@@ -336,13 +456,18 @@ describe('qwen serve — capabilities envelope', () => {
       'permission_vote',
       'workspace_mcp',
       'workspace_skills',
+      'workspace_skills_config_runtime',
       'workspace_providers',
       'workspace_acp_preheat',
       'workspace_acp_status',
       'auth_provider_install',
       'workspace_memory',
+      'memory_import_v1',
       'workspace_memory_remember',
+      'workspace_memory_remember_project_scope',
+      'workspace_memory_remember_user_scope',
       'workspace_memory_forget',
+      'workspace_memory_forget_scope',
       'workspace_memory_dream',
       'workspace_agents',
       'workspace_agent_generate',
@@ -352,18 +477,30 @@ describe('qwen serve — capabilities envelope', () => {
       'session_context_usage',
       'session_supported_commands',
       'session_tasks',
+      'session_agents',
+      'session_agent_trace',
+      'scheduled_task_owner_selection',
+      'scheduled_task_gate',
+      'autofix_pr_watches',
+      'autofix_pr_watches_batch',
       'session_monitor_tool_correlation',
       'session_stats',
       'session_lsp',
+      'session_resources',
       'session_status',
       'session_close',
       'session_archive',
+      'session_archive_idle_guard',
+      'session_delete_idle_guard',
       'session_storage_conflict_repair',
       'session_metadata',
       'session_organization',
       'session_export',
+      'standalone_sessions_v1',
+      'standalone_session_options_v1',
       'session_transcript',
       'session_transcript_pagination',
+      'session_turn_navigation',
       'mcp_guardrails',
       'workspace_mcp_manage',
       'mcp_guardrail_events',
@@ -373,53 +510,224 @@ describe('qwen serve — capabilities envelope', () => {
       'workspace_file_read_cursor',
       'workspace_file_write',
       'workspace_file_upload',
+      'session_transcript_compact',
+      'workspace_file_delete',
+      'workspace_directory_create',
+      'workspace_directory_delete',
       'session_approval_mode_control',
       'workspace_tool_toggle',
-      'workspace_skill_toggle',
-      'workspace_skill_batch_toggle',
+      'workspace_skill_settings_toggle',
+      'workspace_skill_settings_batch_toggle',
+      'user_skill_activation',
+      'workspace_session_refresh',
       'extension_batch_activation_v2',
+      'extension_activation_explicit_refresh',
       'workspace_skill_manage',
+      'skill_archive_install',
+      'skill_zip_file_source',
+      'web_shell_brand',
       'workspace_settings',
+      'workspace_model_preferences',
       'workspace_permissions',
       'workspace_voice',
       'workspace_trust',
+      'workspace_trust_grant',
+      'workspace_trust_hot_reload',
       'workspace_init',
       'workspace_github_setup',
       'workspace_github_prs',
+      'workspace_github_prs_refresh',
+      'workspace_github_pr_files',
+      'workspace_github_pr_resolve',
+      'workspace_github_pr_decision',
+      'workspace_github_pr_actions',
+      'workspace_github_pr_discussion',
+      'workspace_git_log_exclude_refs',
+      'workspace_git_worktrees',
+      'workspace_git_check_ignore',
+      'workspace_input_history',
+      'workspace_input_history_metadata',
       'workspace_mcp_restart',
       'session_recap',
+      'session_recap_cached',
+      'session_title_suggestion',
+      'session_mod_rows',
       'session_generation',
       'workspace_generation',
+      'workspace_generation_options',
       'session_btw',
+      'session_btw_stream',
       'mcp_workspace_pool',
       'mcp_pool_restart',
       'auth_device_flow',
       'permission_mediation',
       'non_blocking_prompt',
       'session_language',
+      'user_language_sync',
+      'session_message_deletion',
       'session_rewind',
       'workspace_hooks',
       'session_hooks',
       'workspace_extensions',
       'session_branch',
+      'session_branch_worktree',
       'workspace_reload',
+      'workspace_model_reload',
       'channel_delivery',
+      'scheduled_task_multi_delivery',
       'channel_control',
       'channel_management',
+      'channel_delete_config_loss_convergence',
       'workspace_channel_observed_contacts',
+      'dynamic_workspace_registration',
       'persistent_workspace_registration',
+      'workspace_order',
       'workspace_display_name',
+      'scratch_workspace_registration',
+      ...(gitAvailableAtBoot ? ['git_workspace_clone'] : []),
       'workspace_runtime_removal',
+      ...(nativeDirectoryPickerAtBoot ? ['native_directory_picker'] : []),
+      'workspace_runtime',
+      'workspace_directories',
+      ...(localPathOpenAtBoot ? ['workspace_local_open'] : []),
+      ...(localTerminalOpenAtBoot ? ['workspace_local_terminal'] : []),
       'workspace_qualified_rest_core',
       'extension_management_v2',
+      'extension_list_details',
+      'extension_state',
       'extension_git_credentials',
+      'extension_local_path_install',
+      'local_extension_atomic_update_v1',
+      'versioned_workspace_extensions',
       'workspace_persisted_transcript',
       'workspace_session_export',
       'workspace_archived_session_export',
       'workspace_session_live_state',
+      'workspace_session_live_state_batch',
+      'restart_recovery',
+      'restart_recovery_dismiss',
       'workspace_session_metadata',
+      'session_pr_refresh',
+      'session_pr_actions',
+      'session_pr_merge',
+      'session_pr_unbind',
+      'session_worktree_persistence_v1',
+      'session_worktree_reset_v1',
+      'session_worktree_restore_v1',
+      'session_worktree_branch_v1',
+      'session_worktree_handoff_v1',
+      'session_move_v1',
       'voice_transcribe',
+      'web_terminal',
+      'session_search_stream',
+      'session_automatic_memory_opt_out',
+      'session_external_records',
     ]);
+  });
+
+  it('mounts the legacy, workspace-qualified, and standalone title suggestion routes', async () => {
+    const absentId = randomUUID();
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TOKEN}`,
+    };
+
+    const legacyMissing = await fetch(
+      `${base}/session/${absentId}/title/suggest`,
+      { method: 'POST', headers, body: '{}' },
+    );
+    expect(legacyMissing.status).toBe(404);
+    expect(await legacyMissing.json()).toMatchObject({
+      code: 'session_not_found',
+    });
+
+    const invalidId = await fetch(`${base}/session/..%2Fescape/title/suggest`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    expect(invalidId.status).toBe(400);
+    expect(await invalidId.json()).toMatchObject({
+      code: 'invalid_session_id',
+    });
+
+    const workspaceMissing = await fetch(
+      `${base}/workspaces/${encodeURIComponent(REPO_ROOT)}/session/${absentId}/title/suggest`,
+      { method: 'POST', headers, body: '{}' },
+    );
+    expect(workspaceMissing.status).toBe(404);
+    expect(await workspaceMissing.json()).toMatchObject({
+      code: 'session_not_found',
+    });
+
+    const standaloneBadBody = await fetch(
+      `${base}/standalone/sessions/${absentId}/title/suggest`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ unexpected: true }),
+      },
+    );
+    expect(standaloneBadBody.status).toBe(400);
+    expect(await standaloneBadBody.json()).toMatchObject({
+      code: 'invalid_request',
+    });
+
+    const standaloneMissing = await fetch(
+      `${base}/standalone/sessions/${absentId}/title/suggest`,
+      { method: 'POST', headers, body: '{}' },
+    );
+    expect(standaloneMissing.status).toBe(404);
+    expect(await standaloneMissing.json()).toMatchObject({
+      code: 'standalone_session_not_found',
+    });
+  });
+});
+
+describe('qwen serve — local Extension install', () => {
+  it('installs an absolute daemon-local directory into managed storage', async () => {
+    const source = path.join(homeDir, 'local-extension-source');
+    mkdirSync(source, { recursive: true });
+    writeFileSync(
+      path.join(source, 'qwen-extension.json'),
+      JSON.stringify({
+        name: 'daemon-local-path-e2e',
+        version: '1.0.0',
+      }),
+      'utf8',
+    );
+
+    const accepted = await client.installExtension({ source, consent: true });
+    await expect
+      .poll(
+        async () =>
+          (await client.extensionOperationStatus(accepted.operationId)).status,
+        { timeout: 10_000 },
+      )
+      .toBe('succeeded');
+
+    const operation = await client.extensionOperationStatus(
+      accepted.operationId,
+    );
+    expect(operation.result).toMatchObject({
+      status: 'installed',
+      source,
+      name: 'daemon-local-path-e2e',
+    });
+    const status = await client.workspaceExtensions();
+    const installed = status.extensions.find(
+      (extension) => extension.name === 'daemon-local-path-e2e',
+    );
+    expect(installed).toMatchObject({
+      source,
+      installType: 'local',
+    });
+    expect(installed?.path).not.toBe(source);
+    expect(
+      installed?.path.startsWith(
+        `${path.join(homeDir, '.qwen', 'extensions')}${path.sep}`,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -460,6 +768,57 @@ describe('qwen serve — transcript paging route', () => {
       second.events.every((event) => event.type === 'session_update'),
     ).toBe(true);
     expect(second.events.some((event) => 'id' in event)).toBe(false);
+  });
+
+  it('indexes and opens frozen turns through the real daemon owner path', async () => {
+    const sessionId = '99999999-aaaa-bbbb-cccc-111111111112';
+    const filePath = writePersistedTranscript(sessionId, [
+      chatRecord(sessionId, 'u1', null, 'first prompt'),
+      chatRecord(sessionId, 'a1', 'u1', 'first answer'),
+      chatRecord(sessionId, 'u2', 'a1', 'second prompt'),
+      chatRecord(sessionId, 'a2', 'u2', 'second answer'),
+    ]);
+
+    const initial = await client.getSessionTurnIndexPage(sessionId, {
+      limit: 10,
+    });
+    expect(initial.totalTurns).toBe(2);
+    expect(initial.turns.map((turn) => turn.turnId)).toEqual(['u1', 'u2']);
+
+    const anchored = await client.getSessionTranscriptPage(sessionId, {
+      atRecordId: 'u2',
+      snapshot: initial.snapshot,
+      limit: 2,
+    });
+    expect(anchored.targetRecordId).toBe('u2');
+    expect(anchored.hasOlder).toBe(true);
+
+    appendFileSync(
+      filePath,
+      `${JSON.stringify(chatRecord(sessionId, 'u3', 'a2', 'third prompt'))}\n`,
+      'utf8',
+    );
+    const frozen = await client.getSessionTurnIndexPage(sessionId, {
+      snapshot: initial.snapshot,
+      start: 0,
+      limit: 10,
+    });
+    const fresh = await client.getSessionTurnIndexPage(sessionId, {
+      limit: 10,
+    });
+    expect(frozen.totalTurns).toBe(2);
+    expect(fresh.totalTurns).toBe(3);
+
+    const tampered = `${initial.snapshot[0] === 'A' ? 'B' : 'A'}${initial.snapshot.slice(1)}`;
+    await expect(
+      client.getSessionTurnIndexPage(sessionId, {
+        snapshot: tampered,
+        start: 0,
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      body: { code: 'invalid_transcript_cursor' },
+    } satisfies Partial<DaemonHttpError>);
   });
 
   it('maps transcript request validation errors through the real daemon', async () => {
@@ -583,27 +942,34 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
   });
 
   it('honors and reserves a normalized caller-supplied session ID', async () => {
-    const requestedId = '550E8400-E29B-41D4-A716-446655440000';
+    // Fresh id per attempt: vitest `retry` re-enters this body against the
+    // same long-lived daemon, and a fixed id turns one timed-out create into
+    // deterministic 409 session_id_conflict failures on every retry — the
+    // session a failed attempt left live (or abandoned-but-later-registered)
+    // still owns the reservation the retry's first POST collides with. The
+    // ACP_INITIALIZE_TIMEOUT_MS note above names the load class.
+    const requestedId = randomUUID().toUpperCase();
     const normalizedId = requestedId.toLowerCase();
-    const created = await fetch(`${base}/session`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${TOKEN}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        cwd: REPO_ROOT,
-        sessionId: requestedId,
-        sessionScope: 'single',
-      }),
-    });
-    expect(created.status).toBe(200);
-    await expect(created.json()).resolves.toMatchObject({
-      sessionId: normalizedId,
-      attached: false,
-    });
-
     try {
+      const created = await fetch(`${base}/session`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          cwd: REPO_ROOT,
+          sessionId: requestedId,
+          sessionScope: 'single',
+        }),
+      });
+      const createdBody = await created.json();
+      expect(created.status, JSON.stringify(createdBody)).toBe(200);
+      expect(createdBody).toMatchObject({
+        sessionId: normalizedId,
+        attached: false,
+      });
+
       let conflict: unknown;
       try {
         await client.createOrAttachSession({
@@ -678,6 +1044,315 @@ describe('qwen serve — POST /session validation + concurrent coalescing', () =
     expect(a.sessionId).toBe(b.sessionId);
     // Exactly one of the two reports `attached: false` (the spawn owner).
     expect([a.attached, b.attached].sort()).toEqual([false, true]);
+  });
+
+  it('confirms real model-only startup and the cached model notification', async () => {
+    const modelServiceId = 'qwen-startup-test(openai)';
+    const session = await client.createOrAttachSession({
+      workspaceCwd: REPO_ROOT,
+      startupConfig: { modelServiceId },
+    });
+    try {
+      expect(session).toMatchObject({
+        modelApplied: true,
+        startupConfigApplied: { modelServiceId },
+      });
+      expect(session.startupConfigApplied).not.toHaveProperty(
+        'reasoningEffort',
+      );
+      const status = await client.daemonStatus('full');
+      expect(
+        status.full?.sessions.find(
+          (entry) => entry.sessionId === session.sessionId,
+        )?.currentModelId,
+      ).toBe(modelServiceId);
+    } finally {
+      await client.closeSession(session.sessionId);
+    }
+  });
+
+  it('applies saved route preferences to idle and newly created tasks', async () => {
+    const workspace = client.workspaceByCwd(REPO_ROOT);
+    const { models } = await workspace.modelPreferences();
+    const route = models.find((model) => model.name === 'Startup test');
+    expect(route?.contextLimit).toBe(200_000);
+
+    const key = route!.key;
+    const startupConfig = { modelServiceId: 'qwen-startup-test(openai)' };
+    const create = () =>
+      client.createOrAttachSession({
+        workspaceCwd: REPO_ROOT,
+        sessionId: randomUUID(),
+        startupConfig,
+      });
+
+    const first = await create();
+    let secondId: string | undefined;
+    try {
+      await workspace.updateModelPreferences({
+        scope: 'user',
+        changes: [
+          { key, contextWindow: 128_000, reasoning: { effort: 'high' } },
+        ],
+      });
+      const second = await create();
+      secondId = second.sessionId;
+      expect(await client.sessionContextUsage(first.sessionId)).toMatchObject({
+        usage: { contextWindowSize: 128_000 },
+      });
+      expect(await client.sessionContextUsage(second.sessionId)).toMatchObject({
+        usage: { contextWindowSize: 128_000 },
+      });
+      const firstConfig = await client.sessionContext(
+        first.sessionId,
+        first.clientId,
+      );
+      const secondConfig = await client.sessionContext(
+        second.sessionId,
+        second.clientId,
+      );
+      expect(firstConfig.state.configOptions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'reasoning_effort',
+            currentValue: 'high',
+          }),
+        ]),
+      );
+      expect(secondConfig.state.configOptions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'reasoning_effort',
+            currentValue: 'high',
+          }),
+        ]),
+      );
+      const readback = await workspace.modelPreferences();
+      expect(
+        readback.models.find(({ key: modelKey }) => modelKey === key)?.values
+          .user.reasoning?.effort,
+      ).toBe('high');
+    } finally {
+      await workspace.updateModelPreferences({
+        scope: 'user',
+        changes: [{ key, contextWindow: null, reasoning: { effort: null } }],
+      });
+      await client.closeSession(first.sessionId);
+      if (secondId) await client.closeSession(secondId);
+    }
+  });
+
+  it('applies high over shared none and tears down only rejected startup selections', async () => {
+    const modelServiceId = 'qwen-startup-test(openai)';
+    const session = await client.createOrAttachSession({
+      workspaceCwd: REPO_ROOT,
+      startupConfig: { modelServiceId, reasoningEffort: 'high' },
+    });
+    try {
+      expect(session.startupConfigApplied).toEqual({
+        modelServiceId,
+        reasoningEffort: 'high',
+        effectiveReasoning: { state: 'enabled', effort: 'high' },
+      });
+      const context = await client.sessionContext(
+        session.sessionId,
+        session.clientId,
+      );
+      expect(context.state.configOptions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'reasoning_effort',
+            currentValue: 'high',
+          }),
+        ]),
+      );
+    } finally {
+      await client.closeSession(session.sessionId);
+    }
+    const sessionId = randomUUID();
+    const failed = await fetch(`${base}/session`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        cwd: REPO_ROOT,
+        sessionId,
+        startupConfig: { modelServiceId, reasoningEffort: 'max' },
+      }),
+    });
+    const failureBody = await failed.json();
+    expect(failed.status, JSON.stringify(failureBody)).toBe(422);
+    expect(failureBody).toMatchObject({
+      code: 'startup_config_rejected',
+    });
+    const missing = await fetch(`${base}/session/${sessionId}`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it.each([
+    { saved: 'none', first: 'picker' },
+    { saved: undefined, first: 'picker' },
+    { saved: undefined, first: 'command' },
+  ] as const)(
+    'keeps reasoning effort scoped with default $saved and $first first',
+    async ({ saved, first }) => {
+      const settingsPath = path.join(homeDir, '.qwen', 'settings.json');
+      const original = readFileSync(settingsPath, 'utf-8');
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          ...JSON.parse(original),
+          model: { reasoningEffort: saved },
+        }),
+      );
+      const sessions: string[] = [];
+      const create = async () => {
+        const session = await client.createOrAttachSession({
+          workspaceCwd: REPO_ROOT,
+          sessionScope: 'thread',
+          startupConfig: { modelServiceId: 'qwen-startup-test(openai)' },
+        });
+        sessions.push(session.sessionId);
+        return session;
+      };
+      const readOptions = async (session: Awaited<ReturnType<typeof create>>) =>
+        (await client.sessionContext(session.sessionId, session.clientId)).state
+          .configOptions;
+      const option = (value: string) =>
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'reasoning_effort',
+            currentValue: value,
+          }),
+        ]);
+      const choose = async (
+        session: Awaited<ReturnType<typeof create>>,
+        entry: 'picker' | 'command',
+        value: 'high' | 'low',
+      ) => {
+        const shouldPersist = saved === undefined && value === 'high';
+        if (entry === 'picker') {
+          const result = await client.setSessionConfigOption(
+            session.sessionId,
+            'reasoning_effort',
+            value,
+            { clientId: session.clientId, persistIfUnset: true },
+          );
+          expect(result).toMatchObject({
+            configOptions: option(value),
+            persisted: shouldPersist,
+          });
+        } else {
+          const signal = AbortSignal.timeout(15_000);
+          const accepted = await client.promptNonBlocking(
+            session.sessionId,
+            { prompt: [{ type: 'text', text: `/effort ${value}` }] },
+            signal,
+            session.clientId,
+          );
+          if (!isNonBlockingAccepted(accepted)) {
+            throw new Error('Expected a non-blocking prompt receipt');
+          }
+          const updates: unknown[] = [];
+          let completion;
+          for await (const event of client.subscribeEvents(session.sessionId, {
+            signal,
+            clientId: session.clientId,
+            lastEventId: accepted.lastEventId,
+            epoch: accepted.eventEpoch,
+          })) {
+            if (event.type === 'session_update') updates.push(event.data);
+            if (event.type === 'turn_complete' || event.type === 'turn_error') {
+              completion = event;
+              break;
+            }
+          }
+          expect(completion).toMatchObject({
+            type: 'turn_complete',
+            data: { promptId: accepted.promptId, stopReason: 'end_turn' },
+          });
+          expect(updates).toContainEqual(
+            expect.objectContaining({
+              update: expect.objectContaining({
+                sessionUpdate: 'config_option_update',
+                configOptions: option(value),
+                ...(shouldPersist
+                  ? {
+                      _meta: expect.objectContaining({
+                        'qwenCode/reasoningSelectionPersisted': true,
+                      }),
+                    }
+                  : {}),
+              }),
+            }),
+          );
+        }
+      };
+
+      try {
+        const firstTask = await create();
+        const secondTask = await create();
+        const beforeFirst = readFileSync(settingsPath, 'utf-8');
+        await choose(firstTask, first, 'high');
+        const afterFirst = readFileSync(settingsPath, 'utf-8');
+        if (saved === undefined) {
+          expect(JSON.parse(afterFirst).model.reasoningEffort).toBe('high');
+        } else {
+          expect(afterFirst).toBe(beforeFirst);
+        }
+
+        await choose(
+          secondTask,
+          first === 'picker' ? 'command' : 'picker',
+          'low',
+        );
+        await expect(readOptions(firstTask)).resolves.toEqual(option('high'));
+        await expect(readOptions(secondTask)).resolves.toEqual(option('low'));
+        expect(readFileSync(settingsPath, 'utf-8')).toBe(afterFirst);
+        await expect(readOptions(await create())).resolves.toEqual(
+          option(saved ?? 'high'),
+        );
+      } finally {
+        writeFileSync(settingsPath, original);
+        for (const sessionId of sessions) {
+          await client.closeSession(sessionId);
+        }
+      }
+    },
+  );
+
+  it('rolls back rejected standalone startup so its caller id can be reused', async () => {
+    const sessionId = randomUUID();
+    const modelServiceId = 'qwen-startup-test(openai)';
+    await expect(
+      client.createStandaloneSession({
+        sessionId,
+        startupConfig: { modelServiceId, reasoningEffort: 'max' },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      body: { code: 'startup_config_rejected' },
+    });
+    await expect(client.getStandaloneSession(sessionId)).rejects.toMatchObject({
+      status: 404,
+    });
+    const retried = await client.createStandaloneSession({
+      sessionId,
+      startupConfig: { modelServiceId, reasoningEffort: 'high' },
+    });
+    try {
+      expect(retried).toMatchObject({
+        sessionId,
+        modelApplied: true,
+        startupConfigApplied: { modelServiceId, reasoningEffort: 'high' },
+      });
+    } finally {
+      await client.closeSession(sessionId);
+    }
   });
 
   it('bad modelServiceId keeps the session alive on the default model', async () => {
@@ -940,6 +1615,112 @@ describe('qwen serve — DELETE /session/:id', () => {
   });
 });
 
+describe('qwen serve — session approval-mode recovery', () => {
+  it('restores Full Access, explicit overrides, and Plan execution mode after cold load', async () => {
+    const session = await client.createOrAttachSession({
+      workspaceCwd: REPO_ROOT,
+      sessionScope: 'thread',
+      sourceType: 'approval-mode-persistence-test',
+      sourceId: `cold-load-${Date.now()}`,
+    });
+    expect(session.clientId).toBeTypeOf('string');
+    expect(session.sourcePersisted).toBe(true);
+
+    try {
+      const waitUntilClosed = async () => {
+        await expect
+          .poll(
+            async () => {
+              try {
+                await client.sessionStatus(session.sessionId);
+                return false;
+              } catch (error) {
+                return error instanceof DaemonHttpError && error.status === 404;
+              }
+            },
+            { timeout: 15_000 },
+          )
+          .toBe(true);
+      };
+      await client.setSessionApprovalMode(session.sessionId, 'yolo');
+      await client.closeSession(session.sessionId);
+      await waitUntilClosed();
+
+      const restored = await client.loadSession(session.sessionId, {
+        workspaceCwd: REPO_ROOT,
+      });
+      expect(restored.attached).toBe(false);
+      const modes = restored.state.modes as { currentModeId?: string };
+      const configOptions = restored.state.configOptions as Array<{
+        id: string;
+        currentValue: string;
+      }>;
+
+      expect(modes.currentModeId).toBe('yolo');
+      expect(
+        configOptions.find((option) => option.id === 'mode'),
+      ).toMatchObject({ currentValue: 'yolo' });
+
+      await client.reload({ clientId: restored.clientId });
+      const afterReload = await client.loadSession(session.sessionId, {
+        workspaceCwd: REPO_ROOT,
+      });
+      expect(
+        (afterReload.state.modes as { currentModeId?: string }).currentModeId,
+      ).toBe('yolo');
+      await client.detachSession(session.sessionId, afterReload.clientId);
+
+      expect(restored.clientId).toBeTypeOf('string');
+      await client.closeSession(session.sessionId);
+      await waitUntilClosed();
+      const overridden = await client.loadSession(session.sessionId, {
+        workspaceCwd: REPO_ROOT,
+        approvalMode: 'default',
+      });
+      expect(overridden.attached).toBe(false);
+      expect(
+        (overridden.state.modes as { currentModeId?: string }).currentModeId,
+      ).toBe('default');
+
+      expect(overridden.clientId).toBeTypeOf('string');
+      await client.closeSession(session.sessionId);
+      await waitUntilClosed();
+      const restoredOverride = await client.loadSession(session.sessionId, {
+        workspaceCwd: REPO_ROOT,
+      });
+      expect(restoredOverride.attached).toBe(false);
+      expect(
+        (restoredOverride.state.modes as { currentModeId?: string })
+          .currentModeId,
+      ).toBe('default');
+
+      await client.setSessionApprovalMode(session.sessionId, 'yolo');
+      await client.setSessionApprovalMode(session.sessionId, 'yolo', {
+        planMode: true,
+      });
+      await client.setSessionApprovalMode(session.sessionId, 'auto-edit', {
+        planMode: true,
+      });
+      expect(restoredOverride.clientId).toBeTypeOf('string');
+      await client.closeSession(session.sessionId);
+      await waitUntilClosed();
+
+      const restoredPlan = await client.loadSession(session.sessionId, {
+        workspaceCwd: REPO_ROOT,
+      });
+      expect(restoredPlan.attached).toBe(false);
+      const planModes = restoredPlan.state.modes as {
+        currentModeId?: string;
+        _meta?: { planExecutionMode?: string };
+      };
+      expect(planModes.currentModeId).toBe('plan');
+      expect(planModes._meta?.planExecutionMode).toBe('auto-edit');
+    } finally {
+      await client.closeSession(session.sessionId).catch(() => undefined);
+    }
+  }, 45_000);
+});
+
 describe('qwen serve — PATCH /session/:id/metadata', () => {
   it('updates displayName', async () => {
     const session = await client.createOrAttachSession({
@@ -1051,5 +1832,166 @@ describe('qwen serve — prompt clientId admission', () => {
     // asynchronously; cancel so nothing lingers past the test.
     await client.cancel(session.sessionId, reattached.clientId).catch(() => {});
     await client.closeSession(session.sessionId);
+  });
+});
+
+describe('qwen serve — archive coordinator over real HTTP', () => {
+  it('preserves original transcript records through real HTTP archive and unarchive', async () => {
+    const sessionIds = [randomUUID(), randomUUID()];
+    // Titles unique per attempt keep unarchive off its retitle-on-collision
+    // path, which legitimately appends a custom_title record to the restored
+    // transcript; a retried attempt would otherwise collide with the previous
+    // attempt's restored sessions.
+    const titles = sessionIds.map((sessionId) => `archive me ${sessionId}`);
+    const activePaths = sessionIds.map((sessionId, index) =>
+      writePersistedTranscript(sessionId, [
+        chatRecord(sessionId, 'u-1', null, titles[index]!),
+        chatRecord(sessionId, 'a-1', 'u-1', 'assistant reply to preserve'),
+        {
+          uuid: 'system-1',
+          parentUuid: 'a-1',
+          sessionId,
+          timestamp: '2026-07-08T00:00:02.000Z',
+          type: 'system',
+          subtype: 'custom_title',
+          cwd: REPO_ROOT,
+          version: '1.0.0',
+          systemPayload: {
+            customTitle: titles[index]!,
+            titleSource: 'auto',
+          },
+        },
+      ]),
+    );
+    const archivedPaths = activePaths.map((activePath) =>
+      path.join(path.dirname(activePath), 'archive', path.basename(activePath)),
+    );
+    const transcriptBytes = activePaths.map((activePath) =>
+      readFileSync(activePath),
+    );
+
+    const archived = await client.archiveSessionsData(sessionIds, {
+      requireIdle: false,
+    });
+    expect(archived.archived).toEqual(sessionIds);
+    expect(archived.errors).toEqual([]);
+    for (const [index, activePath] of activePaths.entries()) {
+      expect(existsSync(activePath)).toBe(false);
+      expect(existsSync(archivedPaths[index]!)).toBe(true);
+      expect(readFileSync(archivedPaths[index]!)).toEqual(
+        transcriptBytes[index],
+      );
+    }
+
+    const unarchived = await client.unarchiveSessionsData(sessionIds);
+    expect(unarchived.unarchived).toEqual(sessionIds);
+    expect(unarchived.errors).toEqual([]);
+    for (const [index, activePath] of activePaths.entries()) {
+      expect(existsSync(activePath)).toBe(true);
+      expect(existsSync(archivedPaths[index]!)).toBe(false);
+      expect(readFileSync(activePath)).toEqual(transcriptBytes[index]);
+    }
+    expect(
+      (await fetch(`${base}/health`)).status,
+      'daemon remains healthy after both batches',
+    ).toBe(200);
+  });
+
+  it('refuses a dangling sidecar symlink over real HTTP and leaves the transcript active', async () => {
+    const sessionId = randomUUID();
+    const activePath = writePersistedTranscript(sessionId, [
+      chatRecord(sessionId, 'u-1', null, 'do not archive'),
+    ]);
+    const sidecarPath = activePath.replace(/\.jsonl$/, '.worktree.json');
+    symlinkSync(path.join(homeDir, 'missing-sidecar-target'), sidecarPath);
+    const archivedPath = path.join(
+      path.dirname(activePath),
+      'archive',
+      path.basename(activePath),
+    );
+
+    const result = await client.archiveSessionsData([sessionId], {
+      requireIdle: false,
+    });
+
+    expect(result.archived).toEqual([]);
+    expect(result.errors).toEqual([
+      expect.objectContaining({
+        sessionId,
+        error: expect.stringContaining('unsafe sidecar file type'),
+      }),
+    ]);
+    expect(existsSync(activePath)).toBe(true);
+    expect(existsSync(archivedPath)).toBe(false);
+  });
+
+  it('warns and unlinks a dangling sidecar symlink on real HTTP delete', async () => {
+    // Wait for the boot-time retention sweep to finish before planting the
+    // dangling symlink so the preserve warning below can only come from
+    // POST /sessions/delete, not from the background startup sweep.
+    await expect
+      .poll(() => daemonStderr, { timeout: 10_000 })
+      .toMatch(
+        /retention candidates|worktree retention (?:preserved state|paused)/,
+      );
+
+    const sessionId = randomUUID();
+    const activePath = writePersistedTranscript(sessionId, [
+      chatRecord(sessionId, 'u-1', null, `delete dangling ${sessionId}`),
+    ]);
+    const sidecarPath = activePath.replace(/\.jsonl$/, '.worktree.json');
+    symlinkSync(
+      path.join(homeDir, 'missing-delete-sidecar-target'),
+      sidecarPath,
+    );
+
+    const stderrStart = daemonStderr.length;
+    const result = await client.deleteSessionsData([sessionId]);
+
+    expect(result.removed).toEqual([sessionId]);
+    expect(result.errors).toEqual([]);
+    expect(existsSync(activePath)).toBe(false);
+    expect(lstatSync(sidecarPath, { throwIfNoEntry: false })).toBeUndefined();
+    await expect
+      .poll(() => daemonStderr.slice(stderrStart), { timeout: 5_000 })
+      .toContain(
+        `worktree cleanup preserved checkout action=delete session="${sessionId}" reason="unreadable sidecar (unsafe sidecar file type)"`,
+      );
+  });
+
+  it('logs worktree sidecar unlink failures to daemon stderr on real HTTP delete', async () => {
+    await expect
+      .poll(() => daemonStderr, { timeout: 10_000 })
+      .toMatch(
+        /retention candidates|worktree retention (?:preserved state|paused)/,
+      );
+
+    const sessionId = randomUUID();
+    const activePath = writePersistedTranscript(sessionId, [
+      chatRecord(sessionId, 'u-1', null, `delete eisdir ${sessionId}`),
+    ]);
+    const sidecarPath = activePath.replace(/\.jsonl$/, '.worktree.json');
+    // A directory at the sidecar path makes unlinkSync fail on every platform
+    // (EISDIR / EPERM), even under root or Windows.
+    mkdirSync(sidecarPath);
+
+    try {
+      const stderrStart = daemonStderr.length;
+      const result = await client.deleteSessionsData([sessionId]);
+
+      expect(result.removed).toEqual([sessionId]);
+      expect(result.errors).toEqual([]);
+      expect(existsSync(activePath)).toBe(false);
+      expect(lstatSync(sidecarPath, { throwIfNoEntry: false })).toBeDefined();
+      await expect
+        .poll(() => daemonStderr.slice(stderrStart), { timeout: 5_000 })
+        .toMatch(
+          new RegExp(
+            `qwen serve: worktree sidecar not removed: .*${sessionId}\\.worktree\\.json`,
+          ),
+        );
+    } finally {
+      rmSync(sidecarPath, { recursive: true, force: true });
+    }
   });
 });

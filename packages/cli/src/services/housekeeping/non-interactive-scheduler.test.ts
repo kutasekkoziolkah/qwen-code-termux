@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Config } from '@qwen-code/qwen-code-core';
+import { sessionIdContext } from '@qwen-code/qwen-code-core/utils/sessionIdContext.js';
 import type { LoadedSettings } from '../../config/settings.js';
 
 const mocks = vi.hoisted(() => ({
@@ -16,18 +17,21 @@ const mocks = vi.hoisted(() => ({
   runThrottledOnce: vi.fn(),
 }));
 
-vi.mock('../../utils/housekeeping/cleanup.js', async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import('../../utils/housekeeping/cleanup.js')
-    >();
-  return {
-    ...actual,
-    cleanupOldOpenAILogs: mocks.cleanupOldOpenAILogs,
-  };
-});
+vi.mock(
+  '@qwen-code/serve/support/utils/housekeeping/cleanup.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/serve/support/utils/housekeeping/cleanup.js')
+      >();
+    return {
+      ...actual,
+      cleanupOldOpenAILogs: mocks.cleanupOldOpenAILogs,
+    };
+  },
+);
 
-vi.mock('../../utils/housekeeping/throttledOnce.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/housekeeping/throttledOnce.js', () => ({
   runThrottledOnce: mocks.runThrottledOnce,
 }));
 
@@ -40,11 +44,15 @@ import {
 const MS_PER_MINUTE = 60 * 1000;
 const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 
-function makeConfig(logDir: string): Config {
+function makeConfig(
+  logDir: string,
+  sessionId = 'housekeeping-session',
+): Config {
   return {
     getContentGeneratorConfig: () => ({ openAILoggingDir: logDir }),
     getModelsConfig: () => ({ getGenerationConfig: () => ({}) }),
     getWorkingDir: () => process.cwd(),
+    getSessionId: () => sessionId,
   } as unknown as Config;
 }
 
@@ -64,8 +72,10 @@ describe('non-interactive OpenAI log housekeeping', () => {
 
   beforeEach(async () => {
     await _resetNonInteractiveForTesting();
-    qwenHome = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'qwen-noninteractive-housekeeping-'),
+    qwenHome = fs.realpathSync.native(
+      fs.mkdtempSync(
+        path.join(os.tmpdir(), 'qwen-noninteractive-housekeeping-'),
+      ),
     );
     vi.stubEnv('QWEN_HOME', qwenHome);
     mocks.cleanupOldOpenAILogs.mockReset();
@@ -144,6 +154,56 @@ describe('non-interactive OpenAI log housekeeping', () => {
     expect(mocks.cleanupOldOpenAILogs.mock.calls[1]?.[0].logDir).toBe(
       secondDir,
     );
+  });
+
+  it('keeps process-scoped cleanup outside session contexts', async () => {
+    const firstDir = path.join(qwenHome, 'first');
+    const secondDir = path.join(qwenHome, 'second');
+    const observedContexts: Array<string | undefined> = [];
+    mocks.cleanupOldOpenAILogs.mockImplementation(async () => {
+      observedContexts.push(sessionIdContext.getStore());
+      return { removed: 0, errors: 0, completed: true };
+    });
+
+    sessionIdContext.run('session-a', () => {
+      startNonInteractiveOpenAILogHousekeeping(
+        makeConfig(firstDir, 'session-a'),
+        makeSettings(),
+      );
+    });
+    sessionIdContext.run('session-b', () => {
+      startNonInteractiveOpenAILogHousekeeping(
+        makeConfig(secondDir, 'session-b'),
+        makeSettings(),
+      );
+    });
+
+    await vi.waitFor(() => expect(observedContexts).toHaveLength(2));
+    expect(observedContexts).toEqual([undefined, undefined]);
+  });
+
+  it('keeps a failing start outside the spawning session context', async () => {
+    // Pins the START-side sessionIdContext.exit: production starts
+    // housekeeping from inside a session's context, and a target-resolution
+    // failure there logs through the module debugLogger — that error line
+    // must not route into the spawning session's debug file.
+    const observed: Array<string | undefined> = [];
+    const throwingConfig = {
+      getContentGeneratorConfig: () => {
+        observed.push(sessionIdContext.getStore());
+        throw new Error('target resolution failed');
+      },
+      getModelsConfig: () => ({ getGenerationConfig: () => ({}) }),
+      getWorkingDir: () => process.cwd(),
+      getSessionId: () => 'session-a',
+    } as unknown as Config;
+
+    sessionIdContext.run('session-a', () => {
+      startNonInteractiveOpenAILogHousekeeping(throwingConfig, makeSettings());
+    });
+
+    expect(observed).toEqual([undefined]);
+    expect(mocks.cleanupOldOpenAILogs).not.toHaveBeenCalled();
   });
 
   it('uses ModelsConfig as the fallback for the CLI logging directory', async () => {
@@ -279,6 +339,28 @@ describe('non-interactive OpenAI log housekeeping', () => {
       expect(mocks.runThrottledOnce).toHaveBeenCalledOnce(),
     );
 
+    await vi.advanceTimersByTimeAsync(10 * MS_PER_MINUTE - 1);
+    expect(mocks.runThrottledOnce).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.runThrottledOnce).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries an incomplete cleanup after ten minutes instead of retiring the job', async () => {
+    vi.useFakeTimers();
+    mocks.runThrottledOnce
+      .mockResolvedValueOnce({ status: 'incomplete' })
+      .mockResolvedValue({ status: 'completed' });
+
+    startNonInteractiveOpenAILogHousekeeping(
+      makeConfig(path.join(qwenHome, 'logs')),
+      makeSettings(),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.runThrottledOnce).toHaveBeenCalledOnce(),
+    );
+
+    // The job stays registered, so the start-side dedup guard never recreates
+    // it: without this retry the process would never sweep OpenAI logs again.
     await vi.advanceTimersByTimeAsync(10 * MS_PER_MINUTE - 1);
     expect(mocks.runThrottledOnce).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);

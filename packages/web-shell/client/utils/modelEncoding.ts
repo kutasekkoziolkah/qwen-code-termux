@@ -31,3 +31,69 @@ export function decodeVisionModelForPicker(storedValue: string): string {
   }
   return selector;
 }
+
+export function resolveFastModelForPicker(
+  storedValue: string,
+  models: readonly {
+    id: string;
+    baseModelId?: string;
+    authType?: string;
+    baseUrl?: string;
+  }[],
+): string {
+  const [selector, baseUrl] = storedValue.split('\0');
+  const normalizeUrl = (url: string) => {
+    try {
+      const parsed = new URL(url);
+      parsed.username = '';
+      parsed.password = '';
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.href;
+    } catch {
+      return url;
+    }
+  };
+  const matches = models.filter((model) => {
+    const bareId = model.baseModelId ?? extractBareModelId(model.id);
+    const qualified = model.authType
+      ? `${model.authType}:${bareId}`
+      : encodeVisionModelForSetting(model.id);
+    return (
+      (selector === qualified ||
+        selector === bareId ||
+        selector === model.id) &&
+      (!baseUrl ||
+        (model.baseUrl &&
+          normalizeUrl(baseUrl) === normalizeUrl(model.baseUrl)))
+    );
+  });
+  return matches.length === 1 ? matches[0]!.id : storedValue;
+}
+
+/**
+ * Resolves a stored visionModel value against the offered picker catalog before
+ * falling back to ACP decoding. Matching the catalog first keeps opaque route
+ * IDs (`qwen-route:...`), endpoint-pinned entries (`authType:id\0baseUrl`), and
+ * bare colon-bearing IDs (`gpt-4o:online`) aligned with the offered row instead
+ * of pinning a phantom duplicate.
+ */
+export function resolveVisionModelForPicker(
+  storedValue: string,
+  models: readonly {
+    id: string;
+    baseModelId?: string;
+    authType?: string;
+    baseUrl?: string;
+  }[],
+): string {
+  const resolved = resolveFastModelForPicker(storedValue, models);
+  if (models.some((model) => model.id === resolved)) {
+    return resolved;
+  }
+  const selector = storedValue.split('\0', 1)[0] ?? storedValue;
+  if (selector.startsWith('qwen-route:')) {
+    return selector;
+  }
+  return decodeVisionModelForPicker(storedValue);
+}

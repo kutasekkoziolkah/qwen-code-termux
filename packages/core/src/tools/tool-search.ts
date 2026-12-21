@@ -5,13 +5,14 @@
  */
 
 /**
- * ToolSearch — discovery tool for on-demand loading of deferred tool schemas.
+ * ToolSearch — discovery tool for reviewing deferred tool schemas on demand.
  *
  * Only a curated set of core tools are included in the initial
  * function-declaration list sent to the model; tools marked `shouldDefer=true`
  * (MCP tools, low-frequency built-ins) are hidden to keep the system prompt
  * small. The model uses this tool to look up those hidden tools by keyword or
- * exact name, which loads their full schemas into the next API request.
+ * exact name, which returns their full schemas for use with the ToolCall
+ * bridge without changing the active function-declaration list.
  *
  * Two query modes:
  *   - `select:Name1,Name2` — exact lookup by tool name
@@ -26,17 +27,29 @@ import type {
   ToolResult,
 } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
-import { ToolNames, ToolDisplayNames } from './tool-names.js';
+import {
+  canonicalToolName,
+  resolveRegisteredToolName,
+  ToolNames,
+  ToolDisplayNames,
+} from './tool-names.js';
 import type { Config } from '../config/config.js';
+import type { ToolRegistry } from './tool-registry.js';
 import { DiscoveredMCPTool } from './mcp-tool.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { escapeJsonTagCharacters } from '../utils/formatters.js';
+import { extractSelectBody, stripMatchingQuotes } from './select-query.js';
 import {
+  getExcludedToolUnavailableMessage,
   getLeaderOnlyToolUnavailableMessage,
   getSubagentPlanToolUnavailableMessage,
   isLeaderOnlyToolUnavailableInSubagent,
   isPlanLifecycleToolUnavailableInSubagent,
+  isSubagentLikeExecutionContext,
+  isToolExcludedForCurrentContext,
 } from '../agents/runtime/subagent-plan-tool-policy.js';
-
+import { isMediaPolicyToolHiddenFromModel } from '../omni/policy/model-access.js';
+import { describeTurnedOffTools } from './turned-off-tools.js';
 const debugLogger = createDebugLogger('TOOL_SEARCH');
 
 export interface ToolSearchParams {
@@ -112,17 +125,35 @@ interface ScoredTool {
   score: number;
 }
 
-const toolSearchDescription = `Fetches function declarations for deferred tools and registers them with the active session so subsequent turns can call them.
+export function hasDeferredToolBridge(
+  toolNames: Iterable<string | undefined>,
+): boolean {
+  let hasSearch = false;
+  let hasCall = false;
+  for (const name of toolNames) {
+    if (name === ToolNames.TOOL_SEARCH) hasSearch = true;
+    if (name === ToolNames.TOOL_CALL) hasCall = true;
+    if (hasSearch && hasCall) return true;
+  }
+  return false;
+}
 
-Deferred tools appear by name in the deferred-tools startup reminder. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' function declarations (name + description + parameter schema) inside a <functions> block.
+export function isDeferredToolBridgeAvailable(registry: ToolRegistry): boolean {
+  return hasDeferredToolBridge(registry.getAllToolNames());
+}
 
-The returned <functions> block is informational — it shows what the schema looks like. Calling the tool itself happens via the model's normal function-call mechanism on the NEXT turn, after the active session's declaration list has been updated. Tools fetched here remain available for the rest of the session.
+/**
+ * Whether model-facing prose may offer the Direct-mode route (`tool_search`,
+ * then `tool_call`): the bridge is registered and the session is not
+ * CodeModeOnly, where discovery happens inside exec.
+ */
+export function isDirectToolBridgeAvailable(registry: ToolRegistry): boolean {
+  return (
+    !registry.isCodeModeOnly?.() && isDeferredToolBridgeAvailable(registry)
+  );
+}
 
-Query forms:
-- "select:ToolA,ToolB" — fetch these exact tools by name
-- "keyword phrase" — keyword search, up to max_results best matches
-- "+must-word other" — require "must-word" in the name, rank remaining terms
-`;
+const toolSearchDescription = `Review deferred tool declarations by exact name (select:A,B), keywords, or +required plus keywords (require the term in the name). max_results caps results. The <functions> block lists names, descriptions, and parameter schemas. After review, invoke hidden tools via tool_call with the exact name and schema-shaped arguments. Call declared tools directly. Search leaves the active tool list unchanged. A tool-set refresh may re-declare tools called directly in live history.`;
 
 class ToolSearchInvocation extends BaseToolInvocation<
   ToolSearchParams,
@@ -162,12 +193,14 @@ class ToolSearchInvocation extends BaseToolInvocation<
     // an unbounded number of full schemas (token bloat). When truncation
     // happens, surface the dropped names in the result so the model knows
     // to re-issue another ToolSearch for them instead of silently
-    // assuming they were loaded.
-    if (query.toLowerCase().startsWith('select:')) {
+    // assuming they were reviewed.
+    const selector = extractSelectBody(query);
+    if (selector !== null) {
+      const knownNames = this.config.getToolRegistry().getAllToolNames();
       const seen = new Set<string>();
       const names: string[] = [];
       const truncated: string[] = [];
-      for (const raw of query.slice('select:'.length).split(',')) {
+      for (const raw of selector.split(',')) {
         // The deferred-tools startup reminder renders names as JSON string
         // literals ("cron_list"), so models often paste them back
         // verbatim with surrounding quotes. Strip a single layer of
@@ -176,7 +209,17 @@ class ToolSearchInvocation extends BaseToolInvocation<
         // for a tool literally named `"foo"` (with quotes) and miss.
         const stripped = stripMatchingQuotes(raw.trim());
         if (!stripped) continue;
-        const key = stripped.toLowerCase();
+        // Key on the RESOLVED tool, not the raw lowercase spelling: two names
+        // differing only by case can be two genuinely different tools, and
+        // collapsing them would silently drop one from every report list. A
+        // name that resolves to nothing keys on the requested spelling, so two
+        // unresolvable spellings of one alias (`task`/`agent`) are both
+        // reported instead of collapsing into one.
+        const aliased = canonicalToolName(stripped);
+        const resolved = resolveRegisteredToolName(aliased, knownNames);
+        const key = Array.isArray(resolved)
+          ? `ambiguous\u0000${resolved.join('\u0000')}`
+          : (resolved ?? `unresolved\u0000${stripped.toLowerCase()}`);
         if (seen.has(key)) continue;
         seen.add(key);
         if (names.length >= maxResults) {
@@ -185,7 +228,7 @@ class ToolSearchInvocation extends BaseToolInvocation<
         }
         names.push(stripped);
       }
-      return this.loadAndReturnSchemas(names, truncated);
+      return this.returnSchemas(names, truncated);
     }
 
     // Mode 2: keyword search. Require-word prefix with "+" boosts mandatory
@@ -208,6 +251,16 @@ class ToolSearchInvocation extends BaseToolInvocation<
       };
     }
 
+    if (!isDeferredToolBridgeAvailable(this.config.getToolRegistry())) {
+      const message =
+        'The deferred-tool bridge is unavailable in this session, so hidden tool schemas cannot be reviewed or invoked.';
+      return {
+        llmContent: `Error: ${message}`,
+        returnDisplay: 'Deferred-tool bridge unavailable',
+        error: { message },
+      };
+    }
+
     const candidates = this.collectCandidates();
     const scored: ScoredTool[] = [];
     for (const tool of candidates) {
@@ -223,37 +276,59 @@ class ToolSearchInvocation extends BaseToolInvocation<
 
     const matches = scored.slice(0, maxResults).map((s) => s.tool.name);
     if (matches.length === 0) {
+      const turnedOff = await this.config
+        .getToolRegistry()
+        .findTurnedOffTools?.(searchTerms);
       return {
-        llmContent: `No tools found matching '${query}'. Try broader keywords or use \`select:ToolName\`.`,
+        llmContent: `No tools found matching '${escapeJsonTagCharacters(query)}'. ${turnedOff ? describeTurnedOffTools(turnedOff) : 'Try broader keywords or use `select:ToolName`.'}`,
         returnDisplay: `No matches for '${query}'`,
       };
     }
-    return this.loadAndReturnSchemas(matches);
+    return this.returnSchemas(matches, [], searchTerms);
   }
 
   /**
-   * Candidates for keyword search: only deferred tools that have NOT yet
-   * been revealed this session. Already-loaded (core) tools are in the
-   * model's tool-declaration list already, so surfacing them here would
-   * be noise. Already-revealed deferred tools were loaded via a prior
-   * `select:` or keyword search and ARE in the declaration list too —
-   * re-surfacing them in subsequent searches wastes tokens and risks
-   * the model retrying a tool it already has.
+   * Candidates for keyword search: only deferred tools that are currently
+   * hidden. Eager core, preloaded, and explicitly visible tools
+   * are in the model's tool-declaration list already, so surfacing them here
+   * would be noise.
    *
    * `select:<name>` mode is unrestricted — the model may legitimately
-   * want to re-inspect the schema of a loaded tool — and handles its
-   * own lookup via {@link loadAndReturnSchemas}.
+   * want to re-inspect the schema of a visible tool — and handles its
+   * own lookup via {@link returnSchemas}.
    */
   private collectCandidates(): AnyDeclarativeTool[] {
     const registry = this.config.getToolRegistry();
-    return registry
-      .getAllTools()
-      .filter((t) => registry.isDeferredAndHidden(t.name));
+    // Mirror the invocation side (resolveDeferredToolCall): a subagent or
+    // teammate must not even be SHOWN the schema of a tool the exclusion set
+    // forbids it to invoke. Without this filter `select:`/keyword search
+    // advertises the full schema of control-plane tools (team_delete,
+    // workflow, send_message, ...) into exactly the context the set exists to
+    // keep clean, and the follow-up tool_call is denied anyway — a wasted
+    // round plus a schema leak (round-5 review, R5-1). The predicate is
+    // context-gated: it returns false for the leader, whose re-inspection of
+    // visible/hidden tools stays unrestricted.
+    const maxSubagentDepth = this.config.getMaxSubagentDepth();
+    return registry.getAllTools().filter(
+      (t) =>
+        registry.isDeferredAndHidden(t.name) &&
+        registry.isToolDeclared(t.name) &&
+        // Context-gated: the leader's discovery stays unrestricted (the
+        // predicate itself is ungated so prepareTools can fail closed).
+        !(
+          isSubagentLikeExecutionContext() &&
+          isToolExcludedForCurrentContext(t.name, maxSubagentDepth)
+        ) &&
+        // Media-policy tools without modelAccess.enabled must never be
+        // surfaced to the model — not even via keyword discovery.
+        !isMediaPolicyToolHiddenFromModel(this.config, t),
+    );
   }
 
-  private async loadAndReturnSchemas(
+  private async returnSchemas(
     names: string[],
     truncated: string[] = [],
+    searchTerms: readonly string[] = [],
   ): Promise<ToolResult> {
     if (names.length === 0) {
       return {
@@ -264,40 +339,69 @@ class ToolSearchInvocation extends BaseToolInvocation<
     }
 
     const registry = this.config.getToolRegistry();
-    const loaded: AnyDeclarativeTool[] = [];
-    const missing: string[] = [];
+    const reviewed: AnyDeclarativeTool[] = [];
+    let missing: string[] = [];
     const blocked: string[] = [];
+    const bridgeUnavailable: string[] = [];
+    const bridgeAvailable = isDeferredToolBridgeAvailable(registry);
 
-    // Case-insensitive lookup across all known names (instance names + factory
-    // names). Preserve the user-supplied casing in the error list so the
-    // response matches what the model asked for.
-    const lowerIndex = new Map<string, string>();
-    for (const realName of registry.getAllToolNames()) {
-      lowerIndex.set(realName.toLowerCase(), realName);
-    }
+    // Resolve across all known names (instance names + factory names) with
+    // the rule tool_call applies, so the schema reviewed here is the tool
+    // that call invokes. Preserve the user-supplied casing in the error list
+    // so the response matches what the model asked for.
+    const knownNames = registry.getAllToolNames();
+    const ambiguous: Array<{ requested: string; candidates: string[] }> = [];
 
-    // Track only the tools this call newly reveals so we can roll them
-    // back if setTools() throws. Tools already revealed by an earlier
-    // ToolSearch must stay revealed regardless of this call's outcome.
-    const newlyRevealed: string[] = [];
     for (const requested of names) {
-      const canonical = lowerIndex.get(requested.toLowerCase());
+      // Canonicalize the legacy alias first, exactly as tool_call does, so the
+      // two halves answer identically for `replace`/`task`/`search_file_content`:
+      // without it `select:replace` reports "Not found" while `tool_call{replace}`
+      // resolves and invokes `edit`, and the invocation then takes the
+      // never-reviewed pass-through. `resolveBuiltinToolName` is deliberately not
+      // used: it also maps display names, which tool_call does not, so discovery
+      // would become broader than invocation instead of identical.
+      const canonical = resolveRegisteredToolName(
+        canonicalToolName(requested),
+        knownNames,
+      );
+      if (Array.isArray(canonical)) {
+        ambiguous.push({ requested, candidates: canonical });
+        continue;
+      }
       if (!canonical) {
         missing.push(requested);
         continue;
       }
+      if (!registry.isToolDeclared(canonical)) {
+        const tool = registry.getTool(canonical);
+        if (tool && isMediaPolicyToolHiddenFromModel(this.config, tool)) {
+          blocked.push(canonical);
+        } else {
+          missing.push(requested);
+        }
+        continue;
+      }
       if (
         isPlanLifecycleToolUnavailableInSubagent(canonical) ||
-        isLeaderOnlyToolUnavailableInSubagent(canonical)
+        isLeaderOnlyToolUnavailableInSubagent(canonical) ||
+        // Same mirror as collectCandidates: `select:` must not hand a
+        // subagent/teammate the schema of an exclusion-set tool. Order
+        // matters — plan-lifecycle/leader-only keep their specific messages.
+        // Context-gated here (the predicate itself is ungated so
+        // prepareTools can fail closed); the plan/leader-only checks above
+        // gate internally.
+        (isSubagentLikeExecutionContext() &&
+          isToolExcludedForCurrentContext(
+            canonical,
+            this.config.getMaxSubagentDepth(),
+          ))
       ) {
         blocked.push(canonical);
         continue;
       }
-      // Treat ensureTool throws the same as a null return: log + report
-      // missing. Without this, an exception mid-batch would propagate
-      // out of the loop with previous tools already revealed but never
-      // setTools()-synced — same orphaned-reveal failure mode the
-      // setTools() catch block guards against.
+      // Treat ensureTool throws the same as a null return: log the factory
+      // failure, report this entry as missing, and keep reviewing the rest of
+      // the batch.
       let tool: AnyDeclarativeTool | undefined;
       try {
         tool = await registry.ensureTool(canonical);
@@ -320,136 +424,139 @@ class ToolSearchInvocation extends BaseToolInvocation<
         missing.push(requested);
         continue;
       }
-      // Only reveal + count toward the setTools() trigger when the tool
-      // is actually deferred. `select:` mode also accepts already-loaded
-      // / alwaysLoad tools (the model may use it to re-inspect a schema)
-      // — those don't need reveal (they're already in the declaration
-      // list) and pulling them through setTools() would risk a spurious
-      // "GeminiClient not initialised" failure for what is just a
-      // schema-inspection call.
-      const isLoadable = registry.isDeferredAndHidden(canonical);
-      if (isLoadable) {
-        const wasRevealed = registry.isDeferredToolRevealed(canonical);
-        registry.revealDeferredTool(canonical);
-        if (!wasRevealed) {
-          newlyRevealed.push(canonical);
-        }
+      // Hidden media-policy tools cannot be reviewed by exact-name lookup
+      // either: modelAccess.enabled is the only switch that exposes them.
+      if (isMediaPolicyToolHiddenFromModel(this.config, tool)) {
+        blocked.push(canonical);
+        continue;
       }
-      loaded.push(tool);
+      // A visible tool remains safe to re-inspect and can be called directly.
+      // Hidden deferred tools require both discovery and invocation halves of
+      // the bridge; withholding their schemas keeps discovery consistent with
+      // the reminder/preload/invocation gates when tool_call is disabled.
+      if (registry.isDeferredAndHidden(tool.name) && !bridgeAvailable) {
+        bridgeUnavailable.push(tool.name);
+        continue;
+      }
+      reviewed.push(tool);
     }
 
-    // Re-sync the active chat's tool list ONLY when this call newly
-    // revealed deferred tools (otherwise the declaration list is
-    // already correct and setTools() is wasted work — and worse, a
-    // null/uninitialised client would surface as a fake error for
-    // what is just a schema-inspection request).
-    let setToolsError: string | undefined;
-    if (newlyRevealed.length > 0) {
-      const geminiClient = this.config.getGeminiClient();
-      if (!geminiClient) {
-        // Optional chaining (`?.setTools()`) used to silently no-op here,
-        // leaving the registry with reveals the API never received —
-        // exactly the inconsistency `setTools() throws` already guards
-        // against. Treat null client identically: rollback + surface an
-        // error so the caller can retry once init is complete.
-        setToolsError = 'GeminiClient not initialised';
-      } else {
-        try {
-          await geminiClient.setTools();
-        } catch (err) {
-          setToolsError = err instanceof Error ? err.message : String(err);
-          // Same rationale as ensureTool above: debugLogger.warn is
-          // off in production, so a setTools() failure during reveal
-          // would be invisible to operators. The error already lands
-          // in the tool's ToolResult, but a stderr write helps when
-          // someone is debugging from outside the agent transcript.
-          debugLogger.warn(
-            'setTools() failed while revealing deferred tools:',
-            err,
-          );
-          process.stderr.write(
-            `[ToolSearch] setTools() failed while revealing deferred tools: ${setToolsError}\n`,
-          );
-        }
-      }
-
-      if (setToolsError) {
-        // Surface as a tool error so the agent knows the loaded tools
-        // aren't actually available, instead of silently swallowing into
-        // debugLogger.warn (which is off in production). Schemas are
-        // withheld from llmContent (built below only when no error) so
-        // the model doesn't think the tool is callable while the API
-        // declaration list doesn't have it.
-        //
-        // Roll back this call's reveals so the registry stays consistent
-        // with the API's declaration list. Without this, keyword search
-        // would treat these tools as "already loaded" and exclude them
-        // from candidates while the API still has no schema for them.
-        for (const name of newlyRevealed) {
-          registry.unrevealDeferredTool(name);
-        }
-      }
+    const turnedOff = await registry.findTurnedOffTools?.([
+      ...missing,
+      ...searchTerms,
+    ]);
+    if (turnedOff) {
+      missing = missing.filter((name) => !turnedOff.matchedNames.has(name));
     }
 
-    if (setToolsError) {
-      return {
-        llmContent: `Error: tools were located but could not be exposed to the API (setTools failed: ${setToolsError}). Retry the search next turn or call ToolSearch again with select:Name1,Name2 — re-running tool registration usually clears transient init races.`,
-        returnDisplay: `setTools failed: ${setToolsError}`,
-        error: {
-          message: `setTools failed while revealing deferred tools: ${setToolsError}`,
-        },
-      };
+    // Record every tool this returned, not only the currently hidden ones: a
+    // tool revealed here can be hidden again later (session restore, preload
+    // budget), and gating the record on the reveal state at review time made
+    // tool_call's comparison depend on state the model neither controls nor
+    // observes (#11321).
+    for (const tool of reviewed) {
+      registry.recordReviewedDeclaration(tool);
     }
 
-    // Escape `<` in the JSON-stringified schema so any `</function>`
+    // Escape tag boundary characters in the JSON-stringified schema so any
+    // `</function>`
     // (or `</functions>`) substring inside a tool's description / enum
     // / examples can't prematurely close the pseudo-XML wrapper. The
-    // `<` JSON unicode escape decodes back to `<` when the model
-    // interprets the JSON, but as raw text inside the wrapper it's no
-    // longer the start of a closing tag.
-    const schemaBlocks = loaded.map(
-      (tool) =>
-        `<function>${JSON.stringify(tool.schema).replace(/</g, '\\u003c')}</function>`,
-    );
+    // JSON unicode escapes decode back to their original characters when the
+    // model interprets the JSON, but as raw text inside the wrapper they are
+    // no longer tag delimiters.
+    const schemaBlocks = reviewed.map((tool) => {
+      const declaration = {
+        ...tool.schema,
+        ...(tool instanceof DiscoveredMCPTool
+          ? { serverName: tool.serverName }
+          : {}),
+      };
+      return `<function>${escapeJsonTagCharacters(JSON.stringify(declaration))}</function>`;
+    });
     let llmContent = '';
     if (schemaBlocks.length > 0) {
       llmContent += `<functions>\n${schemaBlocks.join('\n')}\n</functions>`;
     }
     if (missing.length > 0) {
       const header = llmContent ? '\n\n' : '';
-      llmContent += `${header}Not found: ${missing.join(', ')}`;
+      llmContent += `${header}Not found: ${escapeJsonTagCharacters(missing.join(', '))}`;
+    }
+    if (turnedOff) {
+      const header = llmContent ? '\n\n' : '';
+      llmContent += `${header}${describeTurnedOffTools(turnedOff)}`;
+    }
+    if (ambiguous.length > 0) {
+      const header = llmContent ? '\n\n' : '';
+      // Mirror the twin refusal on the invocation half (tool-call.ts): quote
+      // the rejected spelling so the response still echoes what the model
+      // asked for, but keep the actionable slot holding names that actually
+      // resolve. Presenting the rejected spelling AS "the exact name" invited a
+      // byte-identical re-issue of the same select:, which loop detection
+      // counts as a duplicate call and can end the turn as a loop.
+      const entries = ambiguous.map(
+        ({ requested, candidates }) =>
+          `"${escapeJsonTagCharacters(requested)}" matches more than one registered tool by case. Re-run tool_search with one exact name, e.g. ${candidates
+            .map((name) => `select:${name}`)
+            .join(' or ')}.`,
+      );
+      llmContent += `${header}Ambiguous — ${entries.join('\n')}`;
     }
     let blockedErrorMessage: string | undefined;
     if (blocked.length > 0) {
-      const blockedMessages = blocked.map((name) =>
-        isLeaderOnlyToolUnavailableInSubagent(name)
-          ? getLeaderOnlyToolUnavailableMessage(name)
-          : getSubagentPlanToolUnavailableMessage(name),
-      );
+      const blockedMessages = blocked.map((name) => {
+        if (isLeaderOnlyToolUnavailableInSubagent(name)) {
+          return getLeaderOnlyToolUnavailableMessage(name);
+        }
+        if (isPlanLifecycleToolUnavailableInSubagent(name)) {
+          return getSubagentPlanToolUnavailableMessage(name);
+        }
+        const tool = registry.getTool(name);
+        if (tool && isMediaPolicyToolHiddenFromModel(this.config, tool)) {
+          return `Tool "${name}" is a media policy tool and is not available to the model.`;
+        }
+        return getExcludedToolUnavailableMessage(name);
+      });
       blockedErrorMessage = blockedMessages.join('\n');
       const header = llmContent ? '\n\n' : '';
       llmContent += `${header}Unavailable: ${blockedErrorMessage}`;
     }
+    let bridgeUnavailableErrorMessage: string | undefined;
+    if (bridgeUnavailable.length > 0) {
+      bridgeUnavailableErrorMessage = `The deferred-tool bridge is incomplete in this session; hidden schemas were not returned for: ${bridgeUnavailable.join(', ')}`;
+      const header = llmContent ? '\n\n' : '';
+      llmContent += `${header}Unavailable: ${bridgeUnavailableErrorMessage}`;
+    }
     if (truncated.length > 0) {
       // Surface the dropped names so the model knows it must re-issue
       // another ToolSearch for them — without this, the model would
-      // assume every requested name was loaded and later receive an
+      // assume every requested name was reviewed and later receive an
       // "unknown tool" API error.
       const header = llmContent ? '\n\n' : '';
-      llmContent += `${header}Truncated by max_results — request these in a follow-up call: ${truncated.join(', ')}`;
+      llmContent += `${header}Truncated by max_results — request these in a follow-up call: ${escapeJsonTagCharacters(truncated.join(', '))}`;
     }
 
     const displayParts: string[] = [];
-    if (loaded.length > 0) displayParts.push(`Loaded ${loaded.length} tool(s)`);
+    if (reviewed.length > 0)
+      displayParts.push(`Reviewed ${reviewed.length} tool(s)`);
     if (missing.length > 0) displayParts.push(`${missing.length} missing`);
+    if (turnedOff)
+      displayParts.push(`${turnedOff.requested.length} turned off`);
+    if (ambiguous.length > 0)
+      displayParts.push(`${ambiguous.length} ambiguous`);
     if (blocked.length > 0) displayParts.push(`${blocked.length} unavailable`);
+    if (bridgeUnavailable.length > 0)
+      displayParts.push(`${bridgeUnavailable.length} bridge unavailable`);
     if (truncated.length > 0)
       displayParts.push(`${truncated.length} truncated`);
-    const returnDisplay = displayParts.join(', ') || 'No tools loaded';
+    const returnDisplay = displayParts.join(', ') || 'No tools reviewed';
 
     const result: ToolResult = { llmContent, returnDisplay };
-    if (blockedErrorMessage && loaded.length === 0) {
-      result.error = { message: blockedErrorMessage };
+    if (reviewed.length === 0) {
+      const errorMessage = [blockedErrorMessage, bridgeUnavailableErrorMessage]
+        .filter((message): message is string => message !== undefined)
+        .join('\n');
+      if (errorMessage) result.error = { message: errorMessage };
     }
     return result;
   }
@@ -460,6 +567,11 @@ export class ToolSearchTool extends BaseDeclarativeTool<
   ToolResult
 > {
   static readonly Name = ToolNames.TOOL_SEARCH;
+
+  override get maxOutputChars(): number {
+    // The bridge requires complete schema blocks; max_results bounds their count.
+    return Number.POSITIVE_INFINITY;
+  }
 
   constructor(private readonly config: Config) {
     super(
@@ -534,23 +646,6 @@ function normalizeSearchTerm(raw: string): string | null {
 function clamp(n: number, lo: number, hi: number): number {
   if (!Number.isFinite(n)) return lo;
   return Math.min(hi, Math.max(lo, Math.floor(n)));
-}
-
-/**
- * Strip a single layer of surrounding `"…"` or `'…'` if present.
- * Used to normalize `select:"foo"` → `foo` so models that paste tool
- * names back as JSON-quoted literals (the form they appear in the
- * deferred-tools startup reminder) resolve correctly.
- * Mismatched / unbalanced quotes are returned unchanged.
- */
-function stripMatchingQuotes(s: string): string {
-  if (s.length < 2) return s;
-  const first = s[0];
-  const last = s[s.length - 1];
-  if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-    return s.slice(1, -1);
-  }
-  return s;
 }
 
 function candidateMatchesRequired(

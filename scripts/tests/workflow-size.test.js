@@ -49,11 +49,24 @@ describe('workflow file size', () => {
     expect(bytes).toBeLessThan(gateBytes);
   });
 
-  // fork: ci.yml is a manual-only reference workflow here (the active gate is
-  // termux-ci.yml), so the in-workflow gate step cannot exist. The ratchet
-  // itself is still enforced by the per-file tests below, which run in the
-  // fork's release CI.
-  it.skip('runs the gate on every CI profile, not just full', () => {
+  it('fails fast: the size gate precedes the dependency install', () => {
+    // In the pre-split test job the gate deliberately ran right after the
+    // profile step — dependency-free bash, seconds into the job. The split
+    // initially parked it after `npm ci`, which delays the verdict by ~6
+    // minutes warm and ~15 cold, and (worse) hides a size violation behind
+    // any unrelated install failure since the step has no always() gate.
+    const lintJob = ciWorkflow.match(
+      /^ {2}lint_and_static:[\s\S]*?(?=^ {2}[a-z_]+:)/m,
+    )?.[0];
+    expect(lintJob).toBeDefined();
+    const gate = lintJob.indexOf("- name: 'Check workflow file size'");
+    const install = lintJob.indexOf("- name: 'Install dependencies'");
+    expect(gate).toBeGreaterThan(-1);
+    expect(install).toBeGreaterThan(-1);
+    expect(gate).toBeLessThan(install);
+  });
+
+  it('runs the gate on every CI profile, not just full', () => {
     // A .github-only PR classifies as `github_ci_only`; gating the check on the
     // `full` profile would skip it for exactly the changes that can trip it.
     const step = ciWorkflow.match(
@@ -66,11 +79,7 @@ describe('workflow file size', () => {
     expect(step?.[0]).not.toContain('ci_profile');
   });
 
-  // fork: same reason as above — ci.yml is manual-only reference, and this
-  // pin targets the upstream ci.yml workflow-level env block, which does not
-  // exist in the fork (ratchet enforcement lives in the tests below, which
-  // also run inside the fork's termux-ci.yml / npm-publish.yml lanes).
-  it.skip('wires the base SHA once at workflow level so every lane inherits it', () => {
+  it('wires the base SHA once at workflow level so every lane inherits it', () => {
     // The ratchet's PR-scope fix (#9904) hangs off this env: without it the
     // gate and its vitest mirror have no base to compare against and
     // silently degrade to the pre-fix red wall. Declared once at workflow
@@ -80,11 +89,17 @@ describe('workflow file size', () => {
     // forget.
     const workflowEnv = ciWorkflow.match(/^env:[\s\S]*?\njobs:/m)?.[0];
     // Anchored to the whole line: substring checks still pass a `||` → `&&`
-    // mutation (empty on both events — the #9904 red wall returns) and an
+    // mutation (empty on every event — the #9904 red wall returns) and an
     // appended `|| github.sha` fallback (workflow_dispatch resolves the base
     // to the checked-out commit, failing the ratchet open on that lane).
+    // `github.event.before` is the push lane's arm and is safe where
+    // `github.sha` is not: on a squash-merge push it is main's PREVIOUS tip,
+    // so the comparison is against a different tree the way a PR's base is,
+    // and an all-zeros `before` (branch creation, force push) still fails
+    // closed. Without it the push lane has no base at all and the ratchet
+    // fails closed on `main` while every PR stays green on leniency.
     expect(workflowEnv).toMatch(
-      /^\s*WORKFLOW_SIZE_BASE_SHA: '\$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \}\}'$/m,
+      /^\s*WORKFLOW_SIZE_BASE_SHA: '\$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \|\| github\.event\.before \}\}'$/m,
     );
   });
 });
@@ -219,13 +234,12 @@ describe('workflow size growth ratchet', () => {
   });
 });
 
-// The gate script's `declare -A baseline=()` needs bash 4+. The merge-queue
-// macOS lane ships bash 3.2, where the assoc-array errors leave the ratchet
-// failing open, so probe the capability rather than the platform: that lane
-// must skip instead of reporting red on a script it cannot execute.
-const bashSupportsAssocArrays =
-  spawnSync('bash', ['-c', 'declare -A t=()'], { stdio: 'ignore' }).status ===
-  0;
+// The gate script's associative arrays need bash 4+. Probe the capability
+// so the full execution suite only runs with a supported interpreter.
+const bashProbe = spawnSync('bash', ['-c', 'declare -A t=()'], {
+  stdio: 'ignore',
+});
+const bashSupportsAssocArrays = bashProbe.status === 0;
 // The stale-baseline fixtures commit their base with git. Only the fixtures
 // need it — the strict-path tests above run on a git-less runner too, so
 // gate the git block separately instead of folding git into this skip.
@@ -257,6 +271,44 @@ const hermeticGateEnv = (dir) => {
     GIT_CONFIG_GLOBAL: gitconfigPath,
   });
 };
+
+// BASH_VERSINFO[0] is read-only, so a real 3.2 interpreter cannot be faked on
+// a newer bash. The guard is a pure predicate on that value, so the gate is
+// run from a copy reporting bash 3. Every lane can then prove the fail-closed
+// branch; skipping it on bash-4 hosts left that branch unwitnessed once the
+// macOS scripts lane gained a bash 4.
+it.skipIf(process.platform === 'win32' || !bashSupportsAssocArrays)(
+  'rejects unsupported Bash instead of passing a workflow growth violation',
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workflow-size-old-bash-'));
+    try {
+      const fixtureDir = join(dir, WORKFLOW_DIR);
+      mkdirSync(fixtureDir, { recursive: true });
+      writeFileSync(join(fixtureDir, 'example.yml'), 'a'.repeat(5000));
+      writeFileSync(join(fixtureDir, '.size-baseline'), '10 example.yml\n');
+      const oldBashGate = join(dir, 'check-workflow-size-bash3.sh');
+      const gateSource = readFileSync(gatePath, 'utf8');
+      expect(gateSource).toContain('BASH_VERSINFO[0] < 4');
+      writeFileSync(
+        oldBashGate,
+        gateSource.replace('BASH_VERSINFO[0] < 4', '3 < 4'),
+      );
+
+      const result = spawnSync('bash', [oldBashGate], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: hermeticGateEnv(dir),
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('requires Bash 4 or newer');
+      expect(result.stderr).not.toContain('declare:');
+      expect(result.stdout).not.toContain('every workflow file is under');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 // Both fetch-arm fixtures need the same shape: a bare origin whose base
 // commit sits behind an unrelated tip, so a depth-1 clone of the tip lacks

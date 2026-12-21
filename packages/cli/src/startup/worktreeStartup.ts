@@ -23,18 +23,54 @@
 
 import * as path from 'node:path';
 import {
-  createDebugLogger,
+  createWorktreeSessionMarker,
+  ensureWorktreeSessionMarkerExcluded,
   GitWorktreeService,
-  readWorktreeSession,
   readWorktreeSessionMarker,
-  isSessionRuntimeActive,
+  replaceWorktreeSessionMarker,
   worktreeBranchForSlug,
+  WorktreeMarkerCommittedError,
+  WorktreeSessionMarkerOwnerChangedError,
+} from '@qwen-code/qwen-code-core/services/gitWorktreeService.js';
+import {
+  clearWorktreeSessionDurable,
+  getSessionRuntimeLiveness,
+  readWorktreeSession,
   writeWorktreeSession,
-  writeWorktreeSessionMarker,
-} from '@qwen-code/qwen-code-core';
-import type { Config, WorktreeSession } from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/services/worktreeSessionService.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { stripAnsiAndControl } from '@qwen-code/qwen-code-core/utils/textUtils.js';
+import {
+  DEFAULT_WORKTREE_ROOT,
+  isPathInsideWorktreeRoot,
+  parseWorktreeRoot,
+} from '@qwen-code/qwen-code-core/utils/worktree-root.js';
+import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
+import type { WorktreeSession } from '@qwen-code/qwen-code-core/services/worktreeSessionService.js';
 
 const debugLogger = createDebugLogger('WORKTREE_STARTUP');
+
+export class WorktreeOwnershipConflictError extends Error {
+  constructor(
+    readonly ownerSessionId: string,
+    reason: 'active' | 'unverifiable' = 'active',
+  ) {
+    // ownerSessionId is raw `.qwen-session` marker content — the lenient
+    // reader only trims — so it can carry terminal escapes/control chars
+    // into a message that reaches stderr via handleCriticalError. Sanitize
+    // the interpolation only; the field keeps the raw value for the
+    // ownership comparisons and marker compare-and-swap.
+    const safeOwner = stripAnsiAndControl(
+      ownerSessionId.replace(/[\p{Cf}\s]+/gu, ' '),
+    );
+    super(
+      reason === 'active'
+        ? `Worktree is owned by active session ${safeOwner}`
+        : `Worktree ownership cannot be verified for session ${safeOwner}`,
+    );
+    this.name = 'WorktreeOwnershipConflictError';
+  }
+}
 
 /**
  * `git rev-parse --abbrev-ref HEAD` returns this literal when the
@@ -102,6 +138,11 @@ export interface SetupStartupWorktreeOptions {
    * symlinks as `enter_worktree` and agent isolation worktrees do.
    */
   symlinkDirectories?: readonly string[];
+  /**
+   * Mirrors `worktree.root` (P7). Repository-relative directory where
+   * managed worktrees are created (default: `.qwen/worktrees`).
+   */
+  worktreeRoot?: string;
 }
 
 export async function setupStartupWorktree(
@@ -110,6 +151,16 @@ export async function setupStartupWorktree(
 ): Promise<SetupStartupWorktreeResult | null> {
   if (rawInput === undefined) return null;
 
+  let worktreeRoot: string;
+  try {
+    worktreeRoot = parseWorktreeRoot(options?.worktreeRoot).normalized;
+  } catch (error) {
+    return {
+      ok: false,
+      error: `--worktree: invalid worktree.root setting (${error instanceof Error ? error.message : String(error)}).`,
+    };
+  }
+
   // yargs delivers bare `--worktree` as an empty string (mirrors --resume).
   // We accept it and fall through to auto-slug below.
   const trimmed = rawInput.trim();
@@ -117,7 +168,7 @@ export async function setupStartupWorktree(
   // Probe service rooted at the launch cwd so we can locate the repo top
   // level before the chdir; the chdir target lives under that top level.
   const launchCwd = process.cwd();
-  const probe = new GitWorktreeService(launchCwd);
+  const probe = new GitWorktreeService(launchCwd, { worktreeRoot });
 
   const gitCheck = await probe.checkGitAvailable();
   if (!gitCheck.available) {
@@ -127,10 +178,7 @@ export async function setupStartupWorktree(
     };
   }
 
-  // Refuse nested creation: launching with --worktree from inside an existing
-  // worktree creates `<otherRepo>/.qwen/worktrees/<slug>/`, which is rarely
-  // what the user wants and corrupts ownership tracking.
-  if (/[\\/]\.qwen[\\/]worktrees[\\/]/.test(launchCwd)) {
+  if (isPathInsideWorktreeRoot(launchCwd, DEFAULT_WORKTREE_ROOT)) {
     return {
       ok: false,
       error: `--worktree: cannot start a new worktree from inside another worktree (cwd: ${launchCwd}). Run from the main checkout.`,
@@ -152,8 +200,19 @@ export async function setupStartupWorktree(
   // before storing or comparing so the sidecar's `originalCwd` and
   // downstream `startsWith` checks don't mix `/` and `\` on Windows.
   const repoRoot = path.resolve(rawRepoRoot);
+  if (
+    (await probe.isLinkedWorktree?.()) ||
+    isPathInsideWorktreeRoot(launchCwd, worktreeRoot, repoRoot)
+  ) {
+    return {
+      ok: false,
+      error: `--worktree: cannot start a new worktree from inside another worktree (cwd: ${launchCwd}). Run from the main checkout.`,
+    };
+  }
   const service =
-    repoRoot === launchCwd ? probe : new GitWorktreeService(repoRoot);
+    repoRoot === launchCwd
+      ? probe
+      : new GitWorktreeService(repoRoot, { worktreeRoot });
 
   // Resolve slug. Branch on PR reference first so `#123` / URLs don't fall
   // through to slug validation (which would reject `#`). For PR refs we
@@ -168,7 +227,14 @@ export async function setupStartupWorktree(
   } else if (trimmed.length === 0) {
     slug = GitWorktreeService.generateAutoSlug();
   } else {
-    const validation = GitWorktreeService.validateUserWorktreeSlug(trimmed);
+    // The reserved `pr-<N>` shape is tolerated HERE so an existing
+    // PR-backed worktree can be re-attached by its literal slug (`qwen
+    // --worktree pr-42` after `--worktree=#42` created it); the re-attach
+    // probe below re-applies the reservation when no such worktree exists,
+    // so a literal `pr-<N>` never creates one.
+    const validation = GitWorktreeService.validateUserWorktreeSlug(trimmed, {
+      allowPrBackedShape: true,
+    });
     if (validation) {
       return { ok: false, error: `--worktree: ${validation}` };
     }
@@ -217,7 +283,23 @@ export async function setupStartupWorktree(
   } catch {
     registered = null;
   }
+  if (registered === null && !isPullRequest) {
+    // Nothing to re-attach: a user-typed `pr-<N>` would CREATE a worktree
+    // in the reserved shape (binding the session to PR N it never touched)
+    // — the exact case the reservation exists for. Point at the PR form.
+    const reserved = GitWorktreeService.validateUserWorktreeSlug(slug);
+    if (reserved) {
+      return {
+        ok: false,
+        error: `--worktree: ${reserved} Use \`--worktree=#${slug.slice('pr-'.length)}\` to create the worktree for that PR.`,
+      };
+    }
+  }
   if (registered !== null) {
+    // Startup worktrees are always created on `worktree-<slug>`; Web Shell
+    // session re-attach goes through session-restore, not this flag. Any
+    // other occupant — including a detached checkout ('' branch) — is
+    // foreign and must be refused, not adopted.
     if (registered.branch !== expectedBranch) {
       // SOMETHING ELSE is occupying the path on a different branch —
       // refuse to clobber it.
@@ -225,7 +307,7 @@ export async function setupStartupWorktree(
         ok: false,
         error:
           `--worktree: ${expectedWorktreePath} is already a git worktree, but its branch ` +
-          `is ${registered.branch} (expected ${expectedBranch}). Refusing to re-attach. ` +
+          `is ${registered.branch || 'detached HEAD'} (expected ${expectedBranch}). Refusing to re-attach. ` +
           `Resolve the conflict manually (e.g. \`git worktree remove ${expectedWorktreePath}\`).`,
       };
     }
@@ -291,6 +373,7 @@ export async function setupStartupWorktree(
   const baseRef = isPullRequest ? pullRequestHeadSha! : originalBranch;
   const result = await service.createUserWorktree(slug, baseRef, {
     symlinkDirectories: options?.symlinkDirectories,
+    prBacked: isPullRequest,
   });
   if (!result.success || !result.worktree) {
     return {
@@ -393,31 +476,82 @@ export async function persistStartupWorktreeSidecar(
     overriddenSlug = previous.slug;
   }
 
-  // Best-effort marker write. On re-attach, adopt only when the previous
-  // owner is not a live runtime anymore; otherwise keep the old marker so
-  // two active sessions cannot both remove the same worktree.
-  let shouldWriteMarker = !context.wasReattached;
-  if (context.wasReattached) {
-    const owner = await readWorktreeSessionMarker(context.worktreePath);
-    if (owner === null || owner === sessionId) {
-      shouldWriteMarker = true;
+  let observedOwner: string | null = null;
+  try {
+    if (!context.wasReattached) {
+      await createWorktreeSessionMarker(context.worktreePath, sessionId);
     } else {
-      const ownerActive = await isSessionRuntimeActive(owner, [
-        context.repoRoot,
-        context.worktreePath,
-      ]).catch((error) => {
-        debugLogger.warn(
-          `persistStartupWorktreeSidecar: failed to check owner runtime ${owner}: ${error}`,
-        );
-        return true;
-      });
-      shouldWriteMarker = !ownerActive;
+      observedOwner = await readWorktreeSessionMarker(context.worktreePath);
+      if (observedOwner === null) {
+        await createWorktreeSessionMarker(context.worktreePath, sessionId);
+      } else if (observedOwner === sessionId) {
+        await ensureWorktreeSessionMarkerExcluded(context.worktreePath);
+      } else {
+        const ownerLiveness = await getSessionRuntimeLiveness(observedOwner, [
+          context.repoRoot,
+          context.worktreePath,
+        ]).catch((error) => {
+          debugLogger.warn(
+            `persistStartupWorktreeSidecar: failed to check owner runtime ${observedOwner}: ${error}`,
+          );
+          return 'unknown' as const;
+        });
+        if (ownerLiveness === 'active') {
+          throw new WorktreeOwnershipConflictError(observedOwner);
+        }
+        if (ownerLiveness === 'unknown') {
+          debugLogger.warn(
+            `persistStartupWorktreeSidecar: cannot verify marker owner ${observedOwner} at ` +
+              `${path.join(context.worktreePath, '.qwen-session')}; preserving ownership`,
+          );
+          // No new binding is written on this path, so a pre-existing
+          // sidecar naming a DIFFERENT worktree would survive and direct a
+          // later --resume at a worktree this session is not running in.
+          if (previous && previous.slug !== context.slug) {
+            await clearWorktreeSessionDurable(sidecarPath).catch((error) =>
+              debugLogger.warn(
+                `persistStartupWorktreeSidecar: failed to clear the stale sidecar at ${sidecarPath}: ${error}`,
+              ),
+            );
+          }
+          return { overrodeResumedWorktree: false, sidecarPath };
+        } else {
+          await replaceWorktreeSessionMarker(
+            context.worktreePath,
+            observedOwner,
+            sessionId,
+          );
+        }
+      }
     }
-  }
-  if (shouldWriteMarker) {
-    await writeWorktreeSessionMarker(context.worktreePath, sessionId).catch(
-      () => {},
-    );
+  } catch (error) {
+    if (error instanceof WorktreeOwnershipConflictError) throw error;
+    if (error instanceof WorktreeSessionMarkerOwnerChangedError) {
+      throw new WorktreeOwnershipConflictError(observedOwner ?? '(unknown)');
+    }
+    if (error instanceof WorktreeMarkerCommittedError) {
+      if (
+        error.committedOwner !== sessionId ||
+        (await readWorktreeSessionMarker(context.worktreePath)) !== sessionId
+      ) {
+        throw error;
+      }
+    } else {
+      let markerAlreadyOwned = false;
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        const currentOwner = await readWorktreeSessionMarker(
+          context.worktreePath,
+        );
+        if (currentOwner !== null && currentOwner !== sessionId) {
+          throw new WorktreeOwnershipConflictError(currentOwner);
+        }
+        markerAlreadyOwned = currentOwner === sessionId;
+      }
+      if (context.wasReattached && !markerAlreadyOwned) throw error;
+      debugLogger.warn(
+        `persistStartupWorktreeSidecar: marker update failed; persisting the sidecar without changing ownership: ${error}`,
+      );
+    }
   }
 
   await writeWorktreeSession(sidecarPath, {
@@ -441,7 +575,7 @@ export async function persistStartupWorktreeSidecar(
  * the first user prompt (TUI: INFO history item + reminder prefix; headless:
  * `<system-reminder>` prefix + JSON event; ACP currently exits before
  * reaching this code path — see the `--worktree` × `--acp` mutex check
- * in `gemini.tsx`).
+ * in `llm.tsx`).
  *
  * Mirrors `restoreWorktreeContext`'s contextMessage shape so resumed-with-
  * worktree and started-with-worktree sessions read identically to the model.

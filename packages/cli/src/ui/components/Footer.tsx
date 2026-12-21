@@ -4,25 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { formatExecutionSandbox } from '../utils/execution-sandbox-display.js';
 import type React from 'react';
 import { type RefObject, useRef } from 'react';
 import { type DOMElement, Box, Text, useBoxMetrics } from 'ink';
 import { theme } from '../semantic-colors.js';
 import { ContextUsageDisplay } from './ContextUsageDisplay.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
+import { useWorkflowMode } from '../hooks/use-workflow-mode.js';
 import { AutoAcceptIndicator } from './AutoAcceptIndicator.js';
 import { ShellModeIndicator } from './ShellModeIndicator.js';
 import { BackgroundTasksPill } from './background-view/BackgroundTasksPill.js';
 import { MCPHealthPill } from './mcp/MCPHealthPill.js';
 import { isNarrowWidth } from '../utils/isNarrowWidth.js';
 
-import { MAX_STATUS_LINES, useStatusLine } from '../hooks/useStatusLine.js';
+import { MAX_STATUS_LINES } from '../hooks/useStatusLine.js';
+import { useStatusLine } from '../hooks/use-ink-status-line.js';
 import { useConfigInitMessage } from '../hooks/useConfigInitMessage.js';
 import { useUIState } from '../contexts/UIStateContext.js';
 import { useConfig } from '../contexts/ConfigContext.js';
+import { useVirtualViewport } from '../contexts/VirtualViewportContext.js';
 import { useSettings } from '../contexts/SettingsContext.js';
 import { useVimModeState } from '../contexts/VimModeContext.js';
-import { GeminiSpinner } from './GeminiRespondingSpinner.js';
+import { Spinner } from './RespondingSpinner.js';
 import {
   GoalPill,
   isLiveGoalSnapshot,
@@ -55,7 +59,10 @@ interface FooterProps {
 
 export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   const uiState = useUIState();
+  const approvalModeInInput =
+    useVirtualViewport(uiState.useTerminalBuffer) && uiState.isInputActive;
   const config = useConfig();
+  const workflowMode = useWorkflowMode(config);
   const settings = useSettings();
   const { vimEnabled, vimMode } = useVimModeState();
   const { columns: terminalWidth } = useTerminalSize();
@@ -80,15 +87,17 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
     showAutoAcceptIndicator: uiState.showAutoAcceptIndicator,
   };
 
-  // Determine sandbox info from environment
+  const executionSandbox = formatExecutionSandbox(config);
+  // Legacy whole-CLI backends still use their inherited marker.
   const sandboxEnv = process.env['SANDBOX'];
-  const sandboxInfo = sandboxEnv
-    ? sandboxEnv === 'sandbox-exec'
-      ? 'seatbelt'
-      : sandboxEnv.startsWith('qwen-code')
-        ? 'docker'
-        : sandboxEnv
-    : null;
+  const sandboxInfo =
+    !executionSandbox && sandboxEnv
+      ? sandboxEnv === 'sandbox-exec'
+        ? 'seatbelt'
+        : sandboxEnv.startsWith('qwen-code')
+          ? 'docker'
+          : sandboxEnv
+      : null;
 
   // Check if debug mode is enabled
   const debugMode = config.getDebugMode();
@@ -129,11 +138,11 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
     <ShellModeIndicator />
   ) : configInitMessage ? (
     <Text color={theme.text.secondary}>
-      <GeminiSpinner /> {configInitMessage}
+      <Spinner /> {configInitMessage}
     </Text>
   ) : uiState.startupIdeConnectionStatus.state === 'connecting' ? (
     <Text color={theme.text.secondary}>
-      <GeminiSpinner /> {t('IDE connecting... context may be unavailable')}
+      <Spinner /> {t('IDE connecting... context may be unavailable')}
     </Text>
   ) : uiState.startupIdeConnectionStatus.state === 'failed' ? (
     <Text color={theme.status.warning}>
@@ -144,14 +153,14 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
   ) : uiState.streamingState === StreamingState.Responding ? (
     <Text color={theme.text.secondary}>
       {t('Enter to steer · Ctrl+Q to queue')}
-      {showAutoAcceptIndicator !== undefined && (
+      {showAutoAcceptIndicator !== undefined && !approvalModeInInput && (
         <>
           {' · '}
           <AutoAcceptIndicator approvalMode={showAutoAcceptIndicator} />
         </>
       )}
     </Text>
-  ) : showAutoAcceptIndicator !== undefined ? (
+  ) : showAutoAcceptIndicator !== undefined && !approvalModeInInput ? (
     <AutoAcceptIndicator approvalMode={showAutoAcceptIndicator} />
   ) : suppressHint ? null : (
     <Text color={theme.text.secondary}>{t('? for shortcuts')}</Text>
@@ -228,6 +237,11 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
         flexShrink={isNarrow ? 0 : 1}
         minWidth={0}
       >
+        {executionSandbox && (
+          <Text color={theme.text.secondary} wrap="wrap">
+            {executionSandbox}
+          </Text>
+        )}
         {statusLineLines.length > 0 &&
           !uiState.ctrlCPressedOnce &&
           !uiState.ctrlDPressedOnce && (
@@ -268,7 +282,23 @@ export const Footer: React.FC<FooterProps> = ({ containerRef }) => {
           !uiState.ctrlCPressedOnce &&
           !uiState.ctrlDPressedOnce && (
             <Text dimColor wrap="truncate">
-              {`⎇ ${uiState.activeWorktree.branch} (${uiState.activeWorktree.slug})`}
+              {`⎇ ${uiState.activeWorktree.branch || 'detached HEAD'} (${uiState.activeWorktree.slug})`}
+            </Text>
+          )}
+        {workflowMode?.requested &&
+          !uiState.ctrlCPressedOnce &&
+          !uiState.ctrlDPressedOnce && (
+            <Text
+              color={
+                workflowMode.effective
+                  ? theme.text.accent
+                  : theme.status.warning
+              }
+              wrap="truncate"
+            >
+              {workflowMode.effective
+                ? 'Workflow mode: on'
+                : 'Workflow mode: on (unavailable)'}
             </Text>
           )}
         {/* P7-trigger: the current turn was steered toward the Workflow tool

@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { RecordFileEdit } from '../services/file-rewind.js';
+import { measureToolOutput } from './tool-output-size.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import * as childProcess from 'node:child_process';
 import { ApprovalMode, type Config } from '../config/config.js';
+import { executeRuntimeShell } from '../sandbox/runtime-shell.js';
+import { assertShellSandboxCwd } from '../sandbox/runtime-shell-policy.js';
 import { ToolNames, ToolDisplayNames } from './tool-names.js';
 import { ToolErrorType } from './tool-error.js';
 import type {
@@ -32,16 +36,40 @@ import {
 import { getErrorMessage, isNodeError } from '../utils/errors.js';
 import { truncateToolOutput } from './truncation.js';
 import {
-  CommitAttributionService,
-  type StagedFileInfo,
-} from '../services/commitAttribution.js';
+  getCurrentToolCallSource,
+  shellReceipt,
+} from '../code-mode/tool-call-runtime.js';
+import type { StagedFileInfo } from '../services/commitAttribution.js';
 import { buildGitNotesCommand } from '../services/attributionTrailer.js';
+import { SshExecutionEnvironment } from '../services/ssh-execution-environment.js';
+import {
+  commandRunsGhPrCreate,
+  ghPrCreateInlineEnv,
+} from '../services/session-pr-service.js';
+import {
+  fetchAttributionRepoKeys,
+  fetchCurrentBranchName,
+  fetchCurrentBranchPullRequest,
+  type AttributionRepoKeys,
+  type BranchPullRequestSnapshot,
+  type HeadPullRequestsSnapshot,
+} from '../utils/github-prs.js';
+import {
+  bindGhPrCreateOutcomes,
+  extractGhPrCreateInvocations,
+  mayRunGhPrCreate,
+  snapshotGhPrCreateHeads,
+  type GhPrCreateInvocation,
+} from './shell-pr-binding.js';
+import { findGitRoot } from '../utils/gitUtils.js';
 import type {
+  ShellAbortReason,
   ShellExecutionConfig,
   ShellExecutionResult,
   ShellOutputEvent,
   ShellPostPromoteHandlers,
   ShellPostPromoteSettleInfo,
+  ShellRawCaptureSink,
 } from '../services/shellExecutionService.js';
 import {
   getShellAbortReasonKind,
@@ -57,11 +85,13 @@ import { formatMemoryUsage } from '../utils/formatters.js';
 import type { AnsiOutput } from '../utils/terminalSerializer.js';
 import { isSubpaths, makeRelative, shortenPath } from '../utils/paths.js';
 import {
+  buildOutsideWorkspaceWarning,
   buildShellExecWarnings,
   detectSelfKillCommand,
   getCommandRoot,
   getCommandRoots,
   getShellConfiguration,
+  getShellDisplayName,
   hasShellSubstitution,
   SHELL_SELF_KILL_REJECTION,
   type ShellConfiguration,
@@ -75,7 +105,9 @@ import { checkPriorRead, StructuredToolError } from './priorReadEnforcement.js';
 import {
   isShellCommandReadOnlyASTInDirectory,
   extractCommandRules,
+  parseShellCommand,
 } from '../utils/shellAstParser.js';
+import type Parser from 'web-tree-sitter';
 import {
   applySedSubstitution,
   parseSedEditCommand,
@@ -83,12 +115,30 @@ import {
 } from '../utils/sedEditParser.js';
 import {
   detectLineEnding,
+  ensureCrlfLineEndings,
+  needsCrlfLineEndings,
   type ReadTextFileResponse,
 } from '../services/fileSystemService.js';
 import { createPatchSmart, getDiffStat } from './diffOptions.js';
 
 const debugLogger = createDebugLogger('SHELL');
 const DEFAULT_SHELL_OUTPUT_THRESHOLD = 30_000;
+// Separator between the formatted body and each appended metadata string
+// (long-run advisory, attribution warning). The reservation math and the
+// append loop share it so the two cannot drift.
+const APPENDED_METADATA_SEPARATOR = '\n\n';
+
+export const SHELL_RECORD_ARTIFACT_REMINDER =
+  'If this command created or rewrote a deliverable file (csv, html, sql, py, md, json, notebook, image, pdf, or an office document), call record_artifact for each one. workspacePath is relative to the current execution directory, and title is required. Do not call it for files already recorded by write_file, edit, or notebook_edit.';
+
+/**
+ * Appended when a `gh pr create` command changes directory in a way the
+ * binder cannot resolve statically. Attribution then falls back to the
+ * launch directory, which usually has no PR on its branch, so the create
+ * would otherwise miss silently — the decline is only a debug log.
+ */
+export const SHELL_PR_BINDING_DIRECTORY_NOTICE =
+  'PR auto-binding fell back to the launch directory: this command\'s directory change is not statically resolvable. Set the shell tool\'s "directory" parameter to the repository you create the PR in, or register the PR on the session after creating it.';
 
 function getShellOutputThreshold(config: Config): number {
   return config.isTruncateToolOutputThresholdExplicit()
@@ -101,9 +151,9 @@ function getShellOutputThreshold(config: Config): number {
  * launch paths (`executeBackground` and the foreground→background
  * promote), so the two copies cannot drift (#7626).
  */
-function statusFileGuidance(outputPath: string): string {
+function statusFileGuidance(statusPath: string): string {
   return (
-    `status file: ${statusFilePathFor(outputPath)}\n` +
+    `status file: ${statusPath}\n` +
     `To check whether this process is still running, Read the status file (status: running|completed|failed|cancelled). ` +
     `Do NOT infer liveness from the output file: programs often block-buffer stdout when not attached to a TTY, so an empty output file is normal while the process is alive (for live output, re-run with e.g. \`python -u\` or \`stdbuf -oL\`).`
   );
@@ -629,21 +679,98 @@ function parseGitInvocation(tokens: string[]): {
 }
 
 /**
+ * Leading tokens the loose commit recogniser skips over: shell
+ * control-flow keywords and noise words that `splitCommands` leaves at
+ * the front of a segment because it splits on operators only and has
+ * no shell-grammar notion — `if true; then git commit` yields the
+ * segment `then git commit`, `while …; do git commit; done` yields
+ * `do git commit`, and `time git commit` / `! git commit` never get
+ * split at all. The amend guard recognises every one of these
+ * spellings, so registration must recognise them too (#12514).
+ */
+const COMMIT_RECOGNITION_LEADING_NOISE: ReadonlySet<string> = new Set([
+  'if',
+  'then',
+  'else',
+  'elif',
+  'fi',
+  'while',
+  'until',
+  'for',
+  'do',
+  'done',
+  'time',
+  '!',
+  '{',
+  '}',
+]);
+
+/**
+ * The program recogniser shared by `gitCommitContext`,
+ * `findAttributableCommitSegment` and `isAmendCommit` (#12514): skip leading
+ * control-flow/noise keywords and match the program on its
+ * basename (see `programBasename`), so `then git commit`,
+ * `time git commit`, `! git commit` and `/usr/bin/git commit` all
+ * resolve to the `git` invocation a `tokens[0] === 'git'` check
+ * misses. Returns the token slice starting at the recognised program,
+ * or `null` when the segment is nothing but noise. The slice keeps the
+ * program token at index 0 so `parseGitInvocation` applies unchanged.
+ */
+function skipCommitRecognitionNoise(tokens: string[]): string[] | null {
+  let i = 0;
+  while (
+    i < tokens.length &&
+    COMMIT_RECOGNITION_LEADING_NOISE.has(tokens[i]!)
+  ) {
+    i++;
+  }
+  if (i >= tokens.length) return null;
+  return tokens.slice(i);
+}
+
+/**
+ * Basename a program token and drop a Windows `.exe` suffix.
+ *
+ * `getCommandRoot` stops at the basename and keeps the suffix (pinned
+ * as `bar.exe` by `utils/shell-utils.test.ts`), so this deliberately
+ * goes one step further: recognition here is purely textual —
+ * `shell.ts` has no `process.platform` branch — and
+ * `"C:\Program Files\Git\cmd\git.exe" commit` is the spelling a
+ * Windows session really produces. Without the strip neither `git`
+ * branch fires, the commit lands unregistered, and the follow-up bare
+ * `git commit --amend` is hard-blocked with the false reason #12514
+ * set out to remove. Same normalisation the guard side already
+ * applies (`dangerousRules.stripWindowsExecutableSuffix`).
+ */
+function programBasename(program: string): string {
+  const base = program.split(/[\\/]/).pop()!;
+  return base.endsWith('.exe') ? base.slice(0, -'.exe'.length) : base;
+}
+
+/**
  * Classify whether a command chain (potentially compound) contains a
  * `git commit` invocation, and whether that invocation lands in the
  * tool's initial cwd.
  *
  * Two flags are returned because the answers feed different decisions:
  * - `hasCommit` is the broader "did the user try to commit anywhere
- *   in this chain?" — used to refuse background mode and to gate
- *   prompt-counter snapshotting.
+ *   in this chain?" — used to refuse background mode.
  * - `attributableInCwd` is the stricter "is it safe to capture HEAD
  *   in our cwd and write a note to that repo?" — used by the actual
- *   trailer rewrite and git-notes write.
+ *   trailer rewrite and the git-notes write.
+ *
+ * Program recognition is loose (#12514): leading control-flow/noise
+ * keywords are skipped and the program is matched on its basename (see
+ * `skipCommitRecognitionNoise`), so `if …; then git commit; fi`,
+ * `time git commit`, `! git commit` and `/usr/bin/git commit` all
+ * resolve to the `git` invocation they execute.
  *
  * Walks segments in order so a `cd` AFTER an in-cwd commit doesn't
  * invalidate that commit's attribution; only a `cd` (or `git -C` /
- * `--git-dir` / `--work-tree`) BEFORE the commit shifts safety.
+ * `--git-dir` / `--work-tree`) BEFORE the commit shifts safety. The
+ * loose recognition also covers a `cd` hidden behind a noise keyword
+ * (`if …; then cd /elsewhere; fi; git commit`), which a
+ * `tokens[0]`-only walk would miss.
  *
  * `cwdShifted` is intentionally a one-way latch — it isn't reset on
  * a subsequent `cd .` or `cd ..`, so harmless cd cycles like
@@ -651,7 +778,10 @@ function parseGitInvocation(tokens: string[]): {
  * attribution. The trade-off matches the wrong-repo guard's intent
  * (better miss than corrupt unrelated repos).
  */
-function gitCommitContext(command: string): {
+function gitCommitContext(
+  command: string,
+  cwd: string,
+): {
   hasCommit: boolean;
   attributableInCwd: boolean;
 } {
@@ -660,27 +790,31 @@ function gitCommitContext(command: string): {
   let cwdShifted = false;
 
   for (const sub of splitCommands(command)) {
-    const tokens = tokeniseSegment(sub);
-    if (!tokens || tokens.length === 0) continue;
+    const rawTokens = tokeniseSegment(sub);
+    if (!rawTokens || rawTokens.length === 0) continue;
 
-    const program = tokens[0]!;
+    const tokens = skipCommitRecognitionNoise(rawTokens);
+    if (!tokens) continue;
+    const program = programBasename(tokens[0]!);
 
     if (program === 'cd' || program === 'pushd') {
       // A cd / pushd before any commit might redirect a later
       // `git commit` into a different repo. A cd AFTER the commit
       // doesn't matter for the commit we already saw.
       //
-      // A heuristic relaxation: relative cd targets that don't escape
-      // upward (no `..`, no absolute path, no env-var/$home expansion)
-      // almost always stay within the same repo. The very common
-      // `cd subdir && git commit -m "..."` flow is the motivating case
-      // — same repo, same toplevel, attribution is still safe. Only
+      // A heuristic relaxation: cd targets that keep us inside this
+      // repository — a relative path without upward escape, or an
+      // absolute path under the shell's cwd — almost always stay in the
+      // same repo. The very common `cd subdir && git commit -m "..."`
+      // and `cd /abs/repo && git commit -m "..."` flows are the
+      // motivating cases — same repo, same toplevel, attribution is
+      // still safe. Only
       // mark as shifted when the target *could* land us in a different
       // repo. We can't be 100% certain without running `git rev-parse
       // --show-toplevel` after the cd, which would require a synchronous
       // fs/exec call that the rest of this walk avoids — the heuristic
       // covers the common case and stays conservative on the rest.
-      if (!hasCommit && cdTargetMayChangeRepo(tokens)) cwdShifted = true;
+      if (!hasCommit && cdTargetMayChangeRepo(tokens, cwd)) cwdShifted = true;
       continue;
     }
     if (program === 'popd') {
@@ -751,23 +885,45 @@ function parseGhInvocation(tokens: string[]): string[] {
  * whether a subsequent `git commit` in the same chain is still
  * attributable in our cwd.
  *
- * Returns true (conservative — assume shift) when the target is
- * absolute, escapes upward (`..`), goes to `$HOME` / `~`, contains an
- * env-var (we can't resolve it statically), or is missing entirely
- * (`cd` alone goes to `$HOME`). Plain relative paths like `cd src`,
- * `cd ./packages/foo`, or `cd subdir/nested` are treated as in-repo.
+ * Returns true (conservative — assume shift) when the target escapes
+ * upward (`..`), goes to `$HOME` / `~`, contains an env-var (we can't
+ * resolve it statically), or is missing entirely (`cd` alone goes to
+ * `$HOME`). Plain relative paths like `cd src`, `cd ./packages/foo`,
+ * or `cd subdir/nested` are treated as in-repo.
+ *
+ * An absolute target is resolved against `cwd` (the directory the shell
+ * command runs in, #12514-A): landing on that directory or in a
+ * subdirectory of it cannot change the repository, so the very common
+ * `cd /abs/path/to/this/repo && git commit -m "..."` spelling keeps
+ * attribution. Anything else absolute — a sibling, an unrelated tree —
+ * still shifts. Resolution is static (`path.resolve`) on purpose: the
+ * walk must not spawn `git rev-parse` (see `gitCommitContext`). Because
+ * it never touches the filesystem, a symlink or a nested repo inside
+ * `cwd` is a known residue of this heuristic, and containment is
+ * measured against `cwd`, not the repository root.
  */
-function cdTargetMayChangeRepo(tokens: string[]): boolean {
+function cdTargetMayChangeRepo(tokens: string[], cwd: string): boolean {
   // tokens[0] is 'cd'. The next non-flag token is the target.
   let i = 1;
   while (i < tokens.length && tokens[i]!.startsWith('-')) i++;
   const target = tokens[i];
   // `cd` with no argument goes to $HOME.
   if (target === undefined) return true;
-  if (target.startsWith('/')) return true;
+  // An env-var (`$PKG`, `${PKG}`) or a backtick substitution expands at
+  // runtime, so the literal text looking contained proves nothing: with
+  // `PKG=../other-repo`, `cd /repo/$PKG` resolves lexically to a path
+  // under `cwd` while bash lands elsewhere. Checked before the absolute
+  // branch so `/repo/$PKG` cannot be certified.
+  if (target.includes('$') || target.includes('`')) return true;
+  if (target.startsWith('/')) {
+    // Same directory, or a subdirectory of it: still this repo. The
+    // `path.sep` in the prefix test is load-bearing — `<repo>-sibling`
+    // shares the string prefix but is a different repository.
+    const root = path.resolve(cwd);
+    const resolved = path.resolve(cwd, target);
+    return !(resolved === root || resolved.startsWith(root + path.sep));
+  }
   if (target.startsWith('~')) return true;
-  // Env-var reference (e.g. `$HOME`, `$REPO`) — can't resolve here.
-  if (target.includes('$')) return true;
   // `..`, `../..`, `..\\foo` etc. could escape the repo root.
   if (target === '..') return true;
   if (target.startsWith('../') || target.startsWith('..\\')) return true;
@@ -780,6 +936,1043 @@ function cdTargetMayChangeRepo(tokens: string[]): boolean {
   // `-` is bash's "previous directory" — could be anywhere.
   if (target === '-') return true;
   return false;
+}
+
+type ShellSyntaxNode = Parser.SyntaxNode;
+
+/**
+ * The directory `gh pr create` attribution runs in. `launch` keeps the
+ * tool's launch directory (the `directory` param, else the target dir);
+ * `resolved` is a directory the command's own `cd` chain proved statically;
+ * `opaque` means the command changes directory in a way that cannot be
+ * proven without running it, so attribution falls back to `launch` and the
+ * tool result says so instead of missing silently.
+ */
+type GhPrCreateDirectory =
+  | { kind: 'launch' }
+  | { kind: 'resolved'; directory: string; repository?: string }
+  | { kind: 'opaque' };
+
+/**
+ * Programs that move the shell's directory. `cd`/`pushd` name a target the
+ * walk can try to prove; `popd` rotates a stack it does not model; and
+ * `eval`/`source`/`.` run arbitrary code in the CURRENT shell, so they can
+ * move it without naming a target anywhere in the command text. Executing a
+ * script (`./move.sh`) is deliberately absent — that runs in a child and
+ * cannot move us.
+ */
+const DIRECTORY_CHANGING_COMMANDS = new Set([
+  'cd',
+  'pushd',
+  'popd',
+  'eval',
+  'source',
+  '.',
+]);
+
+/**
+ * The literal program a command node invokes, or undefined when the name cannot
+ * be statically decoded. Every word encoding Bash accepts for the same builtin
+ * (`"cd"`, `'cd'`, `$'cd'`, `c"d"`) must decode to the literal; an undecodable
+ * name (an expansion or an escape we cannot evaluate) is unprovable, and the
+ * caller fails closed instead of silently dropping the move.
+ */
+function commandNodeProgramName(node: ShellSyntaxNode): string | undefined {
+  const nameNode = node.childForFieldName('name');
+  if (!nameNode) return undefined;
+  // The `name` field is a command_name wrapper around the value node
+  // (word / string / raw_string / ansi_c_string / concatenation).
+  const valueNode = nameNode.namedChildren[0] ?? nameNode;
+  return literalShellValue(valueNode);
+}
+
+/** The program a command node invokes, basename'd like the textual walks. */
+function commandNodeProgram(node: ShellSyntaxNode): string | undefined {
+  const name = commandNodeProgramName(node);
+  return name === undefined ? undefined : programBasename(name);
+}
+
+/**
+ * Whether a command invokes a directory-changing BUILTIN. A path-qualified
+ * program named `cd`/`pushd`/… (e.g. `/usr/bin/cd`, `./cd`) is an external
+ * executable that runs in a child process and cannot move this shell, so it
+ * must not be granted builtin cwd-changing semantics.
+ */
+function commandIsBuiltinDirectoryChanger(node: ShellSyntaxNode): boolean {
+  if (node.type !== 'command') return false;
+  const name = commandNodeProgramName(node);
+  return (
+    name !== undefined &&
+    !/[/\\]/.test(name) &&
+    DIRECTORY_CHANGING_COMMANDS.has(programBasename(name))
+  );
+}
+
+/**
+ * Whether a command creates a git worktree (`git worktree add …`). The
+ * snapshot precedes spawn, so a worktree created by this very command does not
+ * exist yet and a later `cd` into it would snapshot the wrong branch. Decodes
+ * quoted subcommands so `git "worktree" add` / `git worktree 'add'` match too.
+ */
+function commandCreatesWorktree(node: ShellSyntaxNode): boolean {
+  if (node.type !== 'command' || commandNodeProgram(node) !== 'git') {
+    return false;
+  }
+  const words = node.namedChildren
+    .filter(
+      (c) => c.type !== 'command_name' && c.type !== 'variable_assignment',
+    )
+    .map((c) => literalShellValue(c) ?? c.text);
+  return words.some((word, i) => word === 'worktree' && words[i + 1] === 'add');
+}
+
+/**
+ * Whether a subtree creates a git worktree anywhere, including inside command
+ * substitutions. A worktree's filesystem effect survives the child shell, so it
+ * matters even when the surrounding cd does not. A child-only cd (no worktree)
+ * is deliberately NOT flagged here.
+ */
+function subtreeCreatesWorktree(node: ShellSyntaxNode): boolean {
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (commandCreatesWorktree(current)) return true;
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * The names transitively invoked from EXECUTABLE call sites in a subtree. A
+ * call inside a function body is an executable call site only when that
+ * function is itself invoked, so uncalled functions cannot activate each
+ * other's effects: a call recorded inside a dormant body does not count. Calls
+ * outside any function body seed the closure, which then expands through the
+ * bodies of the functions it reaches.
+ */
+function invokedFunctionNames(node: ShellSyntaxNode): Set<string> {
+  // enclosing '' is the subtree's top level; a function name otherwise.
+  const callsBy = new Map<string, Set<string>>();
+  const stack: Array<{ n: ShellSyntaxNode; enclosing: string }> = [
+    { n: node, enclosing: '' },
+  ];
+  while (stack.length > 0) {
+    const { n, enclosing } = stack.pop()!;
+    if (n.type === 'function_definition') {
+      const name = n.childForFieldName('name')?.text ?? '';
+      for (const c of n.namedChildren) stack.push({ n: c, enclosing: name });
+      continue;
+    }
+    if (n.type === 'command') {
+      const program = commandNodeProgram(n);
+      if (program !== undefined) {
+        let calls = callsBy.get(enclosing);
+        if (!calls) {
+          calls = new Set();
+          callsBy.set(enclosing, calls);
+        }
+        calls.add(program);
+      }
+    }
+    for (const c of n.namedChildren) stack.push({ n: c, enclosing });
+  }
+  const invoked = new Set<string>();
+  const queue: string[] = [...(callsBy.get('') ?? [])];
+  while (queue.length > 0) {
+    const name = queue.pop()!;
+    if (invoked.has(name)) continue;
+    invoked.add(name);
+    for (const called of callsBy.get(name) ?? []) queue.push(called);
+  }
+  return invoked;
+}
+
+/**
+ * Whether a subtree contains a `gh pr create` invocation that actually
+ * executes. A function definition does not run its body, so a create inside a
+ * function counts only when that function is transitively invoked from an
+ * executable call site; a bare definition is dormant and must not cost an
+ * outer create its binding.
+ */
+function subtreeRunsGhPrCreate(node: ShellSyntaxNode): boolean {
+  const invoked = invokedFunctionNames(node);
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.type === 'function_definition') {
+      const name = current.childForFieldName('name')?.text;
+      if (name && !invoked.has(name)) continue;
+    }
+    if (
+      current.type === 'command' &&
+      commandRunsGhPrCreate(createCandidateText(current))
+    ) {
+      return true;
+    }
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * If a declaration marks a function readonly (`readonly -f`, `declare -r -f`,
+ * clustered options), return its literal function-name targets. Returns
+ * undefined when the declaration does not mark a function readonly, and
+ * `{ targets: undefined }` when it does but a target cannot be decoded (the
+ * readonly state is then unestablished and removal must stay conservative).
+ */
+function readonlyFunctionDeclaration(
+  node: ShellSyntaxNode,
+): { targets: string[] | undefined } | undefined {
+  if (node.type !== 'declaration_command') return undefined;
+  const keyword = node.firstChild?.text;
+  const optionChars = new Set<string>();
+  for (const c of node.namedChildren) {
+    if (c.type === 'word' && c.text.startsWith('-')) {
+      for (const ch of c.text.slice(1)) optionChars.add(ch);
+    }
+  }
+  const marksReadonly =
+    (keyword === 'readonly' && optionChars.has('f')) ||
+    ((keyword === 'declare' || keyword === 'typeset') &&
+      optionChars.has('r') &&
+      optionChars.has('f'));
+  if (!marksReadonly) return undefined;
+  const targets: string[] = [];
+  for (const c of node.namedChildren) {
+    if (c.type === 'word' && c.text.startsWith('-')) continue;
+    const value = c.type === 'variable_name' ? c.text : literalShellValue(c);
+    if (value === undefined) return { targets: undefined };
+    targets.push(value);
+  }
+  return { targets };
+}
+
+/**
+ * Decode a literal shell value (a `--repo` argument) to the string Bash would
+ * pass, or undefined when it carries an expansion we cannot evaluate. Handles
+ * the quoted equals form `--repo='o/r'`, which tree-sitter spells as a
+ * `concatenation` of the `--repo=` word and a quoted value node.
+ */
+function literalShellValue(
+  node: ShellSyntaxNode | undefined,
+): string | undefined {
+  if (!node) return undefined;
+  if (node.type === 'word') {
+    const text = node.text;
+    if (!text.includes('\\')) return text;
+    // An unquoted backslash escapes the next character (`c\d` is the cd
+    // builtin). Normalize `\X` to literal X; a trailing backslash with no
+    // following character is not a decodable escape, so leave it unprovable
+    // rather than letting the raw word fall through as a proven non-mover.
+    let decoded = '';
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '\\') {
+        i++;
+        if (i >= text.length) return undefined;
+        decoded += text[i];
+      } else {
+        decoded += text[i];
+      }
+    }
+    return decoded;
+  }
+  if (node.type === 'raw_string') return node.text.slice(1, -1);
+  if (node.type === 'ansi_c_string') {
+    // `$'…'` ANSI-C quoting: without a backslash escape the content is literal;
+    // with escapes it cannot be statically decoded, so leave it unprovable.
+    const inner = node.text.slice(2, -1);
+    return inner.includes('\\') ? undefined : inner;
+  }
+  if (node.type === 'string') {
+    if (node.namedChildren.some((c) => c.type !== 'string_content')) {
+      return undefined;
+    }
+    return node.namedChildren.map((c) => c.text).join('');
+  }
+  if (node.type === 'concatenation') {
+    const parts = node.namedChildren.map(literalShellValue);
+    if (parts.some((p) => p === undefined)) return undefined;
+    return parts.join('');
+  }
+  return undefined;
+}
+
+/**
+ * The text to run the execution gate over for one AST command node.
+ *
+ * The gate splits on shell separators without tracking quotes, so feeding it
+ * a node's raw text lets a quoted argument forge a create:
+ * `printf 'example; gh pr create'` splits into a segment that starts with
+ * `gh pr create`, and the walk would stop on the printf at the launch
+ * directory while the real create runs elsewhere. Rebuilding the segment
+ * from the AST's own tokens and replacing any argument that carries a
+ * separator or expansion with a placeholder keeps the gate's grammar
+ * authoritative while making that forgery impossible: the executable still
+ * has to be gh (or a recognised wrapper) in argument position.
+ */
+function createCandidateText(node: ShellSyntaxNode): string {
+  const parts: string[] = [];
+  for (const child of node.namedChildren) {
+    if (child.type === 'command_name') {
+      // A quoted executable such as `'gh; gh pr create'` is NOT gh; copying its
+      // text verbatim lets the quote-blind gate find a create inside the name
+      // and stop the walk early. Sanitise it like an argument. Backslash and
+      // slash stay legal so path-qualified gh (incl. Windows) still matches.
+      parts.push(/[;&|`$\n'"]|\s/.test(child.text) ? 'X' : child.text);
+      continue;
+    }
+    if (child.type === 'variable_assignment') {
+      // Sanitise the VALUE but keep the assignment shape. Replacing the whole
+      // node with a bare token turns `GH_TOKEN=$TOK gh pr create` into
+      // `X gh pr create`, which the gate no longer recognises — losing a
+      // binding the unsanitised text used to make. Only the value can carry
+      // a forged separator, so only the value is replaced.
+      const name = child.namedChildren.find((c) => c.type === 'variable_name');
+      parts.push(name ? `${name.text}=X` : 'X');
+      continue;
+    }
+    parts.push(/[;&|`$\n]/.test(child.text) ? 'X' : child.text);
+  }
+  return parts.join(' ');
+}
+
+/** Whether a subtree the walk does not model may move the directory. */
+function subtreeMayChangeDirectory(node: ShellSyntaxNode): boolean {
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (
+      commandIsBuiltinDirectoryChanger(current) ||
+      commandCreatesWorktree(current)
+    ) {
+      return true;
+    }
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * Whether a subtree may move THIS shell's directory. A `cd` inside a subshell /
+ * command substitution / process substitution runs in a child and cannot move
+ * this shell, so it is not counted; a worktree created even in a child still
+ * lands on disk before spawn and is counted. Used where counting a child-only
+ * cd would raise a spurious fallback on a run that provably did not move.
+ */
+function subtreeMayChangeDirectoryInThisShell(node: ShellSyntaxNode): boolean {
+  if (subtreeCreatesWorktree(node)) return true;
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (commandIsBuiltinDirectoryChanger(current)) return true;
+    if (
+      current.type === 'subshell' ||
+      current.type === 'command_substitution' ||
+      current.type === 'process_substitution'
+    ) {
+      continue;
+    }
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * Whether a subtree contains a child context (subshell / command substitution /
+ * process substitution) that both may change directory AND contains the actual
+ * create. Such a create runs in the child's changed directory, which this walk
+ * does not attribute, so it must keep the visible fallback signal. A child-only
+ * cd with the create OUTSIDE it is exempt (it provably did not move this shell).
+ * A child context inside a dormant (uncalled) function body does not execute, so
+ * it is skipped just like the other scans skip dormant bodies.
+ */
+function subtreeHasCreateInMovingChild(node: ShellSyntaxNode): boolean {
+  const invoked = invokedFunctionNames(node);
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.type === 'function_definition') {
+      const name = current.childForFieldName('name')?.text;
+      if (name && !invoked.has(name)) continue;
+    }
+    if (
+      (current.type === 'subshell' ||
+        current.type === 'command_substitution' ||
+        current.type === 'process_substitution') &&
+      subtreeRunsGhPrCreate(current) &&
+      subtreeMayChangeDirectory(current)
+    ) {
+      return true;
+    }
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * Whether the command assigns `CDPATH` anywhere, as a leading assignment
+ * (`CDPATH=/x cd sub`) or a declaration (`export CDPATH=/x`). CDPATH makes
+ * the shell search its entries before the working directory, so a RELATIVE
+ * `cd sub` can land outside the repo while looking provable; an absolute
+ * target is unaffected. Ambient CDPATH from the inherited environment is
+ * out of scope — the walk models the command, not the environment.
+ */
+function assignsCdpath(node: ShellSyntaxNode): boolean {
+  const stack: ShellSyntaxNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (
+      current.type === 'variable_assignment' &&
+      current.namedChildren.some(
+        (c) => c.type === 'variable_name' && c.text === 'CDPATH',
+      )
+    ) {
+      return true;
+    }
+    stack.push(...current.namedChildren);
+  }
+  return false;
+}
+
+/**
+ * A `cd`/`pushd` target provable without running the command: a plain word
+ * or string carrying no expansion, substitution, tilde, glob, brace or
+ * escape. Returns undefined for everything else — including bare `cd`
+ * (goes to `$HOME`), `cd -` (previous directory), and any quoted form whose
+ * content tree-sitter had to split into expansion nodes.
+ */
+function literalCdTarget(node: ShellSyntaxNode): string | undefined {
+  let target: ShellSyntaxNode | undefined;
+  for (const arg of node.namedChildren) {
+    if (arg.type === 'command_name' || arg.type === 'variable_assignment') {
+      continue;
+    }
+    // `cd -L dir` / `cd -- dir`: skip option words, but `cd -` on its own
+    // is the previous-directory form and must reach the checks below.
+    if (arg.type === 'word' && arg.text.startsWith('-') && arg.text !== '-') {
+      continue;
+    }
+    target = arg;
+    break;
+  }
+  if (target === undefined) return undefined;
+  let text: string;
+  if (target.type === 'word') {
+    text = target.text;
+  } else if (target.type === 'raw_string') {
+    // Single quotes are wholly literal in bash — no expansion is possible
+    // inside them — so the body is the path with the quotes removed.
+    text = target.text.slice(1, -1);
+  } else if (target.type === 'string') {
+    // A double-quoted path is literal only when its body is plain content;
+    // `"$HOME/x"` and `"$(pwd)/x"` carry expansion children instead.
+    if (target.namedChildren.some((c) => c.type !== 'string_content')) {
+      return undefined;
+    }
+    text = target.namedChildren.map((c) => c.text).join('');
+  } else {
+    return undefined;
+  }
+  // `-` is bash's previous-directory form, not a path named "-".
+  if (text.length === 0 || text === '-' || text.startsWith('~'))
+    return undefined;
+  if (/[$`\\*?[\]{}]/.test(text)) return undefined;
+  return text;
+}
+
+/**
+ * Resolve the directory the first `gh pr create` in `command` runs in, so
+ * both attribution legs ask gh about the repo the create actually targeted.
+ * A model-authored `cd <worktree> && gh pr create` without the `directory`
+ * param otherwise resolves the launch directory's branch — which has no PR
+ * — and the binding declines silently.
+ *
+ * A directory is carried forward only across `&&`, the one separator that
+ * proves the preceding `cd` succeeded. Across `;`, a newline, `&` or `||`
+ * the next statement runs regardless of (or only on failure of) the previous
+ * one, so a skipped, failed or backgrounded `cd` never moved us; carrying it
+ * would query a directory the create never ran in and lose a binding the
+ * launch directory would have made.
+ *
+ * The walk is otherwise static and fails closed: it never runs the command,
+ * never guesses an expansion, and returns `opaque` for every directory
+ * change it cannot prove (`cd $VAR`, `cd ~`, `cd -`, `popd`, a `pushd +N`
+ * stack rotation, a subshell or control-flow body that moves the directory,
+ * an `env -C`/`sudo -D` wrapper, `eval`/`source`/`.`, a `CDPATH` that
+ * reroutes a relative target). `opaque` keeps the launch directory, so this
+ * can only add bindings, never remove one. A parse failure or an error node
+ * returns `launch`: the parser proved nothing, so behaviour is unchanged.
+ *
+ * Create recognition reuses `commandRunsGhPrCreate` rather than restating
+ * its closed grammar, but over text rebuilt from the AST's own tokens (see
+ * `createCandidateText`) so a quoted argument cannot forge a create. The
+ * walk stops at the first create — the gate binds one PR, so a later `cd`
+ * or a `|| gh pr view` retry tail cannot change the answer.
+ */
+async function resolveGhPrCreateDirectory(
+  command: string,
+  launchDir: string,
+): Promise<GhPrCreateDirectory> {
+  let tree: Parser.Tree;
+  try {
+    tree = await parseShellCommand(command);
+  } catch {
+    return { kind: 'launch' };
+  }
+  try {
+    const root = tree.rootNode;
+    if (root.hasError) return { kind: 'launch' };
+
+    let found: string | undefined;
+    let createRepo: string | undefined;
+    let opaque = false;
+    let lastpipeEnabled = false;
+    // Set when a `shopt -s lastpipe` may run but is not guaranteed (behind
+    // `&&` / `||` / `&`). Lastpipe is then neither proven on nor proven off, so
+    // a pipeline's final element may still run in this shell: its possible
+    // parent effects must be preserved, not discarded as child-only.
+    let lastpipeUncertain = false;
+    const cdpathSet = assignsCdpath(root);
+    // Function definitions take effect only when the walk reaches them in the
+    // current shell. Pre-scanning the whole tree would let a definition AFTER
+    // the create (or inside a subshell) wrongly shadow an earlier cd.
+    const shadowed = new Set<string>();
+    // Functions marked readonly (`readonly -f`, `declare -r -f`) cannot be
+    // removed by `unset -f`, so their shadow must survive an unset attempt.
+    const readonlyFunctions = new Set<string>();
+    // Set when a readonly declaration's target cannot be decoded: the readonly
+    // state is then unestablished, so no shadow may be lifted.
+    let readonlyUncertain = false;
+
+    const visit = (
+      node: ShellSyntaxNode,
+      dir: string,
+      guaranteed = true,
+    ): string => {
+      if (found !== undefined || opaque) return dir;
+      switch (node.type) {
+        case 'program':
+        case 'list': {
+          // A directory may only be carried into a statement whose execution
+          // is gated on the previous one SUCCEEDING. `&&` is the only
+          // separator that proves it: with `;`, a newline, or `&` the next
+          // statement runs regardless, so a `cd` that failed (missing
+          // target), was skipped (`false && cd w`), or ran in a background
+          // subshell (`cd w &`) never moved us — and carrying it anyway
+          // would query a directory the create never ran in.
+          //
+          // `||` is ambiguous in BOTH directions: the right branch runs only
+          // when the left failed, so a cd on the right may never execute
+          // (`true || cd w` skips it), and a cd on the left may have failed.
+          // Either side being able to move the directory makes the outcome
+          // unprovable. A create already found is unaffected, so
+          // `cd w && gh pr create || gh pr view` still attributes in `w`.
+          let current = dir;
+          let separator: string | undefined;
+          const children = node.children;
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i]!;
+            if (!child.isNamed) {
+              separator = child.text;
+              continue;
+            }
+            // A comment is not a statement. Skipping it must not consume the
+            // pending operator, or `cd w && # note` + newline + `gh pr
+            // create` loses the `&&` that proves the cd succeeded.
+            if (child.type === 'comment') continue;
+            if (found !== undefined || opaque) return current;
+            if (separator === '||') {
+              if (
+                path.resolve(current) !== path.resolve(dir) ||
+                subtreeMayChangeDirectoryInThisShell(child)
+              ) {
+                opaque = true;
+                return current;
+              }
+            } else if (
+              separator !== '&&' &&
+              path.resolve(current) !== path.resolve(dir)
+            ) {
+              opaque = true;
+              return current;
+            }
+            // A statement behind `&&` / `||` may be skipped (its execution
+            // depends on the previous result, which we do not evaluate), and a
+            // statement terminated by `&` runs in a background subshell. None
+            // is guaranteed to run in THIS shell, so side-effects that REMOVE a
+            // conservative protection (lifting a function shadow via
+            // `unset -f`) must not apply to them.
+            let backgrounded = false;
+            for (let j = i + 1; j < children.length; j++) {
+              const next = children[j]!;
+              if (next.isNamed) break;
+              if (next.text === '&') {
+                backgrounded = true;
+                break;
+              }
+            }
+            const conditional =
+              separator === '&&' || separator === '||' || backgrounded;
+            current = visit(child, current, guaranteed && !conditional);
+            separator = undefined;
+          }
+          return current;
+        }
+        case 'pipeline': {
+          // Bash runs pipeline elements in subshells, so a `cd` inside one
+          // does not leak. With `shopt -s lastpipe` ONLY the final element runs
+          // in THIS shell; every preceding element is still a subshell, so its
+          // function/readonly/shopt state must be isolated, not leaked.
+          const elements = node.namedChildren;
+          for (let i = 0; i < elements.length; i++) {
+            const isLast = i === elements.length - 1;
+            if (isLast && lastpipeEnabled) {
+              visit(elements[i]!, dir, guaranteed);
+              continue;
+            }
+            if (isLast && lastpipeUncertain) {
+              // Enablement is unproven, so the final element MAY run in this
+              // shell. Keep its possible parent effects (readonly / shadow)
+              // by not isolating it, but do not grant it guaranteed
+              // shadow-removing execution.
+              visit(elements[i]!, dir, false);
+              continue;
+            }
+            const savedShadowed = new Set(shadowed);
+            const savedReadonly = new Set(readonlyFunctions);
+            const savedUncertain = readonlyUncertain;
+            const savedLastpipe = lastpipeEnabled;
+            const savedLastpipeUncertain = lastpipeUncertain;
+            visit(elements[i]!, dir, false);
+            shadowed.clear();
+            for (const name of savedShadowed) shadowed.add(name);
+            readonlyFunctions.clear();
+            for (const name of savedReadonly) readonlyFunctions.add(name);
+            readonlyUncertain = savedUncertain;
+            lastpipeEnabled = savedLastpipe;
+            lastpipeUncertain = savedLastpipeUncertain;
+          }
+          // Only the FINAL element may run in this shell under lastpipe; a cd
+          // in a preceding element is a child and cannot move us.
+          const lastElement = elements[elements.length - 1];
+          if (
+            (lastpipeEnabled || lastpipeUncertain) &&
+            lastElement &&
+            subtreeMayChangeDirectoryInThisShell(lastElement)
+          ) {
+            opaque = true;
+          }
+          return dir;
+        }
+        case 'redirected_statement': {
+          let current = dir;
+          for (const child of node.namedChildren) {
+            if (child.type.endsWith('_redirect')) continue;
+            // The redirection is set up before the command runs and can fail
+            // (e.g. a missing parent directory), so the command — and any
+            // `unset -f` it contains — is not guaranteed to execute.
+            current = visit(child, current, false);
+          }
+          return current;
+        }
+        case 'function_definition': {
+          const name = node.childForFieldName('name')?.text;
+          if (name) shadowed.add(name);
+          // The body executes only if the function is called. If it can move
+          // the directory itself, no later invoke can be attributed safely.
+          if (subtreeMayChangeDirectory(node)) opaque = true;
+          return dir;
+        }
+        case 'declaration_command': {
+          // `readonly -f cd` / `declare -r -f cd` (including clustered options
+          // and quoted targets) mark a function readonly; a later `unset -f`
+          // cannot remove it, so its shadow must survive. Marking conservatively
+          // (even if the declaration is skipped) only ever keeps a shadow.
+          const readonlyDecl = readonlyFunctionDeclaration(node);
+          if (readonlyDecl) {
+            if (readonlyDecl.targets === undefined) {
+              readonlyUncertain = true;
+            } else {
+              for (const t of readonlyDecl.targets) readonlyFunctions.add(t);
+            }
+          }
+          // A declaration can create a worktree inside a command substitution
+          // (`export WT="$(git worktree add …)"`); that filesystem effect
+          // survives the child and must fail closed. A child-only cd (no
+          // worktree) cannot move this shell and must NOT force a fallback.
+          if (subtreeCreatesWorktree(node)) opaque = true;
+          return dir;
+        }
+        case 'unset_command': {
+          // `unset -f cd` restores the builtin, lifting the shadow — but only
+          // when the unset is GUARANTEED to execute AND provably succeeds.
+          // Behind `&&` / `||` / `&` (e.g. `false && unset -f cd`) it may be
+          // skipped; under a failed redirection it never runs; and a readonly
+          // function cannot be removed. In all of those the shadow must be
+          // kept; lifting it would treat a later no-op function call as the
+          // real builtin and query a directory the create never ran in. Only
+          // literal function names can be removed; an expanded name stays
+          // conservative.
+          if (!guaranteed) return dir;
+          const hasFunctionFlag = node.namedChildren.some(
+            (c) => c.type === 'word' && c.text === '-f',
+          );
+          if (hasFunctionFlag) {
+            const targets = node.namedChildren.filter((c) => c.type !== 'word');
+            if (targets.every((c) => c.type === 'variable_name')) {
+              // If the readonly state is unestablished, or any target is
+              // readonly, the removal is not provably successful, so keep the
+              // shadows rather than clearing them.
+              if (
+                !readonlyUncertain &&
+                !targets.some((t) => readonlyFunctions.has(t.text))
+              ) {
+                for (const t of targets) shadowed.delete(t.text);
+              }
+            } else {
+              opaque = true;
+            }
+          }
+          return dir;
+        }
+        case 'command': {
+          const programName = commandNodeProgramName(node);
+          // An undecodable program name (an expansion or an escape we cannot
+          // evaluate) could be any builtin, including a directory changer.
+          // Falling through would silently attribute the create to the current
+          // directory; fail closed instead.
+          if (programName === undefined) {
+            opaque = true;
+            return dir;
+          }
+          const program = programBasename(programName);
+          // A same-named function shadows the builtin, so `cd()` / `pushd()` /
+          // `gh()` moving or creating nothing here is mis-attributed if we
+          // trust the name alone. No later command of that name is provable.
+          if (shadowed.has(program)) {
+            opaque = true;
+            return dir;
+          }
+          const candidateText = createCandidateText(node);
+          const candidateRunsCreate = commandRunsGhPrCreate(candidateText);
+          // These prefixes hide the command whose cwd semantics matter:
+          // `command cd`, `builtin cd`, `time cd`, or `command env -C … gh`.
+          // An unrelated `command printf` must not block a later provable cd.
+          if (
+            ['command', 'builtin', 'time'].includes(program) &&
+            (candidateRunsCreate ||
+              node.namedChildren.some((c) =>
+                DIRECTORY_CHANGING_COMMANDS.has(programBasename(c.text)),
+              ))
+          ) {
+            opaque = true;
+            return dir;
+          }
+          // A trap can run an arbitrary cd between any later two commands.
+          if (program === 'trap') {
+            opaque = true;
+            return dir;
+          }
+          // A quoted `bash -c`/`sh -c` body is a separate shell program. Only
+          // a body that the execution gate recognises as a create is opaque;
+          // `sh -c 'echo ok' && cd w && gh pr create` remains resolvable.
+          if (
+            ['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(program) &&
+            node.namedChildren.some(
+              (c) => c.type === 'word' && c.text === '-c',
+            ) &&
+            commandRunsGhPrCreate(node.text)
+          ) {
+            opaque = true;
+            return dir;
+          }
+          if (commandCreatesWorktree(node)) {
+            // The snapshot precedes spawn, so a worktree created by this very
+            // command does not exist yet. findGitRoot on its future path would
+            // find the launch repo and snapshot the wrong branch. Fail closed
+            // for any worktree creation before the create.
+            opaque = true;
+            return dir;
+          }
+          // A GUARANTEED `shopt -s lastpipe` proves lastpipe on. Behind `&&` /
+          // `||` / `&` it may or may not run (`true && …` enables it, `false &&
+          // …` does not), so the state is UNCERTAIN — not proven off. Modeling
+          // it as off would discard the final element's possible parent effects
+          // and silently query a directory the create never ran in. A `shopt -u
+          // lastpipe` invalidates any proven-on state: guaranteed it proves
+          // lastpipe off; conditional it may disable, so the state becomes
+          // uncertain ONLY if it could have been on — a possible disable cannot
+          // enable an option already proven off. Leaving a proven-on flag set
+          // would grant a later final element current-shell semantics it no
+          // longer has.
+          if (
+            program === 'shopt' &&
+            node.namedChildren.some(
+              (c) => c.type === 'word' && c.text === 'lastpipe',
+            )
+          ) {
+            const enables = node.namedChildren.some(
+              (c) => c.type === 'word' && c.text === '-s',
+            );
+            const disables = node.namedChildren.some(
+              (c) => c.type === 'word' && c.text === '-u',
+            );
+            if (enables) {
+              if (guaranteed) {
+                lastpipeEnabled = true;
+              } else {
+                lastpipeUncertain = true;
+              }
+            } else if (disables) {
+              if (guaranteed) {
+                lastpipeEnabled = false;
+                lastpipeUncertain = false;
+              } else {
+                lastpipeUncertain = lastpipeEnabled || lastpipeUncertain;
+                lastpipeEnabled = false;
+              }
+            }
+          }
+          if (candidateRunsCreate) {
+            const shiftSet =
+              program === 'env'
+                ? ENV_FLAGS_SHIFT_CWD
+                : program === 'sudo'
+                  ? SUDO_FLAGS_SHIFT_CWD
+                  : undefined;
+            if (
+              shiftSet &&
+              node.namedChildren.some((c) => isShiftCwdFlag(c.text, shiftSet))
+            ) {
+              opaque = true;
+            } else {
+              const args = node.namedChildren;
+              let repoFlagSeen = false;
+              for (let i = 0; i < args.length; i++) {
+                const arg = args[i]!;
+                const text = arg.text;
+                if (
+                  arg.type === 'word' &&
+                  (text === '--repo' || text === '-R')
+                ) {
+                  repoFlagSeen = true;
+                  createRepo = literalShellValue(args[i + 1]);
+                } else if (
+                  text.startsWith('--repo=') ||
+                  text.startsWith('-R=')
+                ) {
+                  // `--repo=o/r` is one word; `--repo='o/r'` is a concatenation
+                  // of the `--repo=` word and a quoted value. Decode the whole
+                  // node, then drop the prefix, so quotes are not kept.
+                  repoFlagSeen = true;
+                  const prefix = text.startsWith('--repo=') ? '--repo=' : '-R=';
+                  const decoded = literalShellValue(arg);
+                  createRepo =
+                    decoded === undefined
+                      ? undefined
+                      : decoded.slice(prefix.length);
+                } else if (
+                  arg.type === 'word' &&
+                  text.startsWith('-R') &&
+                  text.length > 2
+                ) {
+                  // Attached short form `-Ro/r`.
+                  repoFlagSeen = true;
+                  createRepo = text.slice(2);
+                } else {
+                  continue;
+                }
+                break;
+              }
+              found = dir;
+              // An explicit repo flag whose value cannot be decoded is
+              // unprovable, not absent: fail closed instead of silently
+              // attributing to the derived directory.
+              if (repoFlagSeen && createRepo === undefined) opaque = true;
+            }
+            return dir;
+          }
+          // A path-qualified program named cd/pushd/popd/eval/source/. is an
+          // external executable running in a child; it cannot move this shell,
+          // so the directory is unprovable rather than the builtin's target.
+          if (
+            DIRECTORY_CHANGING_COMMANDS.has(program) &&
+            /[/\\]/.test(programName)
+          ) {
+            opaque = true;
+            return dir;
+          }
+          // `eval`/`source`/`.` run code in this shell that can move it
+          // without naming a target here, and `popd` rotates a stack we do
+          // not model. None of them is attributable from the command text.
+          if (
+            program === 'popd' ||
+            program === 'eval' ||
+            program === 'source' ||
+            program === '.'
+          ) {
+            opaque = true;
+            return dir;
+          }
+          if (program === 'cd' || program === 'pushd') {
+            // `pushd -n DIR` pushes DIR without entering it, and `pushd -N` /
+            // `+N` rotate the stack. Any option therefore means this is not a
+            // plain directory change, however literal the target looks.
+            if (
+              program === 'pushd' &&
+              node.namedChildren.some(
+                (c) =>
+                  c.type === 'word' && c.text.startsWith('-') && c.text !== '-',
+              )
+            ) {
+              opaque = true;
+              return dir;
+            }
+            const target = literalCdTarget(node);
+            // `pushd +N` / `pushd -N` rotate the directory stack instead of
+            // naming a path; only `cd` may treat `+1` as a directory name.
+            // A command that sets CDPATH reroutes relative targets through
+            // its entries, so only an absolute target stays provable.
+            if (
+              target === undefined ||
+              (program === 'pushd' && /^[+-]\d+$/.test(target)) ||
+              (cdpathSet && !path.isAbsolute(target))
+            ) {
+              opaque = true;
+              return dir;
+            }
+            return path.resolve(dir, target);
+          }
+          return dir;
+        }
+        default: {
+          // A subshell / command substitution / process substitution runs in a
+          // child: its cd cannot leak to this shell, so a create OUTSIDE it is
+          // provably at the incoming directory and needs no notice. A worktree
+          // created inside it still lands on disk before spawn, though, so a
+          // later cd into it would snapshot the wrong branch — stay fail-closed.
+          // A create INSIDE a moving subshell runs in a directory this walk does
+          // not attribute; like the brace/if body siblings, surface that as a
+          // visible fallback rather than a silent miss. Scope it to a create
+          // inside so `(cd WT); gh pr create` (create outside) is not flagged.
+          if (
+            node.type === 'subshell' ||
+            node.type === 'command_substitution' ||
+            node.type === 'process_substitution'
+          ) {
+            if (subtreeCreatesWorktree(node)) opaque = true;
+            else if (
+              subtreeRunsGhPrCreate(node) &&
+              subtreeMayChangeDirectory(node)
+            ) {
+              opaque = true;
+            }
+            return dir;
+          }
+          // Compound statements and control flow run in THIS shell: a directory
+          // change inside them is not attributable from here, but a subtree
+          // that never moves the directory cannot cost us a binding either.
+          // A function definition inside can still shadow a later builtin even
+          // when its body contains no cd; register it conservatively. A readonly
+          // declaration in current-shell control flow (`if true; then readonly
+          // -f cd; fi`) also blocks a later unset, so record it — but not when it
+          // sits inside a nested child context, whose effects die with it.
+          // A function body executes only when the function is transitively
+          // invoked from an executable call site, so its readonly marks count
+          // only for such functions; a call inside a dormant body does not
+          // activate another function's effects.
+          const invoked = invokedFunctionNames(node);
+          const stack: Array<{ n: ShellSyntaxNode; child: boolean }> = [
+            { n: node, child: false },
+          ];
+          while (stack.length > 0) {
+            const { n: current, child } = stack.pop()!;
+            if (current.type === 'function_definition') {
+              const name = current.childForFieldName('name')?.text;
+              if (name) shadowed.add(name);
+              // An uncalled body is dormant: its readonly declarations have not
+              // executed and must not block a later unset. A called body runs in
+              // this shell, so descend to record its readonly marks.
+              if (name && !invoked.has(name)) continue;
+            }
+            const nowChild =
+              child ||
+              current.type === 'subshell' ||
+              current.type === 'command_substitution' ||
+              current.type === 'process_substitution';
+            if (!nowChild) {
+              const readonlyDecl = readonlyFunctionDeclaration(current);
+              if (readonlyDecl) {
+                if (readonlyDecl.targets === undefined) {
+                  readonlyUncertain = true;
+                } else {
+                  for (const t of readonlyDecl.targets)
+                    readonlyFunctions.add(t);
+                }
+              }
+            }
+            if (current.type === 'pipeline') {
+              // With lastpipe proven on OR uncertain in current-shell context
+              // the FINAL element may run in THIS shell, so its readonly mark
+              // survives; every preceding element is still a child. Mirror the
+              // top-level pipeline arm.
+              const elements = current.namedChildren;
+              for (let i = 0; i < elements.length; i++) {
+                const isLast = i === elements.length - 1;
+                stack.push({
+                  n: elements[i]!,
+                  child:
+                    nowChild ||
+                    !(isLast && (lastpipeEnabled || lastpipeUncertain)),
+                });
+              }
+              continue;
+            }
+            for (const c of current.namedChildren) {
+              stack.push({ n: c, child: nowChild });
+            }
+          }
+          if (subtreeMayChangeDirectoryInThisShell(node)) opaque = true;
+          // A create inside a moving child nested in this body still runs in a
+          // directory the walk does not attribute; keep the fallback signal the
+          // child-only-cd exemption above must not remove.
+          if (subtreeHasCreateInMovingChild(node)) opaque = true;
+          // A create nested inside an assignment or compound statement whose
+          // subtree does not move this shell (`PR_URL=$(gh pr create …)`,
+          // `if PR_URL=$(gh pr create …); then …`) runs in `dir`.
+          if (
+            found === undefined &&
+            !opaque &&
+            subtreeRunsGhPrCreate(node) &&
+            !subtreeMayChangeDirectoryInThisShell(node)
+          ) {
+            found = dir;
+          }
+          return dir;
+        }
+      }
+    };
+
+    visit(root, launchDir);
+
+    if (opaque) return { kind: 'opaque' };
+    // Compare resolved forms: `cd /test/dir` from a launch dir of `/test/dir`
+    // is a no-op, but path.resolve spells it with the platform's separators
+    // (and a drive on Windows), so a raw string comparison would report a
+    // resolved directory that is really the launch one.
+    if (
+      found === undefined ||
+      path.resolve(found) === path.resolve(launchDir)
+    ) {
+      return { kind: 'launch' };
+    }
+    return { kind: 'resolved', directory: found, repository: createRepo };
+  } finally {
+    // The tree lives in WASM memory; every other parseShellCommand consumer
+    // releases it, and a daemon session outlives many creates.
+    tree.delete();
+  }
 }
 
 /**
@@ -796,15 +1989,21 @@ function cdTargetMayChangeRepo(tokens: string[]): boolean {
  * shell tool counts. `git -C ../other commit --amend && git commit -m x`
  * must not flip the diff range for the second (fresh) commit, since
  * `preHead` would be the inner repo's SHA there, not ours.
+ *
+ * Recognition matches the other commit walks: leading shell
+ * control-flow/noise keywords are skipped and the program is matched on
+ * its basename, so a loose spelling still gets the amend-range diff.
  */
-function isAmendCommit(command: string): boolean {
+function isAmendCommit(command: string, cwd: string): boolean {
   let cwdShifted = false;
   for (const sub of splitCommands(command)) {
-    const tokens = tokeniseSegment(sub);
-    if (!tokens || tokens.length === 0) continue;
-    const program = tokens[0]!;
+    const rawTokens = tokeniseSegment(sub);
+    if (!rawTokens || rawTokens.length === 0) continue;
+    const tokens = skipCommitRecognitionNoise(rawTokens);
+    if (!tokens) continue;
+    const program = programBasename(tokens[0]!);
     if (program === 'cd' || program === 'pushd') {
-      if (!cwdShifted && cdTargetMayChangeRepo(tokens)) cwdShifted = true;
+      if (!cwdShifted && cdTargetMayChangeRepo(tokens, cwd)) cwdShifted = true;
       continue;
     }
     if (program === 'popd') {
@@ -832,12 +2031,39 @@ function isAmendCommit(command: string): boolean {
  * the `git commit ...` part, NOT later `&& git tag -m ...` or
  * earlier `git status &&` segments.
  *
+ * Recognition is the loose one shared with `gitCommitContext`
+ * (`skipCommitRecognitionNoise`, #12514): leading
+ * control-flow/noise keywords are skipped and the program is matched
+ * on its basename, so the spellings that walk accepts (`then git
+ * commit`, `time git commit`, `! git commit`, `/usr/bin/git commit`)
+ * earn their `Co-authored-by` trailer here too. The returned range
+ * covers the whole segment including any skipped keyword; the caller's
+ * `-m` rewrite is scoped by regex and unaffected by the prefix.
+ *
+ * Skipping the noise keywords also NARROWS one case, deliberately: a
+ * `cd` spelled behind a keyword (`if …; then cd "$CI_DIR"; fi && git
+ * commit`) now reaches the `cdTargetMayChangeRepo` latch and suppresses
+ * recognition — the trailer here and, through the same shared helper,
+ * `gitCommitContext`'s `attributableInCwd` (git-notes) —
+ * where the pre-#12514 `tokens[0]`-only walk saw `then` and ignored the
+ * `cd` entirely. That includes a branch that never executes.
+ * `splitCommands` evaluates nothing, so a false
+ * branch and a true branch produce identical segment sequences: any
+ * loosening that recovers the never-executed `cd` also recovers
+ * stamping our trailer onto a commit in a DIFFERENT repository
+ * (`if true; then cd <other>; fi && git commit`). Missing a trailer is
+ * the conservative half of that trade-off, matching `cwdShifted`'s
+ * stated intent ("better miss than corrupt unrelated repos"). Pinned by
+ * the `if false; then cd …` row in
+ * `shell.commit-attribution.test.ts`.
+ *
  * Used by `addCoAuthorToGitCommit` to scope the `-m` regex rewrite
  * so a later `git tag -m "..."` (different sub-command in the same
  * compound) can't be mistaken for the commit message.
  */
 function findAttributableCommitSegment(
   command: string,
+  cwd: string,
 ): { start: number; end: number } | null {
   let cursor = 0;
   let cwdShifted = false;
@@ -859,12 +2085,17 @@ function findAttributableCommitSegment(
     cursor = end;
     const tokens = tokeniseSegment(sub);
     if (!tokens || tokens.length === 0) continue;
-    const program = tokens[0]!;
+    const looseTokens = skipCommitRecognitionNoise(tokens);
+    if (!looseTokens) continue;
+    const program = programBasename(looseTokens[0]!);
     if (program === 'cd' || program === 'pushd') {
-      // Mirror gitCommitContext's cd/pushd heuristic: relative paths
-      // that don't escape upward are treated as in-repo, so
-      // `cd subdir && git commit ...` still finds the segment.
-      if (!cwdShifted && cdTargetMayChangeRepo(tokens)) cwdShifted = true;
+      // Mirror gitCommitContext's cd/pushd heuristic: targets that keep
+      // us inside this repository are treated as in-repo, so
+      // `cd subdir && git commit ...` and `cd /abs/repo && git commit ...`
+      // still find the segment.
+      if (!cwdShifted && cdTargetMayChangeRepo(looseTokens, cwd)) {
+        cwdShifted = true;
+      }
       continue;
     }
     if (program === 'popd') {
@@ -872,11 +2103,21 @@ function findAttributableCommitSegment(
       continue;
     }
     if (program === 'git') {
-      const { subcommand, changesCwd } = parseGitInvocation(tokens);
+      const { subcommand, changesCwd } = parseGitInvocation(looseTokens);
       if (subcommand === 'commit' && !cwdShifted && !changesCwd) {
         return { start, end };
       }
-      if (changesCwd && !cwdShifted) cwdShifted = true;
+      // Mirror `gitCommitContext`'s latch, which only trips on a
+      // NON-commit `git -C …`: a redirected `git -C ../other commit` is
+      // a commit this walk has already decided about (not attributable
+      // in our cwd, so not returned above), and latching on it would
+      // cost a *later* in-cwd commit its trailer — the exact chain
+      // `gitCommitContext` still calls attributable, so the two sides
+      // would disagree. `git -C ../other status` keeps latching: that
+      // is the cwd-elsewhere intent signal the latch exists for.
+      if (subcommand !== 'commit' && changesCwd && !cwdShifted) {
+        cwdShifted = true;
+      }
     }
   }
   return null;
@@ -1237,7 +2478,7 @@ export function buildLongRunningForegroundHint(elapsedMs: number): string {
  * fine).
  */
 export function detectBlockedSleepPattern(command: string): string | null {
-  return detectBlockedSleepPatternDetails(command)?.description ?? null;
+  return detectBlockedSleepPatternDetails(command, true)?.description ?? null;
 }
 
 type BlockedSleepPatternDetails = {
@@ -1248,6 +2489,7 @@ type BlockedSleepPatternDetails = {
 
 function detectBlockedSleepPatternDetails(
   command: string,
+  monitorAvailable: boolean,
 ): BlockedSleepPatternDetails | null {
   // Strip trailing shell comments first; otherwise `sleep 5 # wait` would
   // present `# wait` as the suffix, which `getSleepSequentialSeparator`
@@ -1306,7 +2548,9 @@ function detectBlockedSleepPatternDetails(
         description,
         isStandalone,
         intentionalSleepRejection:
-          'The intentional-sleep comment was recognized, but foreground sleeps over 10 minutes are not allowed; use is_background: true or Monitor for longer waits.',
+          'The intentional-sleep comment was recognized, but foreground sleeps over 10 minutes are not allowed; use is_background: true' +
+          (monitorAvailable ? ' or Monitor' : '') +
+          ' for longer waits.',
       };
     }
     debugLogger.debug('intentional sleep allowed', {
@@ -1625,6 +2869,7 @@ function hasTopLevelTrailingBackgroundOperator(command: string): boolean {
 
 export interface ShellToolParams {
   command: string;
+  risk?: boolean;
   is_background: boolean;
   timeout?: number;
   description?: string;
@@ -1675,6 +2920,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
   private preparedSedEdit: PreparedSedEdit | undefined;
   private confirmedSedNewContent: string | undefined;
   private sedEditPreviewFailed = false;
+  private callId?: string;
 
   constructor(
     private readonly config: Config,
@@ -1683,8 +2929,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
     super(params);
   }
 
+  setCallId(callId: string): void {
+    this.callId = callId;
+  }
+
   private getSedEditInfo(): SedEditInfo | null {
     if (
+      this.config.getShellExecutionSandbox?.() ||
       this.params.is_background ||
       LEADING_ENV_ASSIGNMENT_RE.test(this.params.command)
     ) {
@@ -1730,9 +2981,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
       );
     }
     await this.checkSedPriorRead(filePath);
-    const { content, _meta } = await this.config
-      .getFileSystemService()
-      .readTextFile({ path: filePath });
+    const fileSystemService = this.config.getFileSystemService();
+    const { content, _meta } = await fileSystemService.readTextFile({
+      path: filePath,
+    });
     let newContent: string;
     try {
       newContent = applySedSubstitution(content, sedInfo);
@@ -1740,15 +2992,34 @@ export class ShellToolInvocation extends BaseToolInvocation<
       throw new SedEditSimulationError(getErrorMessage(err));
     }
 
+    const meta = {
+      ..._meta,
+      lineEnding: _meta?.lineEnding ?? detectLineEnding(content),
+    };
+    // Judge the edit by the content a read-back would return, not by the
+    // substitution string: the local writer re-applies CRLF for
+    // `lineEnding: 'crlf'` (and for Windows command scripts), so a substitution
+    // whose only effect is consuming the trailing `\r` (e.g. `s/.$//` on a CRLF
+    // file) would otherwise report an applied edit whose bytes never change.
+    // Comparing strings also keeps a BOM or a non-UTF-8 encoding from making
+    // the comparison false on a file that did not change. The prediction
+    // always assumes the normalization: a write capability says a client *can*
+    // write, not how it stores the content, and the in-repo `qwen serve` writer
+    // re-applies CRLF, so assuming verbatim would report a false success there.
+    const restored =
+      meta.lineEnding === 'crlf' || needsCrlfLineEndings(filePath);
+    if (
+      (restored ? ensureCrlfLineEndings(newContent) : newContent) === content
+    ) {
+      newContent = content;
+    }
+
     return {
       filePath,
       fileName: path.basename(filePath),
       originalContent: content,
       newContent,
-      meta: {
-        ..._meta,
-        lineEnding: _meta?.lineEnding ?? detectLineEnding(content),
-      },
+      meta,
     };
   }
 
@@ -1768,6 +3039,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
         'Proposed',
       ),
       fileName: edit.fileName,
+      filePath: edit.filePath,
       originalContent: edit.originalContent,
       newContent: edit.newContent,
       diffStat,
@@ -1912,6 +3184,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     const display = this.makeSedEditDisplay(edit);
     let fileHistoryBackupRecorded = false;
+    let recordFileEdit: RecordFileEdit | undefined;
     const userModifiedSedContent = this.confirmedSedNewContent !== undefined;
 
     try {
@@ -1919,7 +3192,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
         return this.sedEditCancelledResult(signal, effectiveTimeout);
       }
       try {
-        await this.waitForSedOperation(
+        recordFileEdit = await this.waitForSedOperation(
           () => this.config.getFileHistoryService().trackEdit(edit.filePath),
           signal,
         );
@@ -1945,14 +3218,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
         toolWriteOrigin: 'shell_sed_edit',
         _meta: edit.meta,
       });
+      await recordFileEdit?.(edit.originalContent, edit.newContent, edit.meta);
 
       if (!userModifiedSedContent) {
         try {
-          CommitAttributionService.getInstance().recordEdit(
-            edit.filePath,
-            edit.originalContent,
-            edit.newContent,
-          );
+          this.config
+            .getCommitAttributionService?.()
+            .recordEdit(edit.filePath, edit.originalContent, edit.newContent);
         } catch (err) {
           debugLogger.warn(
             `commit attribution recordEdit failed for sed edit ${edit.filePath}: ${getErrorMessage(err)}`,
@@ -2025,14 +3297,28 @@ export class ShellToolInvocation extends BaseToolInvocation<
     return description;
   }
 
+  private isDirectoryOutsideWorkspace(): boolean {
+    return (
+      !!this.params.directory &&
+      !this.config
+        .getWorkspaceContext()
+        .isPathWithinWorkspace(this.params.directory)
+    );
+  }
+
   /**
    * AST-based permission check for the shell command.
+   * - An explicit `directory` outside the workspace → 'ask'
    * - Substitution-bearing commands (any form, including inside an
    *   env-prefix wrapper that `stripShellWrapper` would discard) → 'ask'
    * - Read-only commands (via AST analysis) → 'allow'
    * - All other commands → 'ask'
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
+    if (this.config.getShellExecutionSandbox?.()) return 'ask';
+    // Like read_file outside the workspace: ask rather than reject at build
+    // time, so an approval (or YOLO) can let it run.
+    if (this.isDirectoryOutsideWorkspace()) return 'ask';
     // Gate on the RAW command before `stripShellWrapper` runs.
     // `stripShellWrapper` drops leading env-assignment tokens AND
     // unwraps `bash -c '...'` to its inner script — so for
@@ -2123,6 +3409,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const subCommands = splitCommands(command);
     const confirmableSubCommands: string[] = [];
     for (const sub of subCommands) {
+      if (this.config.getShellExecutionSandbox?.()) {
+        confirmableSubCommands.push(sub);
+        continue;
+      }
       let isReadOnly = false;
       try {
         isReadOnly = await isShellCommandReadOnlyASTInDirectory(sub, cwd);
@@ -2184,6 +3474,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const warnings = [
       ...(buildShellExecWarnings(command, this.params.command) ?? []),
       ...(sedEditPreviewWarning ? [sedEditPreviewWarning] : []),
+      ...(this.params.directory && this.isDirectoryOutsideWorkspace()
+        ? [buildOutsideWorkspaceWarning(this.params.directory)]
+        : []),
     ];
 
     const confirmationDetails: ToolExecuteConfirmationDetails = {
@@ -2210,8 +3503,12 @@ export class ShellToolInvocation extends BaseToolInvocation<
     updateOutput?: (output: ToolResultDisplay) => void,
     shellExecutionConfig?: ShellExecutionConfig,
     setPidCallback?: (pid: number) => void,
-    setPromoteAbortControllerCallback?: (ac: AbortController) => void,
+    setPromoteAbortControllerCallback?: (
+      ac: AbortController | undefined,
+    ) => void,
     canPromoteForegroundShell?: () => boolean,
+    rawCapture?: ShellRawCaptureSink,
+    options: { originalCommand?: string | null; legacyCommandEcho?: true } = {},
   ): Promise<ToolResult> {
     const strippedCommand = stripShellWrapper(this.params.command);
 
@@ -2294,9 +3591,11 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // are preserved through to execution; the rewriters operate at the
     // top-level shell layer and become no-ops when the commit hides
     // inside a wrapper.
-    const processedCommand = this.addAttributionToPR(
-      this.addCoAuthorToGitCommit(this.params.command.trim()),
-    );
+    const processedCommand = this.config.getShellExecutionSandbox?.()
+      ? this.params.command.trim()
+      : this.addAttributionToPR(
+          this.addCoAuthorToGitCommit(this.params.command.trim()),
+        );
     const commandToExecute = processedCommand;
     const cwd = this.params.directory || this.config.getTargetDir();
 
@@ -2315,18 +3614,134 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // text like `echo "git commit"` doesn't trigger snapshot/notes,
     // and so attribution still runs after a `git commit && cd ..`
     // chain (which would have failed an "any cd anywhere" gate).
-    const commitCtx = gitCommitContext(strippedCommand);
-    // Capture preHead only when the commit will actually be
-    // attributed in our cwd: that's the only consumer (the
-    // `attributableInCwd` branch below feeds preHead into
-    // `attachCommitAttribution`). For non-attributable
-    // hasCommit cases (`cd /elsewhere && git commit`,
-    // `git -C /other commit`), no consumer reads preHead and the
-    // ~10–50 ms execFileSync is dead work that just blocks the
-    // event loop before the user's real command spawns.
-    const preHead: string | null = commitCtx.attributableInCwd
-      ? this.getGitHeadSync(cwd)
-      : null;
+    const commitCtx = gitCommitContext(strippedCommand, cwd);
+    // Capture HEAD only when the commit will actually be attributed in our
+    // cwd: that's the only consumer (`attachCommitAttribution` below). For
+    // non-attributable hasCommit cases (`cd /elsewhere && git commit`,
+    // `git -C /other commit`), no consumer reads HEAD and the ~10–50 ms
+    // execFileSync is dead work that just blocks the event loop before the
+    // user's real command spawns.
+    const preHead =
+      !this.config.getShellExecutionSandbox?.() && commitCtx.attributableInCwd
+        ? this.getGitHeadBeforeCommand(cwd)
+        : null;
+
+    // Snapshot the attribution inputs BEFORE spawn so bindGhPrCreate can
+    // tell a run that CREATED a PR from one that merely RESOLVED the
+    // branch's existing PR: the retry shape `gh pr create --fill || gh pr
+    // view` exits 0 through the view segment and prints the existing URL,
+    // and post-run gh resolution alone cannot distinguish the two. The
+    // branch name and repo identity pin what may legitimately differ
+    // post-run — a mid-command branch switch or origin retarget resolves a
+    // PR this run did not create. Awaited before spawn so every snapshot
+    // strictly precedes the command.
+    let preRunPrSnapshot: BranchPullRequestSnapshot | undefined;
+    let preRunBranch: string | undefined;
+    let preRunRepoKeys: AttributionRepoKeys | undefined;
+    let preRunGhEnv: Readonly<Record<string, string | undefined>> | undefined;
+    let ghPrCreateInvocations: GhPrCreateInvocation[] = [];
+    let preRunHeadSnapshots = new Map<string, HeadPullRequestsSnapshot>();
+    // Both attribution legs must ask gh about the SAME directory, and that
+    // directory is where the create runs — not necessarily where the shell
+    // started. `cd <worktree> && gh pr create` without the `directory` param
+    // otherwise snapshots the launch branch (no PR) and declines silently.
+    let attributionDir = cwd;
+    let ghPrCreateDirectory: GhPrCreateDirectory = { kind: 'launch' };
+    if (
+      !this.config.getShellExecutionSandbox?.() &&
+      mayRunGhPrCreate(commandToExecute)
+    ) {
+      ghPrCreateInvocations =
+        await extractGhPrCreateInvocations(commandToExecute);
+    }
+    if (ghPrCreateInvocations.length > 0) {
+      ghPrCreateDirectory = await resolveGhPrCreateDirectory(
+        commandToExecute,
+        cwd,
+      );
+      if (ghPrCreateDirectory.kind === 'resolved') {
+        attributionDir = ghPrCreateDirectory.directory;
+      }
+      // The verification legs must authenticate the way the create itself
+      // does (inline GH_TOKEN with no ambient gh auth), or the gate's
+      // advertised token shape binds nothing. The inline record is an
+      // OVERLAY onto the full process env — the gh legs receive it as the
+      // child's ENTIRE environment, so passed alone it would drop PATH and
+      // HOME and fail every leg — and EVERY leg needs it, not just the
+      // snapshot fetch.
+      const inlineEnv = ghPrCreateInlineEnv(commandToExecute);
+      preRunGhEnv = inlineEnv ? { ...process.env, ...inlineEnv } : undefined;
+      [preRunPrSnapshot, preRunBranch, preRunRepoKeys] = await Promise.all([
+        fetchCurrentBranchPullRequest(attributionDir, preRunGhEnv),
+        fetchCurrentBranchName(attributionDir),
+        fetchAttributionRepoKeys(attributionDir, preRunGhEnv),
+      ]);
+      // The derived directory returns `error` (no git repo there), or the
+      // command names a DIFFERENT repository than the derived one's own
+      // (`--repo` / `GH_REPO`). In both, snapshotting it hides a binding the
+      // launch directory would have made, so re-point both legs at the launch
+      // directory and re-snapshot there — what the parent commit always did.
+      // An explicit repo naming the SAME key as the derived one (e.g.
+      // `--repo o/r` in a worktree of o/r) is NOT a trigger: that is an
+      // ordinary create and must keep attributing to the worktree.
+      // `gh --repo` accepts `[HOST/]OWNER/REPO`, so the explicit value may or
+      // may not carry a host while the derived keys always do. Canonicalise
+      // BOTH sides to `host/owner/repo` (defaulting a host-less explicit value
+      // to the derived host) before deciding they differ — comparing a bare
+      // `o/r` against `github.com/o/r` would wrongly re-point a same-repo
+      // create to the launch directory.
+      const derivedHost =
+        preRunRepoKeys?.resolved?.split('/')[0] || 'github.com';
+      const canonicalRepo = (spec: string): string => {
+        const parts = spec.split('/').filter(Boolean);
+        let key: string;
+        if (parts.length >= 3) key = parts.slice(-3).join('/');
+        else if (parts.length === 2)
+          key = `${derivedHost}/${parts[0]}/${parts[1]}`;
+        else key = spec;
+        // GitHub repository identity is case-insensitive (gh compares owner and
+        // repo lowercased, and repoKeyFromWebUrl lowercases the derived keys),
+        // so `--repo O/R` must match a worktree of `o/r`.
+        return key.toLowerCase();
+      };
+      const repoKeys = [
+        preRunRepoKeys?.resolved,
+        preRunRepoKeys?.parent,
+      ].flatMap((key) => (key ? [canonicalRepo(key)] : []));
+      const explicitRepo =
+        (ghPrCreateDirectory.kind === 'resolved'
+          ? ghPrCreateDirectory.repository
+          : undefined) ??
+        ghPrCreateInvocations.find(
+          (invocation) => invocation.repo !== undefined,
+        )?.repo ??
+        // A real --repo flag overrides env for gh, so it must win here too.
+        // GITHUB_REPOSITORY is an Actions context variable, not gh's repo
+        // override; treating it as one would strand a local-repo create.
+        inlineEnv?.['GH_REPO'];
+      // An errored gh answer inside a REAL repo still fails closed. Re-point
+      // on error only when findGitRoot independently proves there is no repo;
+      // otherwise a transient gh flake could bind an existing launch PR.
+      const targetsOtherRepo =
+        (preRunPrSnapshot?.status === 'error' &&
+          findGitRoot(attributionDir) === null) ||
+        (explicitRepo !== undefined &&
+          repoKeys.length > 0 &&
+          !repoKeys.includes(canonicalRepo(explicitRepo)));
+      if (attributionDir !== cwd && targetsOtherRepo) {
+        attributionDir = cwd;
+        [preRunPrSnapshot, preRunBranch, preRunRepoKeys] = await Promise.all([
+          fetchCurrentBranchPullRequest(cwd, preRunGhEnv),
+          fetchCurrentBranchName(cwd),
+          fetchAttributionRepoKeys(cwd, preRunGhEnv),
+        ]);
+      }
+      preRunHeadSnapshots = await snapshotGhPrCreateHeads(
+        attributionDir,
+        ghPrCreateInvocations,
+        preRunGhEnv,
+      );
+    }
 
     let cumulativeOutput: string | AnsiOutput = '';
     let lastUpdateTime = Number.NEGATIVE_INFINITY;
@@ -2569,14 +3984,18 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     let executionHandle;
     try {
-      executionHandle = await ShellExecutionService.execute(
+      executionHandle = await executeRuntimeShell(
+        this.config,
         commandToExecute,
         cwd,
         onShellOutputEvent,
         combinedSignal,
-        this.config.getShouldUseNodePtyShell(),
-        shellExecutionConfig ?? {},
-        { postPromote },
+        rawCapture ? false : this.config.getShouldUseNodePtyShell(),
+        {
+          ...shellExecutionConfig,
+          ...(rawCapture ? { maxBufferedOutputBytes: 64 * 1024 } : {}),
+        },
+        { postPromote, ...(rawCapture ? { rawCapture } : {}) },
       );
     } catch (err) {
       // ShellExecutionService.execute() can throw before resolving (e.g.
@@ -2591,15 +4010,15 @@ export class ShellToolInvocation extends BaseToolInvocation<
     }
     const { result: resultPromise, pid } = executionHandle;
 
+    if (pid) rawCapture?.setStarted(pid);
+
     if (pid && setPidCallback) {
       setPidCallback(pid);
     }
-    // Hand the promote controller up to the scheduler so a future UI
-    // surface (PR-3 Ctrl+B keybind) can find it and trigger promote.
-    // Done unconditionally — the caller can ignore it if they don't
-    // implement promote yet, but exposing it now means PR-3 doesn't
-    // need to revisit shell.ts.
-    setPromoteAbortControllerCallback?.(promoteAbortController);
+    const exposePromotion = pid !== undefined && !combinedSignal.aborted;
+    if (exposePromotion) {
+      setPromoteAbortControllerCallback?.(promoteAbortController);
+    }
     armTimeoutWarning();
 
     // Bracket the execution-handle → settle wall-clock so the result builder below
@@ -2655,6 +4074,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
     let result;
     try {
       result = await resultPromise;
+      rawCapture?.setProcessResult(result);
     } finally {
       // Cancel any pending trailing flush — the command has settled (or
       // threw) and either the final ToolResult carries the complete output
@@ -2665,6 +4085,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       cancelTimeoutWarning();
       cancelHeartbeat();
       combinedSignal.removeEventListener('abort', onAbort);
+      if (exposePromotion) setPromoteAbortControllerCallback?.(undefined);
     }
 
     // Background-promote path: the user pressed Ctrl+B (PR-3 wires the
@@ -2717,14 +4138,30 @@ export class ShellToolInvocation extends BaseToolInvocation<
       return promotedToolResult;
     }
 
+    // A promote refused because the command already settled still carries
+    // its full output and exit code — it runs the same binding gate as an
+    // uninterrupted foreground run.
+    const wasPromoteRefused =
+      result.aborted &&
+      getShellAbortReasonKind(combinedSignal.reason) === 'background';
+    if ((!result.aborted || wasPromoteRefused) && result.exitCode === 0) {
+      this.bindGhPrCreate(
+        result.output,
+        attributionDir,
+        preRunPrSnapshot,
+        preRunBranch,
+        preRunRepoKeys,
+        preRunGhEnv,
+        ghPrCreateInvocations,
+        preRunHeadSnapshots,
+      );
+    }
+
     const abortReasonName = getAbortReasonName(combinedSignal);
     const wasTimeout =
       result.aborted &&
       effectiveTimeout > 0 &&
       abortReasonName === 'TimeoutError';
-    const wasPromoteRefused =
-      result.aborted &&
-      getShellAbortReasonKind(combinedSignal.reason) === 'background';
     const timeoutSummary = wasTimeout
       ? `Command timed out after ${effectiveTimeout}ms before it could complete.`
       : undefined;
@@ -2765,10 +4202,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
         : '(none)';
 
       llmContent = [
-        `Command: ${this.params.command}`,
         `Directory: ${this.params.directory || '(root)'}`,
-        `Output: ${result.output || '(empty)'}`,
-        `Error: ${finalError}`, // Use the cleaned error string.
+        `Output (stdout and stderr combined): ${result.output || '(empty)'}`,
+        `Execution Error: ${finalError}`, // Use the cleaned error string.
         `Exit Code: ${result.exitCode ?? '(none)'}`,
         `Signal: ${result.signal ?? '(none)'}`,
         `Process Group PGID: ${result.pid ?? '(none)'}`,
@@ -2784,8 +4220,15 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // while the stale per-file attribution stays around for a later
     // unrelated commit. attachCommitAttribution already gates on HEAD
     // movement, so it's a no-op when no commit was actually created.
+    // A non-null attributionWarning is surfaced on the tool result below
+    // (both llmContent and the TUI display) so the user knows their commit
+    // succeeded but the per-file git note didn't land — without it, the only
+    // signal is a QWEN_DEBUG_LOG_FILE entry the user has likely never set up.
     let attributionWarning: string | null = null;
-    if (commitCtx.attributableInCwd) {
+    if (
+      !this.config.getShellExecutionSandbox?.() &&
+      commitCtx.attributableInCwd
+    ) {
       // `git commit --amend` rewrites HEAD in place, so the standard
       // parent-vs-postHead diff (`${postHead}~1..${postHead}`) would
       // span the entire amended commit (the amended commit's parent
@@ -2795,7 +4238,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // — `preHead` was captured synchronously before spawn and is
       // the pre-amend SHA, so this range captures only the amend
       // delta.
-      const isAmend = isAmendCommit(strippedCommand);
+      const isAmend = isAmendCommit(strippedCommand, cwd);
       attributionWarning = await this.attachCommitAttribution(
         cwd,
         preHead,
@@ -2862,61 +4305,123 @@ export class ShellToolInvocation extends BaseToolInvocation<
         `aborted=${result.aborted} signal=${result.signal} → ${shouldAppendLongRunHint ? 'fire' : 'suppress'}`,
     );
 
-    // returnDisplayMessage build order — chronologically:
-    //   1. Initial value: in debug mode, snapshot of pre-truncation
-    //      `llmContent`; in non-debug mode, terse output-or-status.
-    //   2. Truncation block (below) appends `Output too long and was
-    //      saved to: <path>` if truncation fired (BOTH modes).
-    //   3. Long-run hint append (further below) appends the hint
-    //      itself with append-style re-sync (BOTH modes), so the user
-    //      sees the same advisory the agent does — otherwise the
-    //      agent would suddenly suggest `is_background: true` with no
-    //      visible trigger in the TUI.
-    // The pre-existing debug snapshot is captured here (pre-truncation,
-    // pre-hint); both subsequent steps APPEND to it rather than
-    // replacing, so all information accumulates rather than being lost
-    // when later steps fire.
+    // Debug display keeps the full pre-truncation result with its command.
+    // Both displays later append the output file notice and long-run advice
+    // so the user sees the same follow-up information as the model.
+    const isCodeMode = getCurrentToolCallSource()?.kind === 'code_mode';
+    const debug = this.config.getDebugMode();
+    const { originalCommand, legacyCommandEcho } = options;
+    const commandLine =
+      !result.aborted && !isCodeMode && (debug || legacyCommandEcho)
+        ? `Command: ${this.params.command}\n`
+        : '';
     let returnDisplayMessage = '';
-    if (this.config.getDebugMode()) {
-      returnDisplayMessage = llmContent;
-    } else {
-      if (result.output.trim()) {
-        returnDisplayMessage = wasTimeout
-          ? `${timeoutSummary}\n${result.output}`
-          : result.output;
-      } else {
-        if (result.aborted) {
-          returnDisplayMessage = wasTimeout
-            ? `${timeoutSummary} There was no output before it timed out.`
-            : wasPromoteRefused
-              ? 'Command finished before background-promote could be honoured.'
-              : 'Command cancelled by user.';
-        } else if (isSignalTermination(result.signal)) {
-          returnDisplayMessage = `Command terminated by signal: ${result.signal}`;
-        } else if (result.error) {
-          returnDisplayMessage = `Command failed: ${getErrorMessage(
-            result.error,
-          )}`;
-        } else if (result.exitCode !== null && result.exitCode !== 0) {
-          returnDisplayMessage = `Command exited with code: ${result.exitCode}`;
-        }
-        // If output is empty and command succeeded (code 0, no error/signal/abort),
-        // returnDisplayMessage will remain empty, which is fine.
-      }
+    if (debug) {
+      returnDisplayMessage = commandLine + llmContent;
+    } else if (result.output.trim()) {
+      returnDisplayMessage = wasTimeout
+        ? `${timeoutSummary}\n${result.output}`
+        : result.output;
+    } else if (result.aborted) {
+      returnDisplayMessage = wasTimeout
+        ? `${timeoutSummary} There was no output before it timed out.`
+        : wasPromoteRefused
+          ? 'Command finished before background-promote could be honoured.'
+          : 'Command cancelled by user.';
+    } else if (isSignalTermination(result.signal)) {
+      returnDisplayMessage = `Command terminated by signal: ${result.signal}`;
+    } else if (result.error) {
+      returnDisplayMessage = `Command failed: ${getErrorMessage(result.error)}`;
+    } else if (result.exitCode !== null && result.exitCode !== 0) {
+      returnDisplayMessage = `Command exited with code: ${result.exitCode}`;
     }
 
-    let persistedOutputFiles: string[] | undefined;
+    if (legacyCommandEcho) {
+      llmContent = commandLine + llmContent;
+    } else if (
+      (!result.aborted || pid !== undefined) &&
+      !isCodeMode &&
+      originalCommand !== undefined &&
+      originalCommand !== this.params.command
+    ) {
+      llmContent = `Executed Command: ${JSON.stringify(this.params.command)}\n${llmContent}`;
+    }
 
-    // Truncate large output and save full content to a temp file.
-    if (typeof llmContent === 'string') {
+    let codeModeOutput = result.capturePreview?.output ?? result.output;
+    let truncationNotice: string | undefined;
+    let persistedOutputFiles: string[] | undefined;
+    let outputBudgetApplied = false;
+
+    // The advisory and attribution warning are appended after the truncation
+    // below (deliberately outside the truncation envelope — see the append
+    // loop), so their size comes out of the body budget here: the marker
+    // asserts the ASSEMBLED string fits the declared budget, and a body that
+    // fits whole must still fit once they land. The reservation counts every
+    // model-facing notice; the record-artifact reminder is not shown in the TUI.
+    const longRunHint = shouldAppendLongRunHint
+      ? buildLongRunningForegroundHint(elapsedMs)
+      : null;
+    const recordArtifactReminder = (await this.shouldRemindToRecordArtifact(
+      result,
+    ))
+      ? SHELL_RECORD_ARTIFACT_REMINDER
+      : null;
+    // Only a run that reached the binding gate can miss a binding; a failed
+    // or cancelled create produced no PR to register.
+    const prBindingDirectoryNotice =
+      ghPrCreateDirectory.kind === 'opaque' &&
+      (!result.aborted || wasPromoteRefused) &&
+      result.exitCode === 0
+        ? SHELL_PR_BINDING_DIRECTORY_NOTICE
+        : null;
+    const appendedMetadata = [
+      longRunHint,
+      attributionWarning,
+      prBindingDirectoryNotice,
+    ].filter((s): s is string => s !== null);
+    const modelNotices = [...appendedMetadata, recordArtifactReminder].filter(
+      (s): s is string => s !== null,
+    );
+    const appendedMetadataChars = modelNotices.reduce(
+      (total, s) => total + APPENDED_METADATA_SEPARATOR.length + s.length,
+      0,
+    );
+
+    // A capture-bound discard leaves llmContent a retained prefix, so the
+    // pre-reduction size is unrecoverable: declare it unknown, not the bound.
+    const rawOutputSize =
+      rawCapture || result.outputCaptureLimitExceeded
+        ? null
+        : measureToolOutput(llmContent);
+
+    // Raw capture owns full output; result.output is only a bounded preview.
+    // Otherwise truncate large output and save full content to a temp file.
+    if (!rawCapture && typeof llmContent === 'string') {
       const originalLlmContent = llmContent;
       const outputThreshold = getShellOutputThreshold(this.config);
+      // Clamp at 1: truncateToolOutput returns the body untouched on
+      // threshold <= 0, so an explicit threshold smaller than the reserved
+      // metadata (the setting has no schema minimum) would stand the pass
+      // down while outputBudgetApplied below still vouches for the body —
+      // leaving the failure path, whose only bound is that marker, unbounded.
+      // Cap the reservation at half the threshold: a sub-advisory explicit
+      // threshold would otherwise spend the whole budget on the reservation
+      // and leave a 1-char preview, dropping the trailing exit-code line
+      // the head-and-tail preview exists to keep. The assembled string can
+      // exceed the declared budget in that corner — a ~510-char truncation
+      // header already does on its own — but it stays bounded.
+      const bodyBudgetChars = Math.max(
+        1,
+        outputThreshold -
+          Math.min(appendedMetadataChars, Math.floor(outputThreshold / 2)),
+      );
       const truncatedResult = await truncateToolOutput(
         this.config,
         ShellTool.Name,
         llmContent,
-        // Per-tool char budget; mirrors ShellTool.maxOutputChars. keep='both'
-        // preserves the command's start AND its trailing exit/error summary
+        // Per-tool char budget: ShellTool.maxOutputChars minus the metadata
+        // reserved above. keep='both' preserves the output's start AND its
+        // trailing exit/error summary
         // (where shell failures report). Kept in-tool (not deferred to the
         // scheduler) so the long-run hint below is appended OUTSIDE the
         // truncation envelope; the scheduler's sentinel makes its later pass a
@@ -2924,13 +4429,31 @@ export class ShellToolInvocation extends BaseToolInvocation<
         // cap can't undercut the effective Shell char budget — many short lines
         // (e.g. `find /`, `ls -R`) would otherwise truncate while chars remain.
         {
-          threshold: outputThreshold,
-          previewChars: Math.min(4000, outputThreshold),
+          layer: 'producer',
+          source: this.config.isTruncateToolOutputThresholdExplicit?.()
+            ? 'explicit'
+            : 'per_tool',
+          threshold: bodyBudgetChars,
+          previewChars: Math.min(4000, bodyBudgetChars),
           keep: 'both',
           lines: Number.POSITIVE_INFINITY,
         },
       );
 
+      if (
+        truncatedResult.content !== originalLlmContent &&
+        getCurrentToolCallSource()?.kind === 'code_mode'
+      ) {
+        const budget = Math.min(4000, bodyBudgetChars);
+        if (codeModeOutput.length > budget) {
+          const head = Math.floor(budget / 5);
+          codeModeOutput =
+            codeModeOutput.slice(0, head) +
+            codeModeOutput.slice(-(budget - head));
+        }
+        if (!truncatedResult.outputFile)
+          truncationNotice = truncatedResult.content;
+      }
       if (truncatedResult.outputFile) {
         persistedOutputFiles = [truncatedResult.outputFile];
         llmContent = truncatedResult.content;
@@ -2941,54 +4464,35 @@ export class ShellToolInvocation extends BaseToolInvocation<
         persistedOutputFiles = [];
         llmContent = truncatedResult.content;
       }
+
+      // Set even when nothing was cut: the scheduler's generic gate sits BELOW
+      // this budget by default, so an unmarked body inside it gets re-bounded
+      // there under a stricter head-only policy.
+      outputBudgetApplied = true;
     }
 
-    // Append the long-run advisory AFTER truncation so the hint isn't
-    // wrapped in `truncateToolOutput`'s "Truncated part of the output"
-    // header (which the LLM might misread as part of the command's own
-    // output). The hint is process metadata about the command, not
-    // command output, so it belongs outside the truncation envelope.
-    const longRunHint = shouldAppendLongRunHint
-      ? buildLongRunningForegroundHint(elapsedMs)
-      : null;
-    if (longRunHint) {
+    // Append the metadata AFTER truncation so it isn't wrapped in
+    // `truncateToolOutput`'s "Truncated part of the output" header (which the
+    // LLM might misread as part of the command's own output). These are
+    // process metadata about the command — how long it blocked the agent, or
+    // that its commit landed but the per-file attribution note didn't — not
+    // command output, so they belong outside the truncation envelope. Both
+    // llmContent (so the agent can react) and returnDisplayMessage (so the
+    // human waiting in the TUI sees the same cue) get them, append-style,
+    // preserving any pre-existing display content (debug snapshot, truncation
+    // marker line, status line).
+    //
+    // Today shell.ts only emits string llmContent; the type union also allows
+    // structured `Part[]` content, in which case the metadata silently
+    // disappears here. Encoding it as a Part would require deciding on a
+    // rendering convention, and structured llmContent isn't on the roadmap.
+    // Revisit if someone adds a non-string return path.
+    for (const metadata of appendedMetadata) {
       if (typeof llmContent === 'string') {
-        llmContent += `\n\n${longRunHint}`;
-        // Surface the hint in the user-facing TUI too — the user is
-        // the one waiting for long commands and benefits from the
-        // same "consider backgrounding next time" cue the agent sees.
-        // Append (not replace) in BOTH modes so the truncation marker
-        // line ("Output too long and was saved to: ...") and any
-        // pre-existing returnDisplayMessage content (debug snapshot,
-        // status line, command output) are preserved.
+        llmContent += `${APPENDED_METADATA_SEPARATOR}${metadata}`;
         returnDisplayMessage +=
-          (returnDisplayMessage ? '\n\n' : '') + longRunHint;
+          (returnDisplayMessage ? APPENDED_METADATA_SEPARATOR : '') + metadata;
       }
-      // else: llmContent is a structured `Part[]` / `Part` rather than
-      // a plain string. Today shell.ts only emits string llmContent,
-      // but the type union allows structured content. If a future
-      // refactor changes that, the hint silently disappears here. We
-      // accept that risk for now — the alternative (encoding the hint
-      // as a Part) would require deciding on a rendering convention,
-      // and structured llmContent isn't on the roadmap. Revisit if
-      // someone adds a non-string return path.
-    }
-
-    // Surface AI-attribution failures (note exec failure, payload too
-    // large, diff-analysis exception, shallow clone, etc.) on the tool
-    // result so the user knows their commit succeeded but the per-file
-    // git note didn't land. Without this, the only signal is a
-    // QWEN_DEBUG_LOG_FILE entry the user has likely never set up.
-    // Appended to BOTH llmContent (so the agent can react / report) and
-    // returnDisplayMessage (so the human sees it in the TUI). Skipped
-    // when null (intentional skips like a bare `git commit` with no
-    // tracked AI edits don't need user-visible feedback).
-    if (attributionWarning) {
-      if (typeof llmContent === 'string') {
-        llmContent += `\n\n${attributionWarning}`;
-      }
-      returnDisplayMessage +=
-        (returnDisplayMessage ? '\n\n' : '') + attributionWarning;
     }
 
     // When `result.error` is set, `coreToolScheduler` builds the
@@ -3000,9 +4504,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // hint to error.message too so the advisory survives whichever
     // branch the scheduler takes.
     //
-    // Note on reach: `ShellExecutionResult.error` is reserved for
-    // SPAWN / setup failures (per the field's doc comment in
-    // shellExecutionService.ts); non-zero exits leave it null. Real
+    // Note on reach: `ShellExecutionResult.error` includes PTY resource
+    // failures as well as SPAWN / setup failures; non-zero exits leave it
+    // null. Resource failures retain the bounded output body below. Real
     // spawn failures (ENOENT, permission denied) typically resolve in
     // <1s, so the elapsed >= threshold + spawn-error combination is
     // rare. The preservation is here for the slow-spawn edge cases
@@ -3015,6 +4519,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // SIEM alerting, hook-side error parsers) have an unambiguous
     // boundary they can split on rather than getting ~400 chars of
     // advisory text mixed inline with the original error body.
+    const isPtyResourceFailure =
+      isNodeError(result.error) && result.error.code === 'QWEN_PTY_WRITE_LIMIT';
     const executionError = timeoutSummary
       ? {
           error: {
@@ -3025,9 +4531,12 @@ export class ShellToolInvocation extends BaseToolInvocation<
       : result.error
         ? {
             error: {
-              message:
-                result.error.message +
-                (longRunHint ? `\n\n---\n${longRunHint}` : ''),
+              message: isPtyResourceFailure
+                ? typeof llmContent === 'string'
+                  ? llmContent
+                  : returnDisplayMessage
+                : result.error.message +
+                  (longRunHint ? `\n\n---\n${longRunHint}` : ''),
               type: ToolErrorType.SHELL_EXECUTE_ERROR,
             },
           }
@@ -3045,12 +4554,179 @@ export class ShellToolInvocation extends BaseToolInvocation<
             }
           : {};
 
+    // Shell cannot see which files the command wrote. Ask only the model,
+    // after truncation, and not on a failure the scheduler reports via error.message.
+    if (recordArtifactReminder && typeof llmContent === 'string') {
+      llmContent += `${APPENDED_METADATA_SEPARATOR}${recordArtifactReminder}`;
+    }
+
+    const codeModeNotices = [...modelNotices];
+    if (result.capturePreview)
+      codeModeNotices.push(result.capturePreview.notice);
+    if (truncationNotice) codeModeNotices.push(truncationNotice);
+    if (wasPromoteRefused)
+      codeModeNotices.push(
+        'The command finished before it could move to the background.',
+      );
     return {
       llmContent,
-      returnDisplay: returnDisplayMessage,
+      ...(getCurrentToolCallSource()?.kind === 'code_mode' &&
+        (!result.aborted || wasPromoteRefused) &&
+        !result.error && {
+          projectCodeModeShell: shellReceipt(llmContent, codeModeOutput, {
+            ...(result.exitCode !== null && { exit_code: result.exitCode }),
+            ...(isSignalTermination(result.signal) &&
+              result.signal !== null && { signal: result.signal }),
+            ...(persistedOutputFiles?.[0] && {
+              output_file: persistedOutputFiles[0],
+            }),
+            ...((persistedOutputFiles !== undefined ||
+              result.outputCaptureLimitExceeded) && { truncated: true }),
+            ...(codeModeNotices.length && { notices: codeModeNotices }),
+          }),
+        }),
+      rawOutputSize,
+      // `rawCapture` alone may still carry the complete output in its bounded
+      // preview; only a capture-bound discard means the body was cut.
+      ...(result.outputCaptureLimitExceeded
+        ? { truncatedByProducer: true }
+        : {}),
+      returnDisplay: {
+        type: 'shell_result',
+        version: 1,
+        text: returnDisplayMessage,
+        output: result.output,
+        directory: cwd,
+        exitCode: result.exitCode,
+        signal: result.signal,
+        pid: result.pid ?? null,
+        error:
+          timeoutSummary ??
+          (result.error
+            ? result.error.message.replace(
+                commandToExecute,
+                this.params.command,
+              )
+            : null),
+        outcome: wasTimeout
+          ? 'timed_out'
+          : result.aborted && !wasPromoteRefused
+            ? 'cancelled'
+            : result.error ||
+                isSignalTermination(result.signal) ||
+                isShellExitError(this.params.command, result.exitCode)
+              ? 'failed'
+              : 'completed',
+        notices: appendedMetadata,
+        truncated: false,
+        outputFiles: persistedOutputFiles ?? [],
+      },
       ...(persistedOutputFiles !== undefined ? { persistedOutputFiles } : {}),
+      ...(outputBudgetApplied ? { outputBudgetApplied } : {}),
+      // A user cancel kills the process group but returns a normal result, so
+      // tell the scheduler its work did not finish.
+      ...(result.aborted && !wasTimeout && !wasPromoteRefused
+        ? { interruptedBeforeCompletion: true }
+        : {}),
       ...executionError,
     };
+  }
+
+  /**
+   * The model only sees this after a command that may have written a file.
+   * Disabled sessions have no record_artifact tool. Commands the AST proves
+   * read-only did not create one.
+   */
+  private async shouldRemindToRecordArtifact(
+    result: ShellExecutionResult,
+  ): Promise<boolean> {
+    if (this.config.isRecordArtifactEnabled?.() !== true) return false;
+    if (
+      result.aborted ||
+      result.error ||
+      isSignalTermination(result.signal) ||
+      isShellExitError(this.params.command, result.exitCode)
+    ) {
+      return false;
+    }
+    try {
+      const readOnly = await isShellCommandReadOnlyASTInDirectory(
+        stripShellWrapper(this.params.command),
+        this.params.directory || this.config.getTargetDir(),
+      );
+      return !readOnly;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Best-effort PR binding for agents that create PRs via `gh pr create` in
+   * the shell (the GitDialog binds at creation; this covers the shell path).
+   * Writes the session's PR sidecar directly, mirroring the worktree sidecar
+   * pattern; a failure must never shadow the tool result. gh itself is the
+   * attribution authority: the binding is the PR gh resolves for the working
+   * branch, accepted only when it is OPEN, this command's output carries
+   * gh's URL, the pre-run fetch proved the branch's prior state, and the
+   * number differs from the pre-run snapshot — command/output text alone
+   * cannot attribute a printed URL to gh's own execution, and a retry that
+   * passes the execution gate (`gh pr create || gh pr view`) resolves the
+   * branch's EXISTING PR, which the pre-run snapshot declines. The
+   * pre-state proof is per-session: two sessions sharing one checkout can
+   * still race inside the snapshot→bind window, which this gate does not
+   * serialize.
+   *
+   * `cwd` is the ATTRIBUTION directory, not necessarily the launch one: the
+   * caller resolves the command's static `cd` chain first (see
+   * `resolveGhPrCreateDirectory`) and snapshots the same directory, so a
+   * `cd <worktree> && gh pr create` without the `directory` param attributes
+   * the worktree's branch rather than the launch branch's.
+   *
+   * Scope (by design): only a FOREGROUND run that settled in this call —
+   * an uninterrupted one, or one whose promote was refused because the
+   * child had already exited — reaches this gate. A run promoted to the
+   * background mid-flight and an `is_background: true` run settle through
+   * the background registry, whose output streams to a file and whose
+   * pre-run snapshot was never taken; they are not bound live, and the
+   * transcript is deliberately not a recovery source (no gh-side
+   * attribution). Such a PR binds through `/review <N>`, `/verify-pr <N>`,
+   * or the worktree `pr-<N>` convention — the last only when the daemon
+   * created the worktree and wrote its sidecar; a plain `git worktree add`
+   * writes none, so backfill does NOT recover that shape.
+   */
+  private bindGhPrCreate(
+    output: string,
+    cwd: string,
+    preRunPrSnapshot: BranchPullRequestSnapshot | undefined,
+    preRunBranch: string | undefined,
+    preRunRepoKeys: AttributionRepoKeys | undefined,
+    ghCreateEnv: Readonly<Record<string, string | undefined>> | undefined,
+    invocations: readonly GhPrCreateInvocation[],
+    preRunHeadSnapshots: ReadonlyMap<string, HeadPullRequestsSnapshot>,
+  ): void {
+    if (this.config.getShellExecutionSandbox?.()) return;
+    void (async () => {
+      try {
+        await bindGhPrCreateOutcomes({
+          output,
+          cwd,
+          sessionId: this.config.getSessionId(),
+          sessionService: this.config.getSessionService(),
+          preRunPrSnapshot,
+          preRunBranch,
+          preRunRepoKeys,
+          ghCreateEnv,
+          invocations,
+          preRunHeadSnapshots,
+        });
+      } catch (error) {
+        // Best-effort binding; name the swallowed cause so silence reads as a
+        // failure, not as "the gate never ran".
+        debugLogger.debug('gh pr create binding failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
   }
 
   /**
@@ -3131,6 +4807,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
       throw mkdirError;
     }
 
+    const promoteReason = abortController.signal.reason as
+      | Partial<Extract<ShellAbortReason, { kind: 'background' }>>
+      | undefined;
     const shellId = `bg_${crypto.randomBytes(4).toString('hex')}`;
     const outputPath = path.join(outputDir, `shell-${shellId}.output`);
     // PR-2.5: open an append-mode write stream so the initial snapshot
@@ -3322,6 +5001,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
       // form and would diverge for git-commit invocations that
       // `addCoAuthorToGitCommit()` rewrote (#3894 review).
       command: commandToExecute,
+      ...(this.params.description?.trim()
+        ? { description: this.params.description.trim() }
+        : {}),
+      ...(this.callId ? { toolUseId: this.callId } : {}),
       cwd,
       pid: result.pid,
       status: 'running',
@@ -3329,11 +5012,6 @@ export class ShellToolInvocation extends BaseToolInvocation<
       outputPath,
       abortController: entryAc,
     };
-    // Reference `abortController` so it's not unused — the parameter
-    // is kept on the signature so a future PR-2.5 that needs to
-    // double-link the original promote signal can read it without
-    // re-plumbing.
-    void abortController;
 
     // `registry.register` is internally safe today (Map.set + emit),
     // but if a future implementation throws, the promoted child is
@@ -3525,6 +5203,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       promoteArtifacts.settleQueued = null;
       promoteArtifacts.onSettleWired(queued);
     }
+    promoteReason?.onRegistered?.(shellId);
 
     // Build the model-facing status line based on whether the settle
     // was observed synchronously (i.e. the child has exited). Branch
@@ -3533,16 +5212,18 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const statusLine = postPromoteSettleObserved
       ? `Status: ${postPromoteFinalStatus ?? 'settled'}. PID: ${result.pid ?? '(unknown)'}.`
       : `Status: running. PID: ${result.pid ?? '(unknown)'}.`;
-    const statusFileLine = statusFileGuidance(outputPath);
+    const statusPath = statusFilePathFor(outputPath);
     const inspectLine = `To inspect: \`/tasks\` (text), the Background tasks dialog (↓ + Enter on the footer pill), or \`Read\` the output file directly.`;
     const stopLine = postPromoteSettleObserved
       ? `Process has already exited; no \`task_stop\` needed (the entry is observable in \`/tasks\` for inspection).`
       : `To stop the now-background process: \`task_stop({ task_id: '${shellId}' })\`.`;
     const llmContent = [
-      `Foreground command "${commandToExecute}" promoted to background as ${shellId}.`,
+      promoteReason?.forUserMessage === true
+        ? `Foreground command "${commandToExecute}" was moved to the background as ${shellId}, without being interrupted, so that a message from the user could reach you.`
+        : `Foreground command "${commandToExecute}" promoted to background as ${shellId}.`,
       statusLine,
       `Output snapshot at promote time saved to: ${outputPath}`,
-      statusFileLine,
+      statusFileGuidance(statusPath),
       inspectLine,
       stopLine,
     ].join('\n');
@@ -3553,7 +5234,18 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     return {
       llmContent,
+      ...(getCurrentToolCallSource()?.kind === 'code_mode' && {
+        projectCodeModeShell: shellReceipt(llmContent, '', {
+          task_id: shellId,
+          output_file: outputPath,
+          status_file: statusPath,
+          notices: [llmContent],
+        }),
+      }),
       returnDisplay: `Promoted to background: ${shellId}`,
+      ...(promoteReason?.forUserMessage === true && {
+        keptWhenCancelled: true,
+      }),
     };
   }
 
@@ -3582,7 +5274,12 @@ export class ShellToolInvocation extends BaseToolInvocation<
     // Use the broader `hasCommit` flag rather than `attributableInCwd`:
     // `cd /elsewhere && git commit` should still be refused even
     // though we wouldn't attribute it.
-    if (gitCommitContext(strippedCommand).hasCommit) {
+    if (
+      gitCommitContext(
+        strippedCommand,
+        this.params.directory || this.config.getTargetDir(),
+      ).hasCommit
+    ) {
       return {
         llmContent:
           'Refusing to run `git commit` in background mode: AI-attribution notes ' +
@@ -3615,9 +5312,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
         'Stripped trailing & from background shell command — managed path handles backgrounding',
       );
     }
-    const processedCommand = this.addAttributionToPR(
-      this.addCoAuthorToGitCommit(noTrailingAmp),
-    );
+    const processedCommand = this.config.getShellExecutionSandbox?.()
+      ? noTrailingAmp
+      : this.addAttributionToPR(this.addCoAuthorToGitCommit(noTrailingAmp));
     const cwd = this.params.directory || this.config.getTargetDir();
 
     // Output goes under the project temp dir (which `ReadFileTool`
@@ -3659,6 +5356,10 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const registration: ShellTaskRegistration = {
       shellId,
       command: processedCommand,
+      ...(this.params.description?.trim()
+        ? { description: this.params.description.trim() }
+        : {}),
+      ...(this.callId ? { toolUseId: this.callId } : {}),
       cwd,
       status: 'running',
       startTime,
@@ -3666,32 +5367,47 @@ export class ShellToolInvocation extends BaseToolInvocation<
       abortController: entryAc,
     };
 
-    const { result: resultPromise, pid } = await ShellExecutionService.execute(
-      processedCommand,
-      cwd,
-      (event: ShellOutputEvent) => {
-        if (event.type === 'data' && typeof event.chunk === 'string') {
-          // Strip ANSI escape codes (color, cursor-move, clear-screen) before
-          // writing — agents read the file as plain text, and dev servers /
-          // build tools spam plenty of escape sequences that would render as
-          // garbage. Costs ~one regex per chunk; cheap relative to disk I/O.
-          outputStream.write(stripAnsi(event.chunk));
-        }
-        // ANSI array chunks and binary streams are not written to the output
-        // file: agents read the file as plain text and binary spam would be
-        // unhelpful.
-      },
-      entryAc.signal,
-      // Background shells are non-interactive by design — no terminal to
-      // attach a PTY to, no human to type at it. Force the child_process
-      // path so we don't pull in node-pty for fire-and-forget commands.
-      false,
-      shellExecutionConfig ?? {},
-      // Stream stdout/stderr through to the output file as chunks arrive.
-      // Default child_process mode buffers until exit, which would leave
-      // dev-server / watcher output files empty until the process dies.
-      { streamStdout: true },
-    );
+    let executionHandle;
+    try {
+      executionHandle = await executeRuntimeShell(
+        this.config,
+        processedCommand,
+        cwd,
+        (event: ShellOutputEvent) => {
+          if (event.type === 'data' && typeof event.chunk === 'string') {
+            // Strip ANSI escape codes (color, cursor-move, clear-screen) before
+            // writing — agents read the file as plain text, and dev servers /
+            // build tools spam plenty of escape sequences that would render as
+            // garbage. Costs ~one regex per chunk; cheap relative to disk I/O.
+            outputStream.write(stripAnsi(event.chunk));
+          }
+          // ANSI array chunks and binary streams are not written to the output
+          // file: agents read the file as plain text and binary spam would be
+          // unhelpful.
+        },
+        entryAc.signal,
+        // Background shells are non-interactive by design — no terminal to
+        // attach a PTY to, no human to type at it. Force the child_process
+        // path so we don't pull in node-pty for fire-and-forget commands.
+        false,
+        shellExecutionConfig ?? {},
+        // Stream stdout/stderr through to the output file as chunks arrive.
+        // Default child_process mode buffers until exit, which would leave
+        // dev-server / watcher output files empty until the process dies.
+        { streamStdout: true },
+      );
+    } catch (error) {
+      outputStream.destroy();
+      try {
+        fs.rmSync(outputPath, { force: true });
+      } catch (cleanupError) {
+        debugLogger.warn(
+          `background shell ${shellId} output cleanup failed: ${getErrorMessage(cleanupError)}`,
+        );
+      }
+      throw error;
+    }
+    const { result: resultPromise, pid } = executionHandle;
 
     if (pid !== undefined) registration.pid = pid;
     const registry = this.config.getBackgroundShellRegistry();
@@ -3767,15 +5483,25 @@ export class ShellToolInvocation extends BaseToolInvocation<
       },
     );
 
+    const statusPath = statusFilePathFor(outputPath);
     const pidLine = pid !== undefined ? `pid: ${pid}\n` : '';
+    const llmContent =
+      `Background shell started.\n` +
+      `id: ${shellId}\n` +
+      pidLine +
+      `output file: ${outputPath}\n` +
+      `${statusFileGuidance(statusPath)}\n` +
+      `To inspect: /tasks (text) or the interactive Background tasks dialog (focus the footer Background tasks pill, then Enter — detail view + live updates). Read the output file directly to view the captured output.`;
     return {
-      llmContent:
-        `Background shell started.\n` +
-        `id: ${shellId}\n` +
-        pidLine +
-        `output file: ${outputPath}\n` +
-        `${statusFileGuidance(outputPath)}\n` +
-        `To inspect: /tasks (text) or the interactive Background tasks dialog (focus the footer Background tasks pill, then Enter — detail view + live updates). Read the output file directly to view the captured output.`,
+      llmContent,
+      ...(getCurrentToolCallSource()?.kind === 'code_mode' && {
+        projectCodeModeShell: shellReceipt(llmContent, '', {
+          task_id: shellId,
+          output_file: outputPath,
+          status_file: statusPath,
+          notices: [llmContent],
+        }),
+      }),
       returnDisplay: `Background shell ${shellId} started${pid !== undefined ? ` (pid ${pid})` : ''}.`,
     };
   }
@@ -3867,28 +5593,32 @@ export class ShellToolInvocation extends BaseToolInvocation<
   }
 
   /**
-   * Synchronous companion to {@link getGitHead}. Captured BEFORE the
-   * user's shell command spawns so a fast `git commit` (hot-cached,
-   * no hooks) cannot move HEAD before our async rev-parse has a chance
-   * to read it — a real race seen on slow filesystems / heavy contention
-   * where preHead would otherwise resolve to the new SHA, postHead would
-   * match, and `attachCommitAttribution` would silently skip writing the
-   * attribution note even though the commit succeeded.
+   * Synchronous pre-spawn HEAD probe. Captured BEFORE the user's shell
+   * command spawns so a fast `git commit` (hot-cached, no hooks) cannot
+   * move HEAD before our async rev-parse has a chance to read it — a real
+   * race seen on slow filesystems / heavy contention where preHead would
+   * otherwise resolve to the new SHA, postHead would match, and
+   * `attachCommitAttribution` would silently skip writing the attribution
+   * note even though the commit succeeded.
+   *
+   * Returns `null` for an unborn branch, non-repository, or failed probe.
    *
    * Worst case is ~10–50 ms of event-loop block per commit-shaped shell
    * command; acceptable trade for correctness of the post-command HEAD
    * comparison.
    */
-  private getGitHeadSync(cwd: string): string | null {
+  private getGitHeadBeforeCommand(cwd: string): string | null {
     try {
-      const stdout = childProcess.execFileSync('git', ['rev-parse', 'HEAD'], {
-        cwd,
-        timeout: 2000,
-        windowsHide: true,
-        // Discard stderr noise (e.g. "fatal: not a git repository") —
-        // the catch-or-empty-output path already covers failure.
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
+      const stdout = childProcess.execFileSync(
+        'git',
+        ['rev-parse', '--verify', 'HEAD'],
+        {
+          cwd,
+          timeout: 2000,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      );
       const sha = String(stdout).trim();
       return sha.length > 0 ? sha : null;
     } catch {
@@ -3930,9 +5660,9 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     const postHead = await this.getGitHead(cwd);
     const commitCreated = postHead !== null && postHead !== preHead;
-    const attributionService = CommitAttributionService.getInstance();
+    const attributionService = this.config.getCommitAttributionService?.();
 
-    if (!commitCreated) {
+    if (!commitCreated || !attributionService) {
       // HEAD didn't move in this cwd. Possible causes:
       //   1. Commit failed (hook rejected, nothing staged, etc.)
       //   2. User did `git commit && git reset HEAD~1` — HEAD reverted
@@ -3949,7 +5679,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     // Refuse to attribute when a single shell command produced more
     // than one commit (e.g. `git commit -m a && git commit -m b`).
-    // Our singleton has no way to partition the per-file AI
+    // The attribution tracker has no way to partition the per-file AI
     // contribution across the individual commits, so attaching the
     // combined note to HEAD would mis-attribute earlier commits'
     // changes to the last one. Snapshot prompt counters and bail.
@@ -4269,7 +5999,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
         `Failed to attach AI attribution note: ${getErrorMessage(err)}`,
       );
       warning =
-        `AI attribution note skipped: ${getErrorMessage(err)}. ` +
+        `AI attribution note skipped: ${getErrorMessage(err).slice(0, 120)}. ` +
         'Co-authored-by trailer is unaffected.';
     } finally {
       // Partial clear: only drop tracking for files that landed in
@@ -4575,10 +6305,13 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
     // Shell-aware detection — a raw regex would falsely match quoted
     // text such as `echo "git commit"` and hand a corrupted command
-    // (with the trailer mid-string) back to the executor. The stricter
-    // `attributableInCwd` is what we want here: only inject the
+    // (with the trailer mid-string) back to the executor. The
+    // in-cwd check is what we want here: only inject the
     // trailer when we're confident the commit lands in our cwd.
-    const segmentRange = findAttributableCommitSegment(command);
+    const segmentRange = findAttributableCommitSegment(
+      command,
+      this.params.directory || this.config.getTargetDir(),
+    );
     if (!segmentRange) {
       return command;
     }
@@ -4739,8 +6472,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
       return command;
     }
 
-    const attributionService = CommitAttributionService.getInstance();
-    const shots = attributionService.getPromptsSinceLastCommit();
+    const attributionService = this.config.getCommitAttributionService?.();
+    const shots = attributionService?.getPromptsSinceLastCommit() ?? 0;
     const generator = gitCoAuthorSettings.name ?? 'Qwen-Coder';
 
     const attribution =
@@ -4855,30 +6588,6 @@ export class ShellToolInvocation extends BaseToolInvocation<
   }
 }
 
-function getExecutableBasename(executable: string): string {
-  return path.basename(path.win32.basename(executable));
-}
-
-function getShellDisplayName({
-  executable,
-  shell,
-}: ShellConfiguration): string {
-  switch (shell) {
-    case 'cmd':
-      return 'cmd.exe';
-    case 'powershell': {
-      const basename = getExecutableBasename(executable).toLowerCase();
-      return basename === 'pwsh.exe' ? 'pwsh.exe' : 'powershell.exe';
-    }
-    case 'bash':
-      return 'bash';
-    default: {
-      const _exhaustive: never = shell;
-      return _exhaustive;
-    }
-  }
-}
-
 function getShellExecutionWrapper(
   shellConfiguration = getShellConfiguration(),
 ): string {
@@ -4889,27 +6598,16 @@ function getShellExecutionWrapper(
 function getShellQuotingGuidance(shell: ShellType): string {
   switch (shell) {
     case 'bash':
-      return `- **Shell argument quoting and special characters**: The active shell is Bash. When passing arguments that contain special characters (parentheses \`()\`, backticks \`\`\`\`, dollar signs \`$\`, backslashes \`\\\`, semicolons \`;\`, pipes \`|\`, angle brackets \`<>\`, ampersands \`&\`, exclamation marks \`!\`, etc.), you MUST ensure they are properly quoted to prevent Bash from misinterpreting them as shell syntax:
-  - **Single quotes** \`'...'\` pass everything literally, but cannot contain a literal single quote.
-  - **ANSI-C quoting** \`$'...'\` supports escape sequences (e.g. \`\\n\` for newline, \`\\'\` for single quote) and is the safest approach for multi-line strings or strings with single quotes.
-  - **Heredoc** is the most robust approach for large, multi-line text with mixed quotes:
-    \`\`\`bash
-    gh pr create --title "My Title" --body "$(cat <<'HEREDOC'
-    Multi-line body with (parentheses), \`backticks\`, and 'single-quotes'.
-    HEREDOC
-    )"
-    \`\`\`
-  - NEVER use unescaped single quotes inside single-quoted strings (e.g. \`'it\\'s'\` is wrong; use \`$'it\\'s'\` or \`"it's"\` instead).
-  - If unsure, prefer double-quoting arguments and escape inner double-quotes as \`\\"\`.`;
+      return `- **Shell argument quoting and special characters**: The active shell is Bash. Quote arguments with shell metacharacters. Single quotes prevent expansion but cannot contain a literal single quote. Use ANSI-C quoting (\`$'...'\`) for escapes or a quoted heredoc for multiline literal text.`;
     case 'powershell':
-      return `- **Shell argument quoting and special characters**: The active shell is PowerShell. When passing arguments that contain special characters (parentheses \`()\`, backticks \`\`\`\`, dollar signs \`$\`, backslashes \`\\\`, semicolons \`;\`, pipes \`|\`, angle brackets \`<>\`, ampersands \`&\`, exclamation marks \`!\`, etc.), you MUST ensure they are properly quoted to prevent PowerShell from misinterpreting them as shell syntax:
+      return `- **Shell argument quoting and special characters**: The active shell is PowerShell. Quote arguments with shell metacharacters.
   - **Single quotes** \`'...'\` pass everything literally. To include a literal single quote, double it (e.g. \`'it''s'\`).
   - **Double quotes** \`"..."\` expand variables and subexpressions; use them only when that expansion is intended.
   - Escape PowerShell metacharacters with the backtick escape character when they must be literal.
   - For large, multi-line text, prefer a single-quoted here-string (\`@' ... '@\`) so content is not interpolated.
   - Do NOT use Bash-only forms such as ANSI-C quoting (\`$'...'\`) or Bash heredocs.`;
     case 'cmd':
-      return `- **Shell argument quoting and special characters**: The active shell is cmd.exe. When passing arguments that contain special characters (parentheses \`()\`, backticks \`\`\`\`, dollar signs \`$\`, backslashes \`\\\`, semicolons \`;\`, pipes \`|\`, angle brackets \`<>\`, ampersands \`&\`, exclamation marks \`!\`, etc.), you MUST ensure they are properly quoted to prevent cmd.exe from misinterpreting them as shell syntax:
+      return `- **Shell argument quoting and special characters**: The active shell is cmd.exe.
   - Use double quotes around arguments that contain spaces or metacharacters.
   - Escape literal cmd.exe metacharacters such as \`&\`, \`|\`, \`<\`, \`>\`, and \`^\` with caret (\`^\`).
   - Single quotes do not quote arguments in cmd.exe.
@@ -4927,13 +6625,13 @@ function getShellCommandSequencingGuidance({
   shell,
 }: ShellConfiguration): string {
   const independentGuidance =
-    '- If the commands are independent and can run in parallel, make multiple run_shell_command tool calls in a single message. For example, if you need to run "git status" and "git diff", send a single message with two run_shell_command tool calls in parallel.';
+    '- If the commands are independent and can run in parallel, make multiple run_shell_command tool calls in a single message.';
 
   switch (shell) {
     case 'bash':
       return `- When issuing multiple commands:
   ${independentGuidance}
-  - If the commands depend on each other and must run sequentially, use a single run_shell_command call with '&&' to chain them together (e.g., \`git add . && git commit -m "message" && git push\`). For instance, if one operation must complete before another starts (like mkdir before cp, Write before run_shell_command for git operations, or git add before git commit), run these operations sequentially instead.
+  - If the commands depend on each other and must run sequentially, use a single run_shell_command call with '&&' to chain them together (e.g., \`git add . && git commit -m "message" && git push\`).
   - Use ';' only when you need to run commands sequentially but don't care if earlier commands fail.
   - DO NOT use newlines to separate commands (newlines are ok in quoted strings).`;
     case 'cmd':
@@ -4943,9 +6641,10 @@ function getShellCommandSequencingGuidance({
   - Use '&' only when you need to run commands sequentially but don't care if earlier commands fail.
   - DO NOT use ';' or newlines to separate commands in cmd.exe.`;
     case 'powershell': {
-      const executableBasename =
-        getExecutableBasename(executable).toLowerCase();
-      if (executableBasename === 'pwsh.exe') {
+      if (
+        getShellDisplayName({ executable, argsPrefix: [], shell }) ===
+        'pwsh.exe'
+      ) {
         return `- When issuing multiple commands:
   ${independentGuidance}
   - If the commands depend on each other and must run sequentially, use a single run_shell_command call with '&&' to chain them together (e.g., \`git add . && git commit -m "message" && git push\`).
@@ -4966,8 +6665,9 @@ function getShellCommandSequencingGuidance({
   }
 }
 
-function getShellToolDescription(): string {
-  const shellConfiguration = getShellConfiguration();
+function getShellToolDescription(
+  shellConfiguration: ShellConfiguration,
+): string {
   const executionWrapper = getShellExecutionWrapper(shellConfiguration);
   const isWindows = os.platform() === 'win32';
   const processGroupNote = isWindows
@@ -4981,9 +6681,7 @@ function getShellToolDescription(): string {
 IMPORTANT: This tool is for terminal operations like git, npm, docker, etc. DO NOT use it for file operations (reading, writing, editing, searching, finding files) - use the specialized tools for this instead.
 
 **Usage notes**:
-- The command argument is required.
-- You can specify an optional timeout in milliseconds (up to 600000ms / 10 minutes). If not specified, commands will timeout after 120000ms (2 minutes).
-- It is very helpful if you write a clear, concise description of what this command does in 5-10 words.
+- You can specify an optional timeout in milliseconds (up to 600000ms / 10 minutes). If not specified, commands will timeout after 120000ms (2 minutes). For longer commands, use \`is_background: true\` and observe the managed task instead of passing a larger timeout.
 
 - Avoid using run_shell_command with the \`find\`, \`grep\`, \`cat\`, \`head\`, \`tail\`, \`sed\`, \`awk\`, or \`echo\` commands, unless explicitly instructed or when these commands are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:
   - File search: Use ${ToolNames.GLOB} (NOT find or ls)
@@ -4995,33 +6693,14 @@ IMPORTANT: This tool is for terminal operations like git, npm, docker, etc. DO N
 ${getShellQuotingGuidance(shellConfiguration.shell)}
 ${getShellCommandSequencingGuidance(shellConfiguration)}
 - Try to maintain your current working directory throughout the session by using absolute paths and avoiding usage of \`cd\`. You may use \`cd\` if the User explicitly requests it.
-  <good-example>
-  pytest /foo/bar/tests
-  </good-example>
-  <bad-example>
-  cd /foo/bar && pytest tests
-  </bad-example>
 
 **Background vs Foreground Execution:**
-- You should decide whether commands should run in background or foreground based on their nature:
-- Use background execution (is_background: true) for:
-  - Long-running development servers: \`npm run start\`, \`npm run dev\`, \`yarn dev\`, \`bun run start\`
-  - Build watchers: \`npm run watch\`, \`webpack --watch\`
-  - Database servers: \`mongod\`, \`mysql\`, \`redis-server\`
-  - Web servers: \`python -m http.server\`, \`php -S localhost:8000\`
-  - Any command expected to run indefinitely until manually stopped
-${processGroupNote}${processStopNote}
-- Use foreground execution (is_background: false) for:
-  - One-time commands: \`ls\`, \`cat\`, \`grep\`
-  - Build commands: \`npm run build\`, \`make\`
-  - Installation commands: \`npm install\`, \`pip install\`
-  - Git operations: \`git commit\`, \`git push\`
-  - Test runs: \`npm test\`, \`pytest\`
+- Run servers, watchers, and other persistent commands with \`is_background: true\`.${processGroupNote}${processStopNote}
+- Use foreground execution (the default) for commands that finish on their own, such as builds, installs, git operations, and test runs.
 `;
 }
 
-function getCommandDescription(): string {
-  const shellConfiguration = getShellConfiguration();
+function getCommandDescription(shellConfiguration: ShellConfiguration): string {
   const executionWrapper = getShellExecutionWrapper(shellConfiguration);
   switch (shellConfiguration.shell) {
     case 'cmd':
@@ -5042,23 +6721,33 @@ export class ShellTool extends BaseDeclarativeTool<
   ToolResult
 > {
   static Name: string = ToolNames.SHELL;
+  override readonly codeModeResultKind = 'shell';
 
   override get maxOutputChars(): number {
     return getShellOutputThreshold(this.config);
   }
 
   constructor(private readonly config: Config) {
+    const shellConfiguration: ShellConfiguration =
+      config.getExecutionEnvironment?.() instanceof SshExecutionEnvironment
+        ? { executable: 'bash', argsPrefix: ['-c'], shell: 'bash' }
+        : getShellConfiguration();
     super(
       ShellTool.Name,
       ToolDisplayNames.SHELL,
-      getShellToolDescription(),
+      getShellToolDescription(shellConfiguration),
       Kind.Execute,
       {
         type: 'object',
         properties: {
           command: {
             type: 'string',
-            description: getCommandDescription(),
+            description: getCommandDescription(shellConfiguration),
+          },
+          risk: {
+            type: 'boolean',
+            description:
+              'Set true if the full command, including its arguments and any nested shell commands, could cause data loss or significant system changes. In Auto mode, true requests additional review. Set false for routine commands. Permission rules apply to either value.',
           },
           is_background: {
             type: 'boolean',
@@ -5066,7 +6755,9 @@ export class ShellTool extends BaseDeclarativeTool<
               'Optional: Whether to run the command in background. If not specified, defaults to false (foreground execution). Explicitly set to true for long-running processes like development servers, watchers, or daemons that should continue running without blocking further commands.',
           },
           timeout: {
-            type: 'number',
+            type: 'integer',
+            minimum: 1,
+            maximum: 600000,
             description: 'Optional timeout in milliseconds (max 600000)',
           },
           description: {
@@ -5077,7 +6768,7 @@ export class ShellTool extends BaseDeclarativeTool<
           directory: {
             type: 'string',
             description:
-              '(OPTIONAL) The absolute path of the directory to run the command in. If not provided, the project root directory is used. Must be a directory within the workspace and must already exist.',
+              '(OPTIONAL) The absolute path of the directory to run the command in. If not provided, the project root directory is used. Must already exist. A directory outside the workspace requires approval.',
           },
         },
         required: ['command'],
@@ -5139,9 +6830,15 @@ export class ShellTool extends BaseDeclarativeTool<
         return `Explicitly running shell commands from within the user skills directory is not allowed. Please use absolute paths for command parameter instead.`;
       }
 
-      const workspaceContext = this.config.getWorkspaceContext();
-      if (!workspaceContext.isPathWithinWorkspace(params.directory)) {
-        return `Directory '${params.directory}' is not within any of the registered workspace directories.`;
+      // The sandbox refuses any other cwd at run time, so reject now rather
+      // than ask for approval of a command that cannot start.
+      const sandbox = this.config.getShellExecutionSandbox?.();
+      if (sandbox) {
+        try {
+          assertShellSandboxCwd(sandbox, params.directory);
+        } catch {
+          return `Directory '${params.directory}' must be an existing directory inside the execution sandbox workspace.`;
+        }
       }
     }
     // Sleep interception: block sleep >= 2s in foreground, suggest Monitor.
@@ -5150,7 +6847,13 @@ export class ShellTool extends BaseDeclarativeTool<
     // `-c` script. This matches every other sensitive check in this file
     // (directory, read-only, command-root extraction, etc.).
     if (!params.is_background) {
-      const sleepPattern = detectBlockedSleepPatternDetails(strippedCommand);
+      const monitorAvailable = !this.config
+        .getDisabledTools()
+        .has(ToolNames.MONITOR);
+      const sleepPattern = detectBlockedSleepPatternDetails(
+        strippedCommand,
+        monitorAvailable,
+      );
       if (sleepPattern !== null) {
         const intentionalSleepGuidance =
           sleepPattern.intentionalSleepRejection ??
@@ -5161,7 +6864,9 @@ export class ShellTool extends BaseDeclarativeTool<
         return (
           `Blocked: ${sleepPattern.description}. ` +
           'Run blocking commands in the background with is_background: true. ' +
-          'For streaming events (watching logs, polling APIs), use the Monitor tool. ' +
+          (monitorAvailable
+            ? 'For streaming events (watching logs, polling APIs), use the Monitor tool. '
+            : '') +
           intentionalSleepGuidance
         );
       }

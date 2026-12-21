@@ -8,12 +8,12 @@ import process from 'node:process';
 import os from 'node:os';
 import { getNpmVersion, getGitVersion } from '../systemInfo.js';
 import { validateAuthMethod } from '../../config/auth.js';
+import { findProviderByCredentials } from '@qwen-code/qwen-code-core/providers/all-providers.js';
 import {
-  findProviderByCredentials,
-  canUseRipgrep,
   getMCPServerStatus,
   MCPServerStatus,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/mcp-status.js';
+import { canUseRipgrep } from '@qwen-code/qwen-code-core/utils/ripgrepUtils.js';
 import type { CommandContext } from './types.js';
 import type { DoctorCheckResult } from '../types.js';
 import { t } from '../../i18n/index.js';
@@ -150,7 +150,7 @@ async function checkApiClient(
   }
 
   try {
-    const client = config.getGeminiClient();
+    const client = config.getLlmClient();
     if (client.isInitialized()) {
       return {
         category: t('Authentication'),

@@ -4,6 +4,54 @@
   gap: 4px;
 }
 
+/* Names the agent that wrote the reply, in a transcript several agents share.
+   It sits where a chat app puts a sender, above the text, and stays small so
+   the reply still reads as the assistant's ordinary output. */
+.author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 2px;
+}
+
+.authorName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: var(--web-shell-text-sm, 13px);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A squad leader's "had nothing to do": a muted line, not a message. Spaced
+   like a message so it does not read as the next one's header, and starting
+   at the message column's edge, where the avatars sit. */
+.squadNoAction {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 4px 0 12px;
+  color: var(--muted-foreground);
+  font-size: var(--web-shell-text-xs, 12px);
+}
+
+.squadNoActionText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thinkingAuthor {
+  flex-shrink: 0;
+  color: var(--foreground);
+  font-size: var(--web-shell-text-sm, 13px);
+  font-weight: 500;
+}
+
 .customFooter {
   margin-top: 8px;
 }
@@ -13,15 +61,47 @@
   width: fit-content;
   align-items: center;
   gap: 4px;
-  margin-left: -2px;
+  margin-top: 4px;
+  margin-inline-start: -2px;
   color: var(--muted-foreground);
   opacity: 0;
   transition: opacity 0.12s ease;
 }
 
+.messageFooterVisible,
 .message:hover .messageFooter,
-.message:focus-within .messageFooter {
+.message:focus-within .messageFooter,
+.messageFooter:has([data-read-aloud-active='true']),
+.messageFooter:has([data-read-aloud-error]) {
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .messageWithInlineHook {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0;
+  }
+
+  .messageWithInlineHook > :not(.messageFooter) {
+    grid-column: 1;
+  }
+
+  .messageWithInlineHook > .messageFooter {
+    grid-area: 1 / 2;
+    align-self: start;
+    margin: 0;
+    margin-inline-start: 8px;
+    pointer-events: none;
+  }
+
+  .messageWithInlineHook > .messageFooter:empty {
+    display: none;
+  }
+
+  .messageWithInlineHook:is(:hover, :focus-within) > .messageFooter {
+    pointer-events: auto;
+  }
 }
 
 .copyButton {
@@ -46,19 +126,70 @@
 }
 
 .copyButton svg {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
+}
+
+/* Lucide glyphs fill more of their view box than the built-in copy icons.
+   At 13px, a 2.4 stroke matches their ~1.3px visible stroke. */
+.feedbackButton svg,
+.branchButton svg,
+.readAloudButton svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.4;
+}
+
+.readAloudButtonActive,
+.readAloudButtonActive:hover,
+.readAloudButtonActive:focus-visible {
+  color: var(--agent-blue-400, #335cff);
+}
+
+.readAloudError {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--destructive, #ef4444);
+  margin-inline-start: 4px;
+}
+
+.branchButton svg {
+  transform: rotate(90deg);
+}
+
+/* The mark reads as state: blue means satisfied, red means not.
+   The hover and focus variants are listed so the colour survives `.copyButton`'s
+   own hover rule, which has a higher specificity: the row only appears on
+   hover, so a mark that greyed out while the pointer was on it would never be
+   readable. */
+.feedbackButtonActiveUp,
+.feedbackButtonActiveUp:hover,
+.feedbackButtonActiveUp:focus-visible {
+  color: var(--agent-blue-400, #335cff);
+}
+
+.feedbackButtonActiveDown,
+.feedbackButtonActiveDown:hover,
+.feedbackButtonActiveDown:focus-visible {
+  color: var(--destructive, #ef4444);
 }
 
 .footerTime {
-  font-size: 11px;
+  font-size: var(--web-shell-text-2xs, 11px);
   line-height: 1.4;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.message:hover .footerTime,
+.message:focus-within .footerTime {
+  opacity: 1;
 }
 
 .prefix {
   color: var(--agent-purple-400);
   flex-shrink: 0;
-  margin-right: 6px;
+  margin-inline-end: 6px;
   line-height: 1.2;
 }
 
@@ -70,16 +201,16 @@
 
 .thinking .prefix {
   color: var(--muted-foreground);
-  font-size: 13px;
+  font-size: var(--web-shell-text-sm, 13px);
   line-height: 1.5;
 }
 
 .thinkingBody {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--web-shell-text-sm, 13px);
   color: var(--muted-foreground);
-  line-height: 1.5;
+  line-height: calc(1.5 * var(--web-shell-leading-scale, 1));
 }
 
 .thinkingBody p,
@@ -97,7 +228,7 @@
 
 .thinkingBody ul,
 .thinkingBody ol {
-  padding-left: 24px;
+  padding-inline-start: 24px;
 }
 
 .thinkingBody pre {
@@ -129,13 +260,13 @@
   gap: 7px;
   min-width: 0;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   font: inherit;
 }
 
 .translateButton {
   flex-shrink: 0;
-  margin-left: 7px;
+  margin-inline-start: 7px;
   padding: 0;
   border: none;
   border-radius: 0;
@@ -143,7 +274,7 @@
   color: var(--muted-foreground);
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--web-shell-text-xs, 12px);
   line-height: inherit;
   opacity: 0;
   pointer-events: none;
@@ -164,8 +295,8 @@
 }
 
 .translationPopover {
-  width: min(480px, calc(100vw - 32px));
   max-height: min(520px, calc(100vh - 48px));
+  max-height: min(520px, calc(100dvh - 48px));
 }
 
 .translationTitle {
@@ -176,8 +307,8 @@
 .translationContent {
   overflow-y: auto;
   color: var(--foreground);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: var(--web-shell-text-base, 14px);
+  line-height: calc(1.55 * var(--web-shell-leading-scale, 1));
 }
 
 .translationPending {
@@ -202,13 +333,13 @@
   display: flex;
   gap: 12px;
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: var(--web-shell-text-2xs, 11px);
 }
 
 .translationActions {
   display: flex;
   gap: 6px;
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .translationActions button {
@@ -253,7 +384,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: var(--web-shell-text-sm, 13px);
   font-weight: 400;
 }
 
@@ -286,7 +417,7 @@
 
 .thinkingChevronRight,
 .thinkingChevronDown {
-  margin-left: 7px;
+  margin-inline-start: 7px;
   width: 14px;
   height: 14px;
   position: relative;
@@ -317,6 +448,10 @@
 
 .thinkingChevronRight {
   transform: none;
+}
+
+:global([dir='rtl']) .thinkingChevronRight {
+  transform: scaleX(-1);
 }
 
 .thinkingChevronRight::before {
@@ -369,15 +504,16 @@
   background: none;
   border: none;
   color: color-mix(in srgb, var(--muted-foreground) 72%, transparent);
-  font-size: 12px;
+  font-size: var(--web-shell-text-xs, 12px);
   cursor: pointer;
   padding: 0 4px;
-  margin: 2px 0 0 auto;
+  margin-block: 2px 0;
+  margin-inline: auto 0;
 }
 
 .thinkingExpandedWrap .expandToggle {
   position: absolute;
-  right: 0;
+  inset-inline-end: 0;
   bottom: 2px;
   background: var(--background);
   margin: 0;
@@ -393,7 +529,8 @@
 }
 
 @media (hover: none) {
-  .messageFooter {
+  .messageFooter,
+  .footerTime {
     opacity: 1;
   }
 
@@ -421,8 +558,8 @@
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-mono);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: var(--web-shell-text-base, 14px);
+  line-height: var(--web-shell-leading-body, 1.6);
   color: var(--foreground);
   margin: 0;
 }

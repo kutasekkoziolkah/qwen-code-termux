@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  markToolResultDisplayRestored,
+  restoreToolResultDisplayEnvelope,
+  wasToolResultDisplayRestored,
+} from './tool-result-display-envelope.js';
+
 export type TranscriptRecordType =
   | 'user'
   | 'assistant'
@@ -24,6 +30,7 @@ export interface TranscriptRecordInput {
   readonly uuid: string;
   readonly parentUuid: string | null;
   readonly sessionId: string;
+  readonly daemonPromptId?: string;
   readonly timestamp?: string;
   readonly type: TranscriptRecordType;
   readonly subtype?: string;
@@ -35,6 +42,7 @@ export interface TranscriptRecordInput {
   readonly usageMetadata?: unknown;
   readonly toolCallResult?: unknown;
   readonly systemPayload?: unknown;
+  readonly externalRecordKey?: string;
   readonly forkedFrom?: {
     readonly sessionId: string;
     readonly messageUuid: string;
@@ -96,6 +104,8 @@ export interface TranscriptUuidChainResult {
   readonly cycleUuid?: string;
 }
 
+export const GENERATED_UI_STATE_SUBTYPE = 'generated_ui_state';
+
 const RECORD_TYPES = new Set<TranscriptRecordType>([
   'user',
   'assistant',
@@ -103,18 +113,38 @@ const RECORD_TYPES = new Set<TranscriptRecordType>([
   'system',
 ]);
 
-const ARTIFACT_RECORD_SUBTYPES = new Set([
+export const ARTIFACT_RECORD_SUBTYPES: ReadonlySet<string> = new Set([
   'session_artifact_event',
   'session_artifact_snapshot',
 ]);
 
-const KNOWN_RECORD_SUBTYPES = new Set([
+export const MANAGED_SESSION_RECORD_SUBTYPES: ReadonlySet<string> = new Set([
+  'managed_session_header_v1',
+  'managed_session_event_v1',
+  'managed_session_commit_v1',
+  'managed_session_snapshot_base_v1',
+]);
+
+export const NON_CONVERSATION_RECORD_SUBTYPES: ReadonlySet<string> = new Set([
+  'session_sources_snapshot',
+  GENERATED_UI_STATE_SUBTYPE,
+  ...MANAGED_SESSION_RECORD_SUBTYPES,
+]);
+
+export const KNOWN_RECORD_SUBTYPES: ReadonlySet<string> = new Set([
   'chat_compression',
+  'microcompaction',
+  'memory_catalog_snapshot',
+  'permission_context_snapshot',
+  'input_rejected',
   'slash_command',
+  'session_clear',
   'ui_telemetry',
   'at_command',
   'attribution_snapshot',
   'notification',
+  'background_task_completed',
+  'background_notification_delivery',
   'cron',
   'mid_turn_user_message',
   'realtime_message',
@@ -124,18 +154,60 @@ const KNOWN_RECORD_SUBTYPES = new Set([
   'agent_bootstrap',
   'agent_launch_prompt',
   'agent_retry',
+  'agent_session_ready',
   'file_history_snapshot',
   'session_source',
   'session_model',
+  'omni_recall',
+  'session_execution_engine',
+  'session_sources_snapshot',
+  GENERATED_UI_STATE_SUBTYPE,
+  'session_approval_mode',
+  'session_workflow_mode',
+  'session_automatic_memory',
   'branch_checkpoint',
   'goal_state',
   'goal_runtime',
+  'goal_turn_end',
+  'code_mode_tool_result',
+  'tool_loop_end',
   'turn_result',
+  'turn_attempt',
+  'user_text_elements',
+  'agent_mention',
+  'agent_message',
   ...ARTIFACT_RECORD_SUBTYPES,
+  ...MANAGED_SESSION_RECORD_SUBTYPES,
 ]);
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function stripGeneratedAttachmentTokens(
+  displayText: string,
+  systemPayload: unknown,
+): string {
+  const payload = isObjectRecord(systemPayload) ? systemPayload : undefined;
+  const references = payload?.['attachmentReferences'];
+  if (!Array.isArray(references)) return displayText;
+  const tokens = references.flatMap((reference) => {
+    if (
+      !isObjectRecord(reference) ||
+      reference['type'] !== 'resource' ||
+      typeof reference['attachmentId'] !== 'string'
+    ) {
+      return [];
+    }
+    return [`@attachment:///${encodeURIComponent(reference['attachmentId'])}`];
+  });
+  if (tokens.length === 0) return displayText;
+  const tokenText = tokens.join('\n');
+  if (displayText === tokenText) return '';
+  const suffix = `\n\n${tokenText}`;
+  return displayText.endsWith(suffix)
+    ? displayText.slice(0, -suffix.length)
+    : displayText;
 }
 
 export function wrapUserPromptSubmitContext(context: string): string {
@@ -229,7 +301,14 @@ function diagnostic(
 export function isTranscriptConversationRecord(
   record: Pick<TranscriptRecordInput, 'type' | 'subtype'>,
 ): boolean {
-  return !isTranscriptArtifactRecord(record);
+  return (
+    !isTranscriptArtifactRecord(record) &&
+    !(
+      record.type === 'system' &&
+      typeof record.subtype === 'string' &&
+      NON_CONVERSATION_RECORD_SUBTYPES.has(record.subtype)
+    )
+  );
 }
 
 export function isTranscriptArtifactRecord(record: {
@@ -243,9 +322,162 @@ export function isTranscriptArtifactRecord(record: {
   );
 }
 
+export function selectActiveSideArtifactRecordUuids(
+  records: ReadonlyArray<{
+    type?: unknown;
+    subtype?: unknown;
+    uuid: string;
+    parentUuid: string | null;
+  }>,
+  activeRecordUuids: readonly string[],
+): string[] {
+  const activeUuids = new Set(activeRecordUuids);
+  // A transcript that never held a conversation turn (every record is
+  // system metadata) has no conversation tail to segment against and no
+  // abandoned branch to exclude: every side artifact record belongs to
+  // the session's only branch. Include them all so the projection
+  // delivers the same set the whole-transcript rebuild counts and the
+  // recorder stamps — otherwise the derived sidecar oscillates between
+  // the two definitions depending on which surface opened last. A file
+  // that holds conversation records anywhere (even off the active chain,
+  // e.g. rewound away) keeps the active-segment rule below, which
+  // excludes the abandoned branch's artifacts.
+  if (!records.some((record) => record.type !== 'system')) {
+    return records
+      .filter((record) => isTranscriptArtifactRecord(record))
+      .map((record) => record.uuid);
+  }
+  const firstActiveUuid = activeRecordUuids[0];
+  const firstActiveIndex =
+    firstActiveUuid === undefined
+      ? -1
+      : records.findIndex((record) => record.uuid === firstActiveUuid);
+  const nextActiveUuidByIndex = new Map<number, string>();
+  const nextBlockingUuidByIndex = new Map<number, string>();
+  let nextActiveUuid: string | undefined;
+  let nextBlockingUuid: string | undefined;
+  for (let index = records.length - 1; index >= 0; index--) {
+    if (nextActiveUuid !== undefined) {
+      nextActiveUuidByIndex.set(index, nextActiveUuid);
+    }
+    if (nextBlockingUuid !== undefined) {
+      nextBlockingUuidByIndex.set(index, nextBlockingUuid);
+    }
+    const record = records[index]!;
+    if (activeUuids.has(record.uuid)) {
+      nextActiveUuid = record.uuid;
+      nextBlockingUuid = undefined;
+    } else if (
+      !isTranscriptArtifactRecord(record) &&
+      !(
+        record.type === 'system' &&
+        (record.subtype === 'custom_title' ||
+          record.subtype === 'session_sources_snapshot' ||
+          record.subtype === GENERATED_UI_STATE_SUBTYPE)
+      )
+    ) {
+      nextBlockingUuid = record.uuid;
+    }
+  }
+
+  const selected: string[] = [];
+  const includedSideArtifactUuids = new Set<string>();
+  let previousActiveUuid: string | undefined;
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]!;
+    if (activeUuids.has(record.uuid)) {
+      previousActiveUuid = record.uuid;
+      continue;
+    }
+    if (!isTranscriptArtifactRecord(record)) continue;
+
+    const nextUuid = nextActiveUuidByIndex.get(index);
+    const isInActiveSegment =
+      !nextBlockingUuidByIndex.has(index) &&
+      (nextUuid !== undefined
+        ? activeUuids.has(nextUuid)
+        : previousActiveUuid !== undefined &&
+          activeUuids.has(previousActiveUuid));
+    if (
+      record.parentUuid !== null &&
+      (activeUuids.has(record.parentUuid) ||
+        includedSideArtifactUuids.has(record.parentUuid)) &&
+      isInActiveSegment &&
+      (record.parentUuid === previousActiveUuid ||
+        includedSideArtifactUuids.has(record.parentUuid))
+    ) {
+      selected.push(record.uuid);
+      includedSideArtifactUuids.add(record.uuid);
+    } else if (
+      record.parentUuid === null &&
+      index < firstActiveIndex &&
+      isInActiveSegment
+    ) {
+      selected.push(record.uuid);
+      includedSideArtifactUuids.add(record.uuid);
+    }
+  }
+  return selected;
+}
+
+export function isGeneratedUiStateRecord(record: {
+  readonly type?: unknown;
+  readonly subtype?: unknown;
+}): boolean {
+  return (
+    record.type === 'system' && record.subtype === GENERATED_UI_STATE_SUBTYPE
+  );
+}
+
+/**
+ * A side save belongs to the active branch if it hangs from a conversation
+ * record on that branch. Follow any non-conversation parents to that record.
+ */
+export function selectActiveGeneratedUiStateRecordUuids(
+  records: ReadonlyArray<
+    Pick<TranscriptRecordInput, 'type' | 'subtype' | 'uuid' | 'parentUuid'>
+  >,
+  activeRecordUuids: readonly string[],
+): string[] {
+  const saves = records.filter(isGeneratedUiStateRecord);
+  if (saves.length === 0) return [];
+  const active = new Set(activeRecordUuids);
+  const byUuid = new Map<string, (typeof records)[number]>();
+  for (const record of records) {
+    if (!byUuid.has(record.uuid)) byUuid.set(record.uuid, record);
+  }
+  const selected: string[] = [];
+  for (const record of saves) {
+    let parent = record.parentUuid;
+    const seen = new Set<string>();
+    while (parent !== null && !active.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      const next = byUuid.get(parent);
+      if (!next || isTranscriptConversationRecord(next)) break;
+      parent = next.parentUuid;
+    }
+    if (parent !== null && active.has(parent)) selected.push(record.uuid);
+  }
+  return selected;
+}
+
+export function isInternalCodeModeToolResult(record: {
+  readonly type?: unknown;
+  readonly subtype?: unknown;
+}): boolean {
+  return (
+    record.type === 'tool_result' && record.subtype === 'code_mode_tool_result'
+  );
+}
+
+export interface ValidateTranscriptRecordOptions {
+  readonly restoreToolResultDisplay?: boolean;
+}
+
 export function validateTranscriptRecord(
   value: unknown,
   recordIndex?: number,
+  options?: ValidateTranscriptRecordOptions,
 ): {
   readonly record?: TranscriptRecordInput;
   readonly diagnostics: readonly TranscriptProjectionDiagnostic[];
@@ -363,20 +595,46 @@ export function validateTranscriptRecord(
     }
   }
 
+  const normalizedRecord = {
+    ...value,
+    uuid,
+    parentUuid,
+    sessionId,
+    daemonPromptId:
+      typeof value['daemonPromptId'] === 'string' &&
+      value['daemonPromptId'].trim().length > 0
+        ? value['daemonPromptId']
+        : undefined,
+    type: type as TranscriptRecordType,
+    ...(typeof subtype === 'string' ? { subtype } : { subtype: undefined }),
+    ...(typeof timestamp === 'string' &&
+    Number.isFinite(new Date(timestamp).getTime())
+      ? { timestamp }
+      : { timestamp: undefined }),
+    ...(message ? { message } : { message: undefined }),
+  };
+  const record =
+    options?.restoreToolResultDisplay === false
+      ? normalizedRecord
+      : restoreToolResultDisplayEnvelope(normalizedRecord, {
+          onCorruptEnvelope: (error) => {
+            diagnostics.push(
+              diagnostic(
+                'corrupt_tool_result_display',
+                `Dropped a corrupt tool result display envelope: ${error}.`,
+                false,
+                {
+                  recordIndex,
+                  recordId,
+                  path: 'toolCallResult.resultDisplay',
+                },
+                'warning',
+              ),
+            );
+          },
+        });
   return {
-    record: {
-      ...value,
-      uuid,
-      parentUuid,
-      sessionId,
-      type: type as TranscriptRecordType,
-      ...(typeof subtype === 'string' ? { subtype } : { subtype: undefined }),
-      ...(typeof timestamp === 'string' &&
-      Number.isFinite(new Date(timestamp).getTime())
-        ? { timestamp }
-        : { timestamp: undefined }),
-      ...(message ? { message } : { message: undefined }),
-    },
+    record,
     diagnostics,
   };
 }
@@ -469,7 +727,11 @@ export function aggregateTranscriptRecordFragments<
     }
   }
   base['message'] = message;
-  return base as T;
+  const result = base as T;
+  if (records.some((record) => wasToolResultDisplayRestored(record))) {
+    markToolResultDisplayRestored(result);
+  }
+  return result;
 }
 
 export function prepareTranscriptRecords(
@@ -587,4 +849,20 @@ export function prepareTranscriptRecords(
     gaps: chain.gaps,
     diagnostics,
   };
+}
+
+export function isLifecycleUiTelemetryEvent(uiEvent: unknown): boolean {
+  if (
+    typeof uiEvent !== 'object' ||
+    uiEvent === null ||
+    Array.isArray(uiEvent)
+  ) {
+    return false;
+  }
+  const eventName = (uiEvent as Record<string, unknown>)['event.name'];
+  return (
+    eventName === 'request_lifecycle' ||
+    eventName === 'tool_lifecycle' ||
+    eventName === 'hook_lifecycle'
+  );
 }

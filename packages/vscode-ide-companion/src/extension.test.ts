@@ -6,8 +6,18 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
+import { DiffManager } from './diff-manager.js';
 import { activate } from './extension.js';
+import { ChatProviderRegistry } from './webview/providers/ChatProviderRegistry.js';
 import { IDE_DEFINITIONS, detectIdeFromEnv } from '@qwen-code/qwen-code-core';
+
+const getCliNodeExecutableMock = vi.hoisted(() =>
+  vi.fn(() => process.execPath),
+);
+
+vi.mock('./utils/nodeRuntime.js', () => ({
+  getCliNodeExecutable: getCliNodeExecutableMock,
+}));
 
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const actual =
@@ -75,6 +85,39 @@ vi.mock('vscode', () => ({
   },
 }));
 
+/**
+ * Runs the most recently registered `qwen-code.runQwenCode` command and
+ * returns the command line it typed into the terminal.
+ */
+async function runTerminalCommand(
+  context: vscode.ExtensionContext,
+): Promise<string> {
+  vi.mocked(context.globalState.get).mockReturnValue(true);
+  (
+    vscode.workspace as unknown as {
+      workspaceFolders: vscode.WorkspaceFolder[];
+    }
+  ).workspaceFolders = [
+    { name: 'only', index: 0, uri: { fsPath: '/workspace/only' } },
+  ] as vscode.WorkspaceFolder[];
+  vi.mocked(vscode.Uri.joinPath).mockReturnValue({
+    fsPath: '/extension/dist/qwen-cli/cli.js',
+  } as vscode.Uri);
+
+  await activate(context);
+
+  const command = vi
+    .mocked(vscode.commands.registerCommand)
+    .mock.calls.filter(([id]) => id === 'qwen-code.runQwenCode')
+    .at(-1)?.[1] as (() => Promise<void>) | undefined;
+  expect(command).toBeDefined();
+  await command!();
+
+  const terminal = vi.mocked(vscode.window.createTerminal).mock.results.at(-1)
+    ?.value as { sendText: ReturnType<typeof vi.fn> };
+  return terminal.sendText.mock.calls[0]?.[0] as string;
+}
+
 describe('activate', () => {
   let context: vscode.ExtensionContext;
 
@@ -91,6 +134,7 @@ describe('activate', () => {
       subscriptions: [],
       environmentVariableCollection: {
         replace: vi.fn(),
+        get: vi.fn(),
       },
       globalState: {
         get: vi.fn(),
@@ -111,6 +155,30 @@ describe('activate', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it.each([
+    [vscode.ExtensionMode.Development, true],
+    [vscode.ExtensionMode.Production, true],
+  ] as const)(
+    'sets subscription command visibility at cold activation for mode %s',
+    async (extensionMode, enabled) => {
+      Object.assign(context, { extensionMode });
+      const execute = vi.mocked(vscode.commands.executeCommand);
+      execute.mockClear();
+      const createEditor = vi.spyOn(
+        ChatProviderRegistry.prototype,
+        'createEditorProvider',
+      );
+      await activate(context);
+      expect(execute).toHaveBeenNthCalledWith(
+        1,
+        'setContext',
+        'qwen-code.subscriptionEnabled',
+        enabled,
+      );
+      expect(createEditor).not.toHaveBeenCalled();
+    },
+  );
 
   it('should show the info message on first activation', async () => {
     const showInformationMessageMock = vi
@@ -183,7 +251,70 @@ describe('activate', () => {
         },
       }),
     );
+    if (process.platform !== 'win32') {
+      expect(getCliNodeExecutableMock).toHaveBeenLastCalledWith(
+        '/workspace/second',
+      );
+    }
   });
+
+  // The POSIX command line is built by the branch a Windows runner never
+  // takes, so it is skipped there instead of asserted through a fake platform.
+  it.skipIf(process.platform === 'win32')(
+    'runs the terminal CLI with the resolved Node runtime',
+    async () => {
+      getCliNodeExecutableMock.mockReturnValueOnce('/opt/node/bin/node');
+
+      const sent = await runTerminalCommand(context);
+
+      expect(sent).toBe(
+        "'/opt/node/bin/node' '/extension/dist/qwen-cli/cli.js'",
+      );
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'single-quotes a resolved Node path containing a space',
+    async () => {
+      getCliNodeExecutableMock.mockReturnValueOnce(
+        '/home/My Projects/.nvm/versions/node/v24.15.0/bin/node',
+      );
+
+      const sent = await runTerminalCommand(context);
+
+      expect(sent).toBe(
+        "'/home/My Projects/.nvm/versions/node/v24.15.0/bin/node' '/extension/dist/qwen-cli/cli.js'",
+      );
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'escapes a single quote in a resolved Node path',
+    async () => {
+      getCliNodeExecutableMock.mockReturnValueOnce(
+        "/home/user/quo'te dir/node",
+      );
+
+      const sent = await runTerminalCommand(context);
+
+      expect(sent).toBe(
+        "'/home/user/quo'\\''te dir/node' '/extension/dist/qwen-cli/cli.js'",
+      );
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps ELECTRON_RUN_AS_NODE when the host binary is the only runtime',
+    async () => {
+      getCliNodeExecutableMock.mockReturnValueOnce(process.execPath);
+
+      const sent = await runTerminalCommand(context);
+
+      expect(sent).toBe(
+        `ELECTRON_RUN_AS_NODE=1 '${process.execPath}' '/extension/dist/qwen-cli/cli.js'`,
+      );
+    },
+  );
 
   it('should not show the info message on subsequent activations', async () => {
     vi.mocked(context.globalState.get).mockReturnValue(true);
@@ -370,6 +501,238 @@ describe('activate', () => {
       await activate(context);
 
       expect(showInformationMessageMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('diff vote command gate', () => {
+    it('routes diff votes only when the managed diff has a request id', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: false,
+        statusText: 'Internal Server Error',
+      } as Response);
+
+      const provider = {
+        hasPendingPermission: vi.fn(() => true),
+        respondToPendingPermission: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const registrySpy = vi
+        .spyOn(ChatProviderRegistry.prototype, 'getPermissionAwareProviders')
+        .mockReturnValue([provider] as never);
+
+      await activate(context);
+
+      const findHandler = (name: string) =>
+        vi
+          .mocked(vscode.commands.registerCommand)
+          .mock.calls.find(([id]) => id === name)?.[1] as
+          | ((uri?: unknown) => void)
+          | undefined;
+      const acceptHandler = findHandler('qwen.diff.accept');
+      expect(acceptHandler).toBeDefined();
+
+      const diffUri = {
+        scheme: 'qwen-diff',
+        fsPath: '/workspace/src/app.ts',
+        toString: () => 'qwen-diff:///workspace/src/app.ts',
+      };
+      const hasDiff = vi
+        .spyOn(DiffManager.prototype, 'hasDiff')
+        .mockReturnValue(true);
+      const getPermissionRequestId = vi
+        .spyOn(DiffManager.prototype, 'getPermissionRequestId')
+        .mockReturnValue('req-1');
+
+      await acceptHandler!(diffUri);
+      expect(provider.respondToPendingPermission).toHaveBeenCalledWith(
+        'allow',
+        { fromDiffEditor: true, permissionRequestId: 'req-1' },
+      );
+
+      provider.respondToPendingPermission.mockClear();
+      const fileUri = {
+        scheme: 'file',
+        fsPath: '/workspace/src/app.ts',
+        toString: () => 'file:///workspace/src/app.ts',
+      };
+      await acceptHandler!(fileUri);
+      expect(provider.respondToPendingPermission).not.toHaveBeenCalled();
+
+      getPermissionRequestId.mockReturnValue(undefined);
+      await acceptHandler!(diffUri);
+      expect(provider.respondToPendingPermission).not.toHaveBeenCalled();
+
+      hasDiff.mockRestore();
+      getPermissionRequestId.mockRestore();
+      registrySpy.mockRestore();
+    });
+
+    // R3-7: the `!permissionRequestId` guard decides whether the diff editor
+    // resolves the diff itself or hands the decision to the approval that owns
+    // it. Only the provider half was pinned; without this, dropping the guard
+    // would accept the diff *and* vote.
+    it('leaves acceptDiff to the approval owner when the diff is request-bound', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: false,
+        statusText: 'Internal Server Error',
+      } as Response);
+
+      const provider = {
+        hasPendingPermission: vi.fn(() => true),
+        respondToPendingPermission: vi.fn(),
+        notifyPermissionDiffClosed: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const registrySpy = vi
+        .spyOn(ChatProviderRegistry.prototype, 'getPermissionAwareProviders')
+        .mockReturnValue([provider] as never);
+
+      await activate(context);
+
+      const acceptHandler = vi
+        .mocked(vscode.commands.registerCommand)
+        .mock.calls.find(([id]) => id === 'qwen.diff.accept')?.[1] as (
+        uri?: unknown,
+      ) => Promise<void>;
+      const diffUri = {
+        scheme: 'qwen-diff',
+        fsPath: '/workspace/src/app.ts',
+        toString: () => 'qwen-diff:///workspace/src/app.ts',
+      };
+      const hasDiff = vi
+        .spyOn(DiffManager.prototype, 'hasDiff')
+        .mockReturnValue(true);
+      const getPermissionRequestId = vi
+        .spyOn(DiffManager.prototype, 'getPermissionRequestId')
+        .mockReturnValue('req-1');
+      const acceptDiff = vi
+        .spyOn(DiffManager.prototype, 'acceptDiff')
+        .mockResolvedValue(undefined);
+
+      await acceptHandler(diffUri);
+      expect(acceptDiff).not.toHaveBeenCalled();
+
+      getPermissionRequestId.mockReturnValue(undefined);
+      await acceptHandler(diffUri);
+      expect(acceptDiff).toHaveBeenCalledTimes(1);
+
+      hasDiff.mockRestore();
+      getPermissionRequestId.mockRestore();
+      acceptDiff.mockRestore();
+      registrySpy.mockRestore();
+    });
+
+    // R3-8: the reject half of the same gate. `qwen.diff.cancel` must resolve a
+    // request-bound diff through the approval, not by cancelling the diff.
+    it('routes a request-bound reject through the approval instead of cancelDiff', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: false,
+        statusText: 'Internal Server Error',
+      } as Response);
+
+      const provider = {
+        hasPendingPermission: vi.fn(() => true),
+        respondToPendingPermission: vi.fn(),
+        notifyPermissionDiffClosed: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const registrySpy = vi
+        .spyOn(ChatProviderRegistry.prototype, 'getPermissionAwareProviders')
+        .mockReturnValue([provider] as never);
+
+      await activate(context);
+
+      const cancelHandler = vi
+        .mocked(vscode.commands.registerCommand)
+        .mock.calls.find(([id]) => id === 'qwen.diff.cancel')?.[1] as (
+        uri?: unknown,
+      ) => Promise<void>;
+      expect(cancelHandler).toBeDefined();
+
+      const diffUri = {
+        scheme: 'qwen-diff',
+        fsPath: '/workspace/src/app.ts',
+        toString: () => 'qwen-diff:///workspace/src/app.ts',
+      };
+      const hasDiff = vi
+        .spyOn(DiffManager.prototype, 'hasDiff')
+        .mockReturnValue(true);
+      const getPermissionRequestId = vi
+        .spyOn(DiffManager.prototype, 'getPermissionRequestId')
+        .mockReturnValue('req-1');
+      const cancelDiff = vi
+        .spyOn(DiffManager.prototype, 'cancelDiff')
+        .mockResolvedValue(undefined);
+
+      await cancelHandler(diffUri);
+      expect(cancelDiff).not.toHaveBeenCalled();
+      expect(provider.respondToPendingPermission).toHaveBeenCalledWith(
+        'cancel',
+        { fromDiffEditor: true, permissionRequestId: 'req-1' },
+      );
+
+      provider.respondToPendingPermission.mockClear();
+      getPermissionRequestId.mockReturnValue(undefined);
+      await cancelHandler(diffUri);
+      expect(cancelDiff).toHaveBeenCalledTimes(1);
+      expect(provider.respondToPendingPermission).not.toHaveBeenCalled();
+
+      hasDiff.mockRestore();
+      getPermissionRequestId.mockRestore();
+      cancelDiff.mockRestore();
+      registrySpy.mockRestore();
+    });
+  });
+
+  describe('permission diff dismissal fan-out', () => {
+    // This subscription is the middle hop of the dismissal chain and the only
+    // place the two ends connect; dropping it leaves the shell locked on a
+    // diff the user already closed (#10557). Pin it by driving the listener
+    // `activate` registers and asserting the fan-out reaches the provider.
+    it('forwards a closed permission diff to every permission-aware provider', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue({
+        ok: false,
+        statusText: 'Internal Server Error',
+      } as Response);
+
+      const provider = {
+        hasPendingPermission: vi.fn(() => false),
+        respondToPendingPermission: vi.fn(),
+        notifyPermissionDiffClosed: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const registrySpy = vi
+        .spyOn(ChatProviderRegistry.prototype, 'getPermissionAwareProviders')
+        .mockReturnValue([provider] as never);
+
+      // `vscode.EventEmitter` is mocked as `vi.fn(() => ({ event: vi.fn(), … }))`,
+      // so the handler registered on `diffManager.onDidClosePermissionDiff` lands
+      // in that emitter's `event.mock.calls`. Clear prior activations, then drive
+      // every listener captured by this one.
+      vi.mocked(vscode.EventEmitter).mockClear();
+      await activate(context);
+
+      const emitters = vi
+        .mocked(vscode.EventEmitter)
+        .mock.results.map((r) => r.value) as unknown as Array<{
+        event: { mock: { calls: unknown[][] } };
+      }>;
+      const listeners = emitters.flatMap((e) => {
+        const calls = e.event.mock.calls;
+        return calls.map((call) => call[0]) as Array<(arg: unknown) => void>;
+      });
+      expect(listeners.length).toBeGreaterThan(0);
+
+      for (const listener of listeners) {
+        try {
+          listener({ permissionRequestId: 'req-1' });
+        } catch {
+          // Listeners on other emitters expect a different payload shape.
+        }
+      }
+
+      expect(provider.notifyPermissionDiffClosed).toHaveBeenCalledWith('req-1');
+      registrySpy.mockRestore();
     });
   });
 });

@@ -3,9 +3,10 @@ name: 'Web-shell Visuals Publish'
 # Privileged companion to `web-shell-visuals.yml`. It runs AFTER that workflow
 # via workflow_run, so it executes in the base-repo context with a write token
 # but NEVER checks out or runs PR code — it only downloads the image artifact
-# (opaque bytes), hosts it on the `pr-assets` branch, and posts an inline
-# comment. This is the GitHub-recommended split for commenting on fork PRs with
-# the results of untrusted-code execution.
+# (opaque bytes), hosts it in the external GitHub assets repository via
+# scripts/verify-pr-assets.mjs, and posts an inline comment. This is the
+# GitHub-recommended split for commenting on fork PRs with the results of
+# untrusted-code execution.
 on:
   workflow_run:
     workflows:
@@ -13,15 +14,13 @@ on:
     types:
       - 'completed'
 
-# GITHUB_TOKEN only needs to read the triggering run's artifact; the branch push
-# and PR comment are done with CI_BOT_PAT, which carries its own scope.
+# GITHUB_TOKEN only needs to read the triggering run's artifact. The PR comment
+# and external GitHub assets upload both use CI_BOT_PAT.
 permissions:
   actions: 'read'
 
-# Serialize publishes for the SAME PR (identified by its source repo + branch),
-# since they force-push to that PR's own `pr-assets/web-shell-visuals-<n>`
-# branch; serializing means the force-push never has to reconcile a concurrent
-# same-PR snapshot (a bounded retry below covers transient failures). Different
+# Serialize publishes for the SAME PR (identified by its source repo + branch)
+# so an older run cannot replace a newer run's marker comment. Different
 # PRs — including forks that happen to share a branch name like `main` — get
 # distinct groups and publish in parallel. Never cancel an in-flight publish.
 concurrency:
@@ -43,12 +42,25 @@ jobs:
     runs-on: 'ubuntu-latest'
     timeout-minutes: 10
     steps:
-      # Trusted base-repo script (staging + comment builder). workflow_run
-      # checks out the default branch, never PR code. Sparse — just the script.
-      - name: 'Checkout the publish script'
+      # Trusted base-repo scripts. workflow_run checks out the default branch,
+      # never PR code (the PR head is github.event.workflow_run.head_sha,
+      # consumed below as RUN_HEAD_SHA — never as a checkout ref). Sparse —
+      # the publisher, its helper dependency, and the root package.json that
+      # marks the uploader's `.js` as ESM (without it the uploader only
+      # parses on the Node versions that infer module syntax, and this job
+      # pins no Node).
+      - name: 'Checkout the publish scripts'
         uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # v6.0.3
         with:
-          sparse-checkout: '.github/scripts/web-shell-visuals-publish.mjs'
+          # Pin the trusted ref explicitly: on workflow_run events
+          # github.sha is the default-branch head this workflow runs from,
+          # so the pin makes "never PR code" a property of this step
+          # instead of an inference from the event's default resolution.
+          ref: '${{ github.sha }}'
+          sparse-checkout: |-
+            /package.json
+            .github/scripts/web-shell-visuals-publish.mjs
+            scripts/verify-pr-assets.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -66,6 +78,10 @@ jobs:
         env:
           GH_TOKEN: '${{ secrets.CI_BOT_PAT }}'
           RUN_ID: '${{ github.event.workflow_run.id }}'
+          # The run id is stable across re-run attempts — only the attempt
+          # number increments — so it alone cannot keep a re-run off the
+          # previous attempt's object keys in the OSS prefix below.
+          RUN_ATTEMPT: '${{ github.event.workflow_run.run_attempt }}'
           RUN_URL: '${{ github.event.workflow_run.html_url }}'
           # Authenticated (NOT artifact-sourced) head SHA of the run that
           # triggered this publish — used to bind the artifact to its real PR.
@@ -75,6 +91,8 @@ jobs:
           # shares the same head commit SHA.
           RUN_HEAD_REPO: '${{ github.event.workflow_run.head_repository.full_name }}'
           RUN_HEAD_BRANCH: '${{ github.event.workflow_run.head_branch }}'
+          QWEN_VERIFY_ASSETS_REPO: "${{ vars.QWEN_VERIFY_ASSETS_REPO || 'qwen-code-review-bot/qwen-code' }}"
+          QWEN_VERIFY_ASSETS_BRANCH: "${{ vars.QWEN_VERIFY_ASSETS_BRANCH || 'pr-assets' }}"
         run: |-
           set -euo pipefail
 
@@ -174,58 +192,39 @@ jobs:
             HAS_IMAGES=1
           fi
 
-          # Re-validate right before the force-push too: a close/new-head during
-          # download+staging must not force-push a stale snapshot (which would
-          # orphan the commit the existing comment still points at).
+          # Re-validate right before the upload too: a close/new-head during
+          # download+staging must not publish a stale snapshot.
           gate
 
-          # --- Host on the PR's own pr-assets branch (bounded) --------------
-          # Replace the branch with a SINGLE orphan snapshot each run and
-          # force-push, so untrusted PR content can't accumulate unbounded
-          # history in the base repo. The comment always points at the new
-          # immutable commit SHA; the previous snapshot becomes unreachable and
-          # is GC'd. Per-PR branch under the existing pr-assets/<slug> convention
-          # (a bare `pr-assets` branch would D/F-conflict with pr-assets/*), and
-          # the per-PR concurrency group serializes same-PR runs so the
-          # force-push never drops a concurrent snapshot.
+          # --- Host on external GitHub assets repository ---------------------
+          # Head SHA, run id *and* run attempt, so every publish writes a
+          # prefix nothing has ever served before. GitHub renders comment
+          # images through its camo proxy, which caches by URL, so re-running
+          # a preview for the same head or same run id must land on a fresh
+          # prefix.
           # Host the images ONLY when there are changed views. A no-change run
-          # skips the asset commit entirely; RAW_BASE stays empty and the
-          # comment below is image-less ("no screenshot changes").
+          # skips the upload entirely; RAW_BASE stays empty and the comment
+          # below is image-less ("no screenshot changes").
           RAW_BASE=''
+          HOSTING_STATUS_FILE="${RUNNER_TEMP}/visuals-hosting-status.txt"
+          echo 'success' > "${HOSTING_STATUS_FILE}"
           if [ "${HAS_IMAGES}" = "1" ]; then
-            BRANCH="pr-assets/web-shell-visuals-${PR}"
-            AUTH_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-            WORK="${RUNNER_TEMP}/pr-assets"
-            rm -rf "${WORK}"
-            mkdir -p "${WORK}/imgs"
-            cp "${STAGE}"/* "${WORK}/imgs/"
-            cd "${WORK}"
-            git init -q
-            git config user.name 'qwen-code-bot'
-            git config user.email 'qwen-code-bot@users.noreply.github.com'
-            git checkout -q --orphan snapshot
-            git add imgs
-            git commit -q -m "web-shell visuals: PR #${PR} (run ${RUN_ID})"
-            # Bounded retry for transient push failures (network / brief lock).
-            # Same-PR runs are serialized by concurrency, so this never needs to
-            # reconcile a concurrent snapshot — a plain retry suffices.
-            pushed=0
-            for attempt in 1 2 3; do
-              if git push -q --force "${AUTH_URL}" "HEAD:${BRANCH}"; then
-                pushed=1
-                break
-              fi
-              echo "::notice::force-push attempt ${attempt} failed; retrying."
-              sleep 2
-            done
-            if [ "${pushed}" -ne 1 ]; then
-              echo "::error::Failed to push web-shell visuals to ${BRANCH} after retries."
-              exit 1
+            ASSET_PREFIX="pr-assets/web-shell-visuals/${PR}/${RUN_HEAD_SHA}/${RUN_ID}/${RUN_ATTEMPT}"
+            node_bin="$(command -v node)"
+            if RAW_BASE="$("$node_bin" scripts/verify-pr-assets.mjs \
+              --reviewed-repo "${GITHUB_REPOSITORY}" \
+              --prefix "${ASSET_PREFIX}" \
+              --allow-gif \
+              --max-files 26 \
+              --max-bytes 3145728 \
+              "${STAGE}"/*)"
+            then
+              echo "Web-shell visuals hosted at ${RAW_BASE}."
+            else
+              RAW_BASE=''
+              echo "::warning::Failed to host web-shell visuals; updating the PR comment with a hosting-failure note."
+              echo 'failure' > "${HOSTING_STATUS_FILE}"
             fi
-            ASSET_SHA="$(git rev-parse HEAD)"
-            cd "${GITHUB_WORKSPACE}"
-            echo "web-shell visuals hosted on ${BRANCH} at ${ASSET_SHA}."
-            RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${ASSET_SHA}/imgs"
           fi
 
           # --- Changed paths, for triaging an EMPTY preview ------------------
@@ -259,7 +258,8 @@ jobs:
             "${RAW_BASE}" \
             "${SHORT_SHA}" "${RUN_URL}" "${BODY_FILE}" \
             "${CHANGED_PATHS_FILE}" \
-            "${RENDER_STATUS_FILE}"
+            "${RENDER_STATUS_FILE}" \
+            "${HOSTING_STATUS_FILE}"
 
           # --- Post or update the PR comment --------------------------------
           # Dedup only against OUR OWN prior comment (bot author + marker), and

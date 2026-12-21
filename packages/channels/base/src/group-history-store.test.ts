@@ -44,6 +44,47 @@ describe('GroupHistoryStore', () => {
     expect(store.drain('k', 2).map((item) => item.text)).toEqual(['b', 'c']);
   });
 
+  it('peeks the slice drain would return without consuming it', () => {
+    const path = filePath();
+    const store = new GroupHistoryStore(path);
+
+    store.record('k', entry('a'), 10);
+    store.record('k', entry('b'), 10);
+    store.record('k', entry('c'), 10);
+
+    // Same slice as drain: the NEWEST entries, not the oldest.
+    expect(store.peek('k', 2).map((item) => item.text)).toEqual(['b', 'c']);
+    // ...and it does not consume: a second peek sees the same entries.
+    expect(store.peek('k', 2).map((item) => item.text)).toEqual(['b', 'c']);
+    // The following drain still returns that slice, and really drains it.
+    expect(store.drain('k', 2).map((item) => item.text)).toEqual(['b', 'c']);
+    expect(new GroupHistoryStore(path).drain('k', 10)).toEqual([]);
+  });
+
+  it('keeps only one entry for a repeated message ID', () => {
+    const path = filePath();
+    const store = new GroupHistoryStore(path);
+    const repeated = { ...entry('same message'), messageId: 'message-1' };
+
+    store.record('k', repeated, 10);
+    store.record('k', repeated, 10);
+
+    expect(new GroupHistoryStore(path).drain('k', 10)).toEqual([repeated]);
+  });
+
+  it('forgets one message without draining the rest of the key', () => {
+    const path = filePath();
+    const store = new GroupHistoryStore(path);
+    const forgotten = { ...entry('handled command'), messageId: 'command-1' };
+    const retained = { ...entry('ambient context'), messageId: 'message-2' };
+
+    store.record('k', forgotten, 10);
+    store.record('k', retained, 10);
+    store.forget('k', 'command-1');
+
+    expect(new GroupHistoryStore(path).drain('k', 10)).toEqual([retained]);
+  });
+
   it('replays only the latest entries from disk', () => {
     const path = filePath();
     const store = new GroupHistoryStore(path);

@@ -48,6 +48,7 @@
 // `killed`.
 
 import type { CommandModule } from 'yargs';
+import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   mkdirSync,
@@ -61,7 +62,7 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join, isAbsolute, resolve, sep } from 'node:path';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
-import { probeWorktreePath } from './lib/paths.js';
+import { inertPath, probeWorktreePath } from './lib/paths.js';
 // `discardWorktree` moved to `lib/worktree.ts` when `base-tree` needed the same
 // stale-sweep-then-remove step (its rationale lives there, with the helper), and
 // `exposeDependencies` followed it when `scratch-tree` needed the same
@@ -69,23 +70,36 @@ import { probeWorktreePath } from './lib/paths.js';
 import { shellQuotePath } from './lib/shell-quote.js';
 import {
   boxedRunLeftContainer,
+  bwrapCommand,
+  closeGuestSessionSync,
   containerCommand,
   containerName,
   containerPathFor,
-  killContainer,
+  describeExecutionBoundary,
+  executeViaGuestBridgeSync,
+  guestCommandEnv,
   mountRootFor,
+  reapContainer,
+  reapVmWorker,
   refuseUnsandboxedPhase,
   reviewSandboxImage,
   runtimeIsRootless,
   runtimeClientEnv,
   sandboxVerdict,
+  trustInputFromPlan,
   type ContainerRuntime,
+  type ReviewTeardownStatus,
+  type ReviewTrustInput,
 } from './lib/sandboxed-exec.js';
+import { lockfileInstaller } from './lib/npm-toolchain.js';
 import {
+  checkoutFilterCommands,
+  describeFilterScreen,
   discardWorktree,
   exposeDependencies,
   redirectedAncestor,
   sanitizedGitEnv,
+  untrustedGitfile,
   worktreeCreateFailureDetail,
   type SweepResult,
 } from './lib/worktree.js';
@@ -1296,6 +1310,36 @@ interface TestEfficacyArgs {
   now?: () => number;
 }
 
+// The two config-driven command surfaces a checkout fires from the very tree it
+// is cleaning: `core.hooksPath` (a `post-checkout` hook planted in the shared
+// common dir) and `core.fsmonitor` (a command git runs on checkout/status).
+// Disabling hooks does not cover filters — those are screened at each site
+// below — and neutralising one checkout does not cover the next, so all three
+// of this file's file-materialising checkouts pass this pair: the `worktree
+// add` that creates the probe tree, the restore's `checkout --force`, and the
+// revert's pathspec checkout. The restore's `clean -ffdx` rides along in the
+// same loop. `git apply --reverse` is not a checkout and runs neither surface;
+// it is screened for filters all the same.
+const CHECKOUT_INERT = [
+  '-c',
+  'core.hooksPath=/dev/null/no-hooks',
+  '-c',
+  'core.fsmonitor=',
+] as const;
+
+/**
+ * The refusal every screened site reports, differing only in the rewrite it
+ * names. One helper because four sites render the same screen answer, and a
+ * message a reader acts on should not depend on which of them produced it.
+ */
+function filterScreenRefusal(hits: string[], rewrite: string): string {
+  return (
+    "the repository's local config defines content filter(s), or includes " +
+    'config this screen could not read to the bottom: ' +
+    `${describeFilterScreen(hits.map(inertPath))} — ${rewrite}`
+  );
+}
+
 // Sanitized env on every git spawn below: an exported GIT_DIR redirects
 // repository discovery for ALL of them at once — the head sha read, the probe
 // resets, the revert's checkout — so the mutations would land in whichever
@@ -1538,24 +1582,48 @@ export function probeCleanupFailureDetail(
  * `auto`, or a tree that is not under a review temp dir (a `/review` of a
  * local checkout, where there is no `.qwen/tmp` layout to mount).
  */
+type ProbeBoxedSpec =
+  | {
+      kind: 'container';
+      file: string;
+      args: string[];
+      env: NodeJS.ProcessEnv;
+      name: string;
+      runtime: ContainerRuntime;
+    }
+  | {
+      kind: 'bwrap';
+      file: string;
+      args: string[];
+      env: NodeJS.ProcessEnv;
+    };
+
 function probeContainer(
   command: string,
   probeTree: string,
-): {
-  file: string;
-  args: string[];
-  name: string;
-  runtime: ContainerRuntime;
-} | null {
-  const verdict = sandboxVerdict();
-  if (verdict.kind !== 'container') return null;
+  trustContext?: ReviewTrustInput,
+): ProbeBoxedSpec | null {
+  const verdict = sandboxVerdict(undefined, undefined, undefined, trustContext);
+  if (verdict.kind !== 'container' && verdict.kind !== 'bwrap') return null;
   const tmpDir = mountRootFor(probeTree);
   if (tmpDir === null) return null;
   // Canonical, matching the mount — see the twin in `build-test.ts`.
   const workdir = containerPathFor(probeTree);
   if (workdir === null) return null;
+  if (verdict.kind === 'bwrap') {
+    return {
+      kind: 'bwrap',
+      ...bwrapCommand(command, {
+        cwd: workdir,
+        tmpDir,
+        kind: 'test',
+        bwrapPath: verdict.bwrapPath,
+      }),
+    };
+  }
   const name = containerName();
   return {
+    kind: 'container',
     ...containerCommand(command, {
       cwd: workdir,
       tmpDir,
@@ -1565,6 +1633,7 @@ function probeContainer(
       rootless: runtimeIsRootless(verdict.runtime),
       image: reviewSandboxImage(),
     }),
+    env: runtimeClientEnv(),
     name,
     runtime: verdict.runtime,
   };
@@ -1613,6 +1682,13 @@ function restoreProbeTreeTracked(probeTree: string): string | null {
     // and carries its `.git` as a gitfile; a plain checkout has a `.git`
     // DIRECTORY and no admin entry to round-trip, and demanding one there
     // would refuse every ordinary repository.
+    // Both mount-relative questions in one place — the shape of the `.git` and
+    // the location of what it names — so the probe tree and the review
+    // worktree that creates it are held to the same rule. Before the
+    // `isFile()` branch below, because every gate inside that branch is
+    // skipped by the very shape this refuses.
+    const untrusted = untrustedGitfile(probeTree);
+    if (untrusted !== null) return untrusted;
     if (lstatSync(join(probeTree, '.git')).isFile()) {
       const backpointer = readFileSync(join(gitDir, 'gitdir'), 'utf8').trim();
       if (
@@ -1639,21 +1715,32 @@ function restoreProbeTreeTracked(probeTree: string): string | null {
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
-  // A pathspec checkout runs no hook — but the config that decides that lives
-  // in a tree this code is defending against, so it is emptied here the way
-  // every other checkout in this pipeline empties it. `--` and a pathspec:
-  // this restores FILES and never moves HEAD.
-  // `core.fsmonitor` runs a command on BOTH of these, and the config that sets
-  // it lives in the tree they are cleaning: the residue probe empties it for
-  // exactly this reason and these two spawns were the ones still steerable.
-  const inert = [
-    '-c',
-    'core.hooksPath=/dev/null/no-hooks',
-    '-c',
-    'core.fsmonitor=',
-  ];
+  // A pathspec checkout DOES run `post-checkout` — measured on both shapes
+  // below, `checkout --force HEAD -- .` and a pathspec checkout of one file —
+  // and the config that decides whether it does lives in a tree this code is
+  // defending against, so it is emptied here the way every other checkout in
+  // this pipeline empties it. `--` and a pathspec: this restores FILES and
+  // never moves HEAD.
+  // Filters, before either spawn. A checkout EXECUTES `filter.<name>.smudge`
+  // whenever it rewrites a file, and the restore below rewrites every tracked
+  // file this tree has — so the same surface `scratch-tree` refuses to reset
+  // through was, one directory over, run through twice per probe run. The
+  // screen reads repo-LOCAL config only: `git lfs install` writes
+  // `filter.lfs.clean` into the user's GLOBAL config, and refusing on that
+  // would put every contributor with git-lfs into permanent refusal — the same
+  // failure as a tripwire that fires on every healthy run.
+  // A non-empty answer is a refusal whichever half it came from: a filter the
+  // screen found, or a candidate it could not read to the bottom. Both mean
+  // the checkout below would execute something this screen did not clear.
+  const filters = checkoutFilterCommands(probeTree);
+  if (filters.length > 0) {
+    return filterScreenRefusal(
+      filters,
+      "this tree's restore would EXECUTE them",
+    );
+  }
   for (const args of [
-    [...inert, 'checkout', '--force', 'HEAD', '--', '.'],
+    [...CHECKOUT_INERT, 'checkout', '--force', 'HEAD', '--', '.'],
     // `-ffdx`, because `-fd` honors the ignore rules — and those belong to the
     // commit under test, so a plant named to match one of them (a committed
     // `.gitignore` line and a file to match it) survived every restore. The
@@ -1661,7 +1748,7 @@ function restoreProbeTreeTracked(probeTree: string): string | null {
     // rather than built, and it is the only ignored thing in this tree the
     // probes cannot run without. Everything else ignored — a built `dist`, a
     // planted config — goes.
-    [...inert, 'clean', '-ffdx', '-e', 'node_modules'],
+    [...CHECKOUT_INERT, 'clean', '-ffdx', '-e', 'node_modules'],
   ]) {
     const r = spawnSync('git', args, {
       cwd: probeTree,
@@ -1672,7 +1759,9 @@ function restoreProbeTreeTracked(probeTree: string): string | null {
     if (r.status !== 0) {
       return (
         (r.stderr ?? '').toString().trim() ||
-        `git ${args[2]} exited ${r.status}`
+        // The subcommand, not `args[2]`: that index is a `-c` from the inert
+        // pair, so the message read "git -c exited 1" and named nothing.
+        `git ${args[CHECKOUT_INERT.length]} exited ${r.status}`
       );
     }
   }
@@ -1715,12 +1804,25 @@ function restoreProbeTreeTracked(probeTree: string): string | null {
  * runs share a window that reserves the revert probe's full slot, and the
  * revert probe gets the remainder of the whole budget.
  */
-function runProbeSuite(
+interface MicrovmProbeSession {
+  sessionId: string;
+  socketPath: string;
+  /** The guest session exists/needs an explicit close, even after an install failure. */
+  sessionAllocated: boolean;
+  /** One install attempt per phase, never repeated after a failed install. */
+  installAttempted: boolean;
+  installError?: string;
+}
+
+export function runProbeSuite(
   probeTree: string,
   probes: string[],
   deadlineAt?: number,
   now: () => number = Date.now,
   dependencyRoot: string = probeTree,
+  trustContext?: ReviewTrustInput,
+  onTeardown?: (status: ReviewTeardownStatus) => void,
+  vmSession?: MicrovmProbeSession,
 ): {
   perFile: ProbeResult[];
   ms: number;
@@ -1744,13 +1846,147 @@ function runProbeSuite(
   // file was red or collected nothing": a wiring failure published as a
   // statement about the PR's own suite. Canonicalise what crosses the
   // boundary, and only there — the direct path keeps the caller's spelling.
+  const probeVerdict = sandboxVerdict(
+    undefined,
+    undefined,
+    undefined,
+    trustContext,
+  );
   let farmRoot = dependencyRoot;
-  if (sandboxVerdict().kind === 'container') {
+  if (probeVerdict.kind === 'container' || probeVerdict.kind === 'bwrap') {
     try {
       farmRoot = realpathSync(dependencyRoot);
     } catch {
       // Unresolvable: the farm below reports what it could not link.
     }
+  }
+  if (probeVerdict.kind === 'microvm') {
+    const handleBridgeFault = (
+      res: {
+        timedOut: boolean;
+        protocolError?: string;
+        signal: NodeJS.Signals | null;
+      },
+      phaseLabel: string,
+    ): void => {
+      if (res.timedOut || res.protocolError) {
+        if (probeVerdict.workerPidFile) {
+          const reap = reapVmWorker({
+            pidFile: probeVerdict.workerPidFile,
+            expectedExeTokens: [probeVerdict.backend],
+          });
+          onTeardown?.(reap.status);
+        } else {
+          onTeardown?.('partial');
+        }
+      }
+      if (res.timedOut) {
+        throw new ProbeRunFailure(
+          `microVM ${phaseLabel} timed out after ${Math.round(timeout / 1000)}s`,
+          'runner-died',
+        );
+      }
+      if (res.protocolError) {
+        throw new ProbeRunFailure(
+          `microVM bridge (${probeVerdict.backend}) ${phaseLabel} error: ${res.protocolError}`,
+          'not-run',
+        );
+      }
+      if (res.signal) {
+        throw new ProbeRunFailure(
+          `microVM ${phaseLabel} killed by ${res.signal}`,
+          'runner-died',
+        );
+      }
+    };
+
+    // Content-only sync into the microVM — never expose host node_modules
+    // symlinks across a host mount boundary. Allocate dependencies once per
+    // session, and never mistake a failed install for a usable one on a later probe.
+    if (vmSession?.installError) {
+      throw new ProbeRunFailure(vmSession.installError, 'not-run');
+    }
+    if (vmSession && !vmSession.installAttempted) {
+      const installer = lockfileInstaller(probeTree);
+      if (installer) {
+        vmSession.installAttempted = true;
+        const installCmd =
+          installer === 'pnpm'
+            ? 'corepack pnpm install --frozen-lockfile --reporter=append-only'
+            : 'npm ci --no-audit --no-fund';
+        const installRes = executeViaGuestBridgeSync(probeVerdict.socketPath, {
+          command: installCmd,
+          kind: 'install',
+          timeoutMs: timeout,
+          env: guestCommandEnv('install'),
+          workspaceDir: probeTree,
+          workspaceSessionId: vmSession.sessionId,
+          workspaceMode: 'replace',
+        });
+        vmSession.sessionAllocated = true;
+        if (installRes.timedOut || installRes.protocolError) {
+          vmSession.installError = `microVM dependency install failed: ${installRes.protocolError ?? 'timed out'}`;
+        } else if (installRes.exitCode !== 0) {
+          vmSession.installError = `microVM dependency install exited ${String(installRes.exitCode)}`;
+        }
+        handleBridgeFault(installRes, 'dependency install');
+        // A zero exit is not proof of a usable tree: `build-test` and
+        // `test-delta` both probe the installer's completeness marker inside
+        // the guest, and an efficacy probe must not spend N runs discovering
+        // the same empty install as `no-output`.
+        if (installRes.exitCode === 0) {
+          const marker =
+            installer === 'pnpm' ? '.modules.yaml' : '.package-lock.json';
+          const markerCheck = executeViaGuestBridgeSync(
+            probeVerdict.socketPath,
+            {
+              command: `test -f node_modules/${marker}`,
+              kind: 'test',
+              timeoutMs: Math.min(5_000, timeout),
+              env: guestCommandEnv('test'),
+              workspaceSessionId: vmSession.sessionId,
+              workspaceMode: 'reuse',
+            },
+          );
+          if (!markerCheck.ok || markerCheck.exitCode !== 0) {
+            vmSession.installError =
+              'microVM dependency install exited 0 without the lockfile completeness marker';
+          }
+        }
+        if (vmSession.installError) {
+          throw new ProbeRunFailure(vmSession.installError, 'not-run');
+        }
+      }
+    }
+
+    const guestSuite = `npx --no-install vitest run --reporter=json ${probes.map(shellQuotePath).join(' ')}`;
+    const bridgeResult = executeViaGuestBridgeSync(probeVerdict.socketPath, {
+      command: guestSuite,
+      kind: 'test',
+      timeoutMs: timeout,
+      env: guestCommandEnv('test'),
+      workspaceDir: probeTree,
+      ...(vmSession
+        ? {
+            workspaceSessionId: vmSession.sessionId,
+            // `sync` removes stale non-node_modules files (e.g. PR-added files
+            // deleted during the revert probe) while keeping guest node_modules.
+            workspaceMode: vmSession.sessionAllocated ? 'sync' : 'replace',
+          }
+        : {}),
+    });
+    handleBridgeFault(bridgeResult, 'probe');
+    if (vmSession) vmSession.sessionAllocated = true;
+    return {
+      perFile: classifyProbeRun(
+        bridgeResult.exitCode ?? 1,
+        bridgeResult.stdout,
+        probes,
+        bridgeResult.stderr,
+      ),
+      ms: now() - started,
+      exposed: { linked: 0, failed: 0 },
+    };
   }
   const exposed = exposeDependencies(probeTree, farmRoot, {
     rebuild: true,
@@ -1768,9 +2004,9 @@ function runProbeSuite(
   // to inconclusive, blaming the runner's output for a wiring error. The vitest
   // bin path DOES resolve, because it lives under the mounted temp dir.
   const suite = `node ${shellQuotePath(
-    findVitestBin(dependencyRoot),
+    findVitestBin(farmRoot),
   )} run --reporter=json ${probes.map(shellQuotePath).join(' ')}`;
-  const boxed = probeContainer(suite, probeTree);
+  const boxed = probeContainer(suite, probeTree, trustContext);
   const r = boxed
     ? spawnSync(boxed.file, boxed.args, {
         cwd: probeTree,
@@ -1787,10 +2023,9 @@ function runProbeSuite(
         // the deadline had to be enforced all along.
         killSignal: 'SIGKILL',
         maxBuffer: 64 * 1024 * 1024,
-        // The RUNTIME CLIENT's environment, minus the daemon-selecting
-        // variables a repository could have shipped in its own `.env` — the
-        // container's own environment is the allowlist in `containerEnv`.
-        env: runtimeClientEnv(),
+        // For containers this is the RUNTIME CLIENT's env; for `bwrap`,
+        // `boxed.env` IS the allowlist directly.
+        env: boxed.env,
       })
     : spawnSync(
         process.execPath,
@@ -1817,10 +2052,16 @@ function runProbeSuite(
   // tag is derived from the whole result either way, so it does not depend on
   // which message wins.
   if (boxed && boxedRunLeftContainer(r.status)) {
-    // The deadline killed the CLIENT; the container outlives it — `--rm` fires
-    // only on a self-exit. Reach the daemon before reporting, or a
-    // TERM-ignoring suite keeps this mount writable past the end of the review.
-    killContainer(boxed.runtime, boxed.name);
+    if (boxed.kind === 'container') {
+      // The deadline killed the CLIENT; the container outlives it — `--rm` fires
+      // only on a self-exit. Reach the daemon and verify teardown before reporting.
+      const reap = reapContainer(boxed.runtime, boxed.name);
+      onTeardown?.(reap.status);
+    } else if (r.signal !== null) {
+      // `bwrap` runs with `--unshare-pid --die-with-parent`, so SIGKILLing it
+      // causes the kernel to reap every descendant in its PID namespace.
+      onTeardown?.('clean');
+    }
   }
   if (r.error)
     throw new ProbeRunFailure(r.error.message, runnerFailureReason(r));
@@ -2092,6 +2333,9 @@ export function runOneHunkProbe(
   deadlineAt?: number,
   now: () => number = Date.now,
   dependencyRoot: string = probeTree,
+  trustContext?: ReviewTrustInput,
+  onTeardown?: (status: ReviewTeardownStatus) => void,
+  vmSession?: MicrovmProbeSession,
 ): HunkResult {
   const { patch: _patch, ...meta } = hunk;
   const abs = join(probeTree, hunk.file);
@@ -2132,6 +2376,25 @@ export function runOneHunkProbe(
         'the probe target was relinked through a symlink before the reverse patch applied — nothing was neutralised',
     };
   }
+  // Screened, and not by the restore's screen: `git apply --reverse` rewrites
+  // the working tree and executes BOTH sides of a content filter — the clean
+  // and the smudge, where a pathspec checkout fires only the smudge. The
+  // restore screened this tree three git spawns and several filesystem reads
+  // ago, which is a window a detached planter can land in — the capability the
+  // revert phase's own comment credits — and a plant that lands there is live
+  // here, once per hunk candidate, on the reviewer's host. Repo-local scope,
+  // for the git-lfs reason the restore's screen states.
+  const applyFilters = checkoutFilterCommands(probeTree);
+  if (applyFilters.length > 0) {
+    return {
+      ...meta,
+      verdict: 'inconclusive',
+      detail: filterScreenRefusal(
+        applyFilters,
+        'this reverse-apply would EXECUTE them',
+      ),
+    };
+  }
   const applied = spawnSync('git', ['apply', '--reverse', '-'], {
     cwd: probeTree,
     input: hunk.patch,
@@ -2159,6 +2422,9 @@ export function runOneHunkProbe(
         deadlineAt,
         now,
         dependencyRoot,
+        trustContext,
+        onTeardown,
+        vmSession,
       );
       const verdict = classifyMutantRun(perFile);
       const detail =
@@ -2227,6 +2493,9 @@ export function runControlMutant(
   deadlineAt?: number,
   now: () => number = Date.now,
   dependencyRoot: string = probeTree,
+  trustContext?: ReviewTrustInput,
+  onTeardown?: (status: ReviewTeardownStatus) => void,
+  vmSession?: MicrovmProbeSession,
 ): boolean | null {
   const abs = join(probeTree, probeFile);
   // A probe file reached through a symlink — at the leaf or an ancestor —
@@ -2262,6 +2531,9 @@ export function runControlMutant(
         deadlineAt,
         now,
         dependencyRoot,
+        trustContext,
+        onTeardown,
+        vmSession,
       );
       // `gated` is the runner's "went red" verdict; anything else — still
       // green, collected nothing, crashed — means the control did NOT
@@ -2294,6 +2566,9 @@ export function runOneMutant(
   deadlineAt?: number,
   now: () => number = Date.now,
   dependencyRoot: string = probeTree,
+  trustContext?: ReviewTrustInput,
+  onTeardown?: (status: ReviewTeardownStatus) => void,
+  vmSession?: MicrovmProbeSession,
 ): MutantResult {
   const abs = join(probeTree, mutant.file);
   if (probeTargetEscapes(probeTree, mutant.file)) {
@@ -2363,6 +2638,9 @@ export function runOneMutant(
         deadlineAt,
         now,
         dependencyRoot,
+        trustContext,
+        onTeardown,
+        vmSession,
       );
       const verdict = classifyMutantRun(perFile);
       const detail =
@@ -2546,7 +2824,45 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
   // The probe tree this phase WOULD build, named before it exists — the gate
   // has to answer before anything is created, and `probeWorktreePath` is a
   // pure path function.
-  const sandboxRefusal = refuseUnsandboxedPhase(probeWorktreePath(worktree));
+  const trustContext = trustInputFromPlan(report);
+  let closeReason: string | undefined;
+  const teardownState: { status: ReviewTeardownStatus } = {
+    status: 'not-applicable',
+  };
+  const recordTeardown = (status: ReviewTeardownStatus): void => {
+    if (status === 'failed') {
+      teardownState.status = 'failed';
+    } else if (status === 'partial' && teardownState.status !== 'failed') {
+      teardownState.status = 'partial';
+    } else if (
+      status === 'clean' &&
+      teardownState.status === 'not-applicable'
+    ) {
+      teardownState.status = 'clean';
+    }
+  };
+  const initialVerdict = sandboxVerdict(
+    undefined,
+    undefined,
+    undefined,
+    trustContext,
+  );
+  const vmSession: MicrovmProbeSession | undefined =
+    initialVerdict.kind === 'microvm'
+      ? {
+          sessionId: `eff-${randomBytes(6).toString('hex')}`,
+          socketPath: initialVerdict.socketPath,
+          sessionAllocated: false,
+          installAttempted: false,
+        }
+      : undefined;
+  const sandboxRefusal = refuseUnsandboxedPhase(
+    probeWorktreePath(worktree),
+    initialVerdict,
+    undefined,
+    undefined,
+    trustContext,
+  );
   if (sandboxRefusal) {
     noteMutants(
       `mutation probes did not run: ${sandboxRefusal}. Every probe executes ` +
@@ -2651,10 +2967,65 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
     let created = false;
     let sweep: SweepResult | undefined;
     try {
+      // Screened at RUN ENTRY, before the first spawn that materialises files.
+      // `worktree add` checks out `headSha` into the new tree, so it executes a
+      // planted `filter.<name>.smudge` exactly as the restore does (measured:
+      // the canary fires with and without the inert `-c` pair, which blanks
+      // hooks and fsmonitor but cannot blank a filter whose key carries a name
+      // of the planter's choosing). It runs before any PR code has, which is
+      // not why it is safe: the plant it would execute was left by an EARLIER
+      // review, in the common dir that `discard` and `cleanup` never wipe. That
+      // is the persistence #9558 describes, and the per-site screens below
+      // cannot reach back to it. Same repo-local scope, for the same git-lfs
+      // reason. The throw lands in this phase's existing catch, which records
+      // every probe as not-run — what it is, since nothing was isolated.
+      //
+      // ABOVE the stale-tree sweep, not below it. The sweep's stderr is
+      // non-empty on the healthy path — `git worktree remove` aimed at a tree
+      // that is not there answers "is not a working tree" — and the failure
+      // detail below appends it, so a refusal sited under the sweep published
+      // an unrelated cause beside the real one. This screens `worktree`, not
+      // the probe tree, so nothing about it depends on the sweep having run,
+      // and refusing before touching anything is the better order anyway.
+      const creationFilters = checkoutFilterCommands(worktree);
+      if (creationFilters.length > 0) {
+        throw new Error(
+          filterScreenRefusal(
+            creationFilters,
+            'creating the probe tree would EXECUTE them',
+          ),
+        );
+      }
       // Clear a stale probe tree left by a crashed run — it would fail `add`.
       // Its stderr is kept to explain a subsequent `add` failure.
       sweep = discardWorktree(worktree, probeTree);
-      git(worktree, 'worktree', 'add', '--detach', probeTree, headSha);
+      // The first host-side git write of this phase that CHECKS FILES OUT,
+      // and it resolves the repository through the REVIEW worktree's own
+      // gitfile — a second rewritable pointer inside the same read-write
+      // mount, written by the build/test phase that already ran the PR's code.
+      // Checking out is what runs `filter.<x>.smudge`, so this is where a
+      // planted pointer becomes host execution, before any gate inside the
+      // restore below could fire.
+      //
+      // Not "the first git write": `discardWorktree` above already runs
+      // `worktree remove --force` and `worktree unlock` with this same cwd.
+      // Those materialise nothing, so no filter and no hook runs — but the
+      // distinction is the whole reason this gate can sit here rather than
+      // above them, and a maintainer adding a checkout above it on the
+      // strength of a looser sentence would reopen the route.
+      const untrusted = untrustedGitfile(worktree);
+      if (untrusted !== null) {
+        throw new Error(`refusing to create a probe tree: ${untrusted}`);
+      }
+      git(
+        worktree,
+        ...CHECKOUT_INERT,
+        'worktree',
+        'add',
+        '--detach',
+        probeTree,
+        headSha,
+      );
       created = true;
     } catch (e) {
       // Could not isolate — probe nothing rather than fall back to mutating the
@@ -2755,6 +3126,9 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
           mutantDeadline,
           now,
           worktree,
+          trustContext,
+          recordTeardown,
+          vmSession,
         );
         noteDependencyFarm(baseline.exposed);
         // A mutant is only evidence against a probe file that is green WITHOUT
@@ -2809,13 +3183,24 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
               // two are the same) — and the control is the run that decides
               // whether ANY mutant verdict is trusted.
               worktree,
+              trustContext,
+              recordTeardown,
+              vmSession,
             );
             if (harnessValidated === null) {
-              // The probe file could not be read, so no test was injected and
-              // no run happened. That is not a verdict about the runner —
-              // fall through and let the mutants spend the window as usual.
+              // THREE causes share this `null` and the note must not name one:
+              // the probe target was relinked out of the tree, the restore
+              // refused — a content filter is now among its reasons, which is
+              // this file's own screen — or the probe file could not be read.
+              // Naming the last, as this did, tells an operator the file is
+              // missing when the real answer may be that their repository
+              // defines a filter; the per-probe records below carry the actual
+              // reason, so this one only has to not contradict them. No test
+              // was injected and no run happened either way, which is not a
+              // verdict about the runner — fall through and let the mutants
+              // spend the window as usual.
               noteMutants(
-                `the positive control could not be set up (${greenProbes[0]} could not be read in the probe tree), so the harness was NOT validated this run — read every survivor below as unconfirmed by a control`,
+                `the positive control could not be set up (the probe target was relinked, the probe tree could not be restored, or ${greenProbes[0]} could not be read in it), so the harness was NOT validated this run — read every survivor below as unconfirmed by a control`,
               );
             }
           }
@@ -2876,6 +3261,9 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
                 mutantDeadline,
                 now,
                 worktree,
+                trustContext,
+                recordTeardown,
+                vmSession,
               ),
             );
           }
@@ -2927,6 +3315,9 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
                 mutantDeadline,
                 now,
                 worktree,
+                trustContext,
+                recordTeardown,
+                vmSession,
               ),
             );
           }
@@ -2969,6 +3360,22 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
               'root), so the revert would run against whatever it points at',
           );
         }
+        // ...and the tree's REPOSITORY must still be its own. The check above
+        // asks the same question of the directory and answers it with an
+        // lstat walk, which a rewritten gitfile passes untouched: no symlink
+        // is involved, the tree resolves to itself, and the `checkout` below
+        // still runs through whatever repository that pointer names —
+        // executing its filters on the host.
+        //
+        // This phase is reached PRECISELY WHEN the gates fired: a restore
+        // refusal becomes `inconclusive` without throwing, and the mutation
+        // phase's catch continues on purpose "so the revert probe below still
+        // runs". Guarding the first two writes and not this one leaves the
+        // route open exactly where the other two closed it.
+        const untrusted = untrustedGitfile(probeTree);
+        if (untrusted !== null) {
+          throw new Error(`refusing to revert: ${untrusted}`);
+        }
         // "Revert to base" is two operations, confined to the throwaway tree. A
         // file the PR MODIFIED is checked out from base; a file the PR ADDED did
         // not exist at base, so it is removed — through `safeRmWithin`, which
@@ -2981,7 +3388,46 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
           (existsAtBase(probeTree, base, p) ? modified : added).push(p);
         }
         if (modified.length > 0) {
-          git(probeTree, 'checkout', base, '--', ...modified);
+          // Screened HERE, inside the gate and immediately before the spawn —
+          // not above the classification loop, and not above this `if`. Two
+          // reasons, and they pull in opposite directions. Below the loop,
+          // because that loop runs one synchronous `git cat-file -e` per revert
+          // path over a list the plan sizes, so a screen above it leaves a
+          // window measured in seconds in which the PR's own suite — which ran
+          // between the restore's screen and here, and whose phase catch
+          // deliberately continues so this revert still happens — can plant the
+          // filter from a detached process. Inside the gate, because a change
+          // that only ADDS files runs no checkout at all, and refusing it would
+          // lose the whole revert probe to a screen protecting a command that
+          // never executes.
+          // `checkout base -- <paths>` rewrites files, and a rewrite EXECUTES
+          // `filter.<name>.smudge`. Repo-local scope, for the git-lfs reason
+          // the restore's screen states. A non-empty answer is a refusal
+          // whichever half it came from. The throw lands in this phase's
+          // existing catch and is recorded as a probe that did not run.
+          const revertFilters = checkoutFilterCommands(probeTree);
+          if (revertFilters.length > 0) {
+            throw new Error(
+              filterScreenRefusal(
+                revertFilters,
+                "this revert's checkout would EXECUTE them",
+              ),
+            );
+          }
+          // Same neutralisation the restore's checkout runs: this revert
+          // rewrites the PR-modified files, and a `post-checkout` hook or a
+          // `core.fsmonitor` command planted in the never-wiped common dir
+          // mid-run would otherwise fire here — a surface the filter screen
+          // above does not cover, on a checkout the restore hardens and this
+          // one used to leave steerable.
+          git(
+            probeTree,
+            ...CHECKOUT_INERT,
+            'checkout',
+            base,
+            '--',
+            ...modified,
+          );
         }
         for (const p of added) safeRmWithin(probeTree, p);
 
@@ -3024,6 +3470,9 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
           startedAt + TOTAL_BUDGET_MS,
           now,
           worktree,
+          trustContext,
+          recordTeardown,
+          vmSession,
         );
         noteDependencyFarm(revertRun.exposed);
         results.push(...revertRun.perFile);
@@ -3044,6 +3493,14 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
           })),
         );
       } finally {
+        if (vmSession?.sessionAllocated) {
+          const closed = closeGuestSessionSync(
+            vmSession.socketPath,
+            vmSession.sessionId,
+          );
+          recordTeardown(closed.ok ? 'clean' : 'partial');
+          if (closed.reason) closeReason = closed.reason;
+        }
         // Discard the whole probe tree. There is no in-place restore to fail —
         // the shared worktree was never mutated — and a path that survives the
         // discard corrupts nothing: the next run's pre-sweep and cleanup.ts both
@@ -3192,6 +3649,39 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
     },
     findings,
     cleanupFailure,
+    executionBoundary: (() => {
+      const verdict = sandboxRefusal
+        ? ({ kind: 'refused', reason: sandboxRefusal } as const)
+        : sandboxVerdict(undefined, undefined, undefined, trustContext);
+      const mountable = mountRootFor(probeWorktreePath(worktree)) !== null;
+      const effectiveBackend =
+        verdict.kind === 'refused'
+          ? 'refused'
+          : verdict.kind === 'microvm'
+            ? verdict.backend
+            : (verdict.kind === 'container' || verdict.kind === 'bwrap') &&
+                mountable
+              ? verdict.kind
+              : 'direct';
+      const boundaryNote =
+        teardownState.status === 'failed'
+          ? verdict.kind === 'microvm'
+            ? `microVM (${verdict.backend}) teardown verification failed — worker may still be running`
+            : 'container teardown verification failed — a timed-out probe container may still be running'
+          : teardownState.status === 'partial' && verdict.kind === 'microvm'
+            ? `microVM (${verdict.backend}) teardown or guest session cleanup could not be fully verified${closeReason ? `: ${closeReason}` : ''}`
+            : (verdict.kind === 'container' || verdict.kind === 'bwrap') &&
+                !mountable
+              ? `probe tree is not under a review temp dir, so probes ran directly rather than in ${verdict.kind === 'bwrap' ? 'bwrap' : 'a container'}`
+              : undefined;
+      return describeExecutionBoundary({
+        verdict,
+        backend: effectiveBackend,
+        trustContext,
+        teardownStatus: teardownState.status,
+        ...(boundaryNote !== undefined ? { note: boundaryNote } : {}),
+      });
+    })(),
   };
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, JSON.stringify(result, null, 2), 'utf8');

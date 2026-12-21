@@ -29,7 +29,10 @@ const expectedManifest = {
   label: 'Qwen Code',
   rules: [
     {
-      paths: ['packages/cli/src/commands/review/**'],
+      paths: [
+        'packages/cli/src/commands/review/**',
+        'packages/serve/src/support/commands/review/**',
+      ],
       domains: ['cli', 'review'],
       recommendedTests: ['review'],
       requiredConfigurations: ['node22'],
@@ -67,6 +70,12 @@ const expectedManifest = {
       paths: ['integration-tests/**'],
       domains: ['integration-tests'],
       recommendedTests: ['integration-tests'],
+      requiredConfigurations: ['node22'],
+    },
+    {
+      paths: ['integration-tests/concurrent-runner/**'],
+      domains: ['integration-tests'],
+      recommendedTests: ['helper-tests'],
       requiredConfigurations: ['node22'],
     },
     {

@@ -6,7 +6,7 @@
 
 import express from 'express';
 import type { Application, NextFunction, Request, Response } from 'express';
-import { writeStderrLine } from '../../utils/stdioHelpers.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
 import { sendGenerationClosedError } from '../workspace-route-runtime.js';
 import { sendJsonBodyParserError } from './request-helpers.js';
 
@@ -15,14 +15,23 @@ export function installJsonBodyParser(app: Application): void {
   app.use((req, res, next) => {
     if (
       req.method === 'POST' &&
-      /^\/session\/[^/]+\/attachments\/?$/i.test(req.path)
+      /^\/session\/[^/]+\/(?:attachments|attachment-uploads(?:\/[^/]+\/chunks)?)\/?$/i.test(
+        req.path,
+      )
     ) {
       next();
       return;
     }
     parseJson(req, res, next);
   });
-  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (
+      req.method === 'POST' &&
+      /^\/sessions\/catalog\/?$/i.test(req.path) &&
+      !res.headersSent
+    ) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     if (sendJsonBodyParserError(res, err)) return;
     next(err);
   });

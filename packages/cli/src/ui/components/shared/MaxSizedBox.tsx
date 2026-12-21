@@ -10,7 +10,7 @@ import stringWidth from 'string-width';
 import { theme } from '../../semantic-colors.js';
 import { toCodePoints } from '../../utils/textUtils.js';
 import { useOverflowActions } from '../../contexts/OverflowContext.js';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 let enableDebugLog = false;
 const debugLogger = createDebugLogger('MAX_SIZED_BOX');
@@ -64,6 +64,14 @@ interface MaxSizedBoxProps {
     kind: 'soft' | 'hard';
     joiner: string;
   }>;
+  /**
+   * Whether hidden lines in this box count toward the global overflow state
+   * that drives the `Press ctrl-s to show more lines` hint. Set to `false`
+   * for truncation that ctrl+s does not lift (e.g. the `ui.shellOutputMaxLines`
+   * cap): the `... N lines hidden ...` marker still renders, but the box no
+   * longer advertises lines that ctrl+s cannot reveal (#10640).
+   */
+  registerOverflow?: boolean;
 }
 
 /**
@@ -112,6 +120,7 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   overflowDirection = 'top',
   additionalHiddenLinesCount = 0,
   sourceBoundaries,
+  registerOverflow = true,
 }) => {
   const id = useId();
   const { addOverflowingId, removeOverflowingId } = useOverflowActions() || {};
@@ -171,7 +180,7 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   const totalHiddenLines = hiddenLinesCount + additionalHiddenLinesCount;
 
   useEffect(() => {
-    if (totalHiddenLines > 0) {
+    if (registerOverflow && totalHiddenLines > 0) {
       addOverflowingId?.(id);
     } else {
       removeOverflowingId?.(id);
@@ -180,7 +189,13 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
     return () => {
       removeOverflowingId?.(id);
     };
-  }, [id, totalHiddenLines, addOverflowingId, removeOverflowingId]);
+  }, [
+    id,
+    registerOverflow,
+    totalHiddenLines,
+    addOverflowingId,
+    removeOverflowingId,
+  ]);
 
   const visibleStyledText =
     hiddenLinesCount > 0
@@ -668,6 +683,11 @@ function layoutInkElementAsStyledText(
               wrappingPartWidth += stringWidth(part);
               remainingWordAsCodePoints =
                 remainingWordAsCodePoints.slice(splitIndex);
+            } else if (wrappingPartWidth === 0) {
+              // This grapheme cannot fit even on an empty row.
+              addToWrappingPart('…', segment.props);
+              wrappingPartWidth = 1;
+              remainingWordAsCodePoints = remainingWordAsCodePoints.slice(1);
             }
 
             if (remainingWordAsCodePoints.length > 0) {

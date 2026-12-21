@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { aotBundleDir } from '../../utils/bundlePaths.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { GitWorktreeService } from '../../services/gitWorktreeService.js';
@@ -16,7 +17,10 @@ import {
 import {
   assembleSystemPrompt,
   getCoreSystemPrompt,
+  resolveMainSessionOutputStyle,
 } from '../../core/prompts.js';
+import type { OutputStyleDefinition } from '../../core/output-styles.js';
+import { resolveEffectiveOutputStyle } from '../../core/output-styles.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import { isNodeError } from '../../utils/errors.js';
 import { atomicWriteJSON } from '../../utils/atomicFileWrite.js';
@@ -49,6 +53,7 @@ import {
   isTerminalStatus,
   isSettledStatus,
   isSuccessStatus,
+  lastVisibleAnswer,
 } from '../runtime/agent-types.js';
 import {
   logArenaSessionStarted,
@@ -296,6 +301,12 @@ export class ArenaManager {
   async start(options: ArenaStartOptions): Promise<ArenaSessionResult> {
     // Validate options
     this.validateStartOptions(options);
+
+    if (this.config.getAgentExecutionBackend?.() === 'container') {
+      throw new Error(
+        'Container execution is required; team and Arena agents are unsupported.',
+      );
+    }
 
     // Use caller-provided terminal size if available
     if (options.cols && options.cols > 0) {
@@ -1012,6 +1023,23 @@ export class ArenaManager {
   }
 
   /**
+   * The output style an arena peer inherits from the main session.
+   *
+   * A peer is a headless agent whose whole job is to produce a diff, so it
+   * follows the main session's own rules — no style when a custom system
+   * prompt replaces the base one, and the headless drop — and additionally
+   * refuses a style that removes the software-engineering guidance the peers
+   * are judged on.
+   */
+  private resolvePeerOutputStyle(): OutputStyleDefinition | undefined {
+    const style = resolveEffectiveOutputStyle(
+      resolveMainSessionOutputStyle(this.config),
+      'headless',
+    );
+    return style?.keepCodingInstructions ? style : undefined;
+  }
+
+  /**
    * Build the spawn configuration for an agent subprocess.
    *
    * The agent is launched as a full interactive CLI instance, running in
@@ -1067,7 +1095,7 @@ export class ArenaManager {
     const spawnConfig: AgentSpawnConfig = {
       agentId,
       command: process.execPath, // Use the same Node.js binary
-      args: [path.resolve(process.argv[1]!), ...args], // Re-launch the CLI entry point (must be absolute path since cwd changes)
+      args: aotBundleDir() ? args : [path.resolve(process.argv[1]!), ...args],
       cwd: worktree.path,
       env,
       cols: this.terminalCols,
@@ -1089,7 +1117,9 @@ export class ArenaManager {
                 model.modelId,
                 undefined,
                 'headless',
-                this.config.getOutputStyle(),
+                this.resolvePeerOutputStyle(),
+                this.config.isTodoWriteEnabled(),
+                this.config.getCodeModeOnly(),
               ),
               contextFiles: this.config.getUserMemory(),
             }),
@@ -1674,19 +1704,9 @@ export class ArenaManager {
     transcript: ArenaTranscriptEntry[] | undefined,
   ): string | undefined {
     if (!transcript) return undefined;
-
-    for (let i = transcript.length - 1; i >= 0; i--) {
-      const message = transcript[i]!;
-      if (
-        message.role === 'assistant' &&
-        !message.thought &&
-        message.content.trim()
-      ) {
-        return message.content.trim();
-      }
-    }
-
-    return undefined;
+    // Shared with TeamManager's pre-attach recovery: the most recent
+    // non-empty, non-thought assistant message wins.
+    return lastVisibleAnswer(transcript);
   }
 
   private async addApproachSummaries(

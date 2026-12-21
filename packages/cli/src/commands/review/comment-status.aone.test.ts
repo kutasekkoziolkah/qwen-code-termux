@@ -24,9 +24,12 @@ const mocks = vi.hoisted(() => ({
   writeStdoutLine: vi.fn(),
 }));
 
-vi.mock('./lib/platform/aone-client.js', () => ({
-  ensureAoneAuthenticated: mocks.ensureAoneAuthenticated,
-}));
+vi.mock(
+  '@qwen-code/serve/support/commands/review/lib/platform/aone-client.js',
+  () => ({
+    ensureAoneAuthenticated: mocks.ensureAoneAuthenticated,
+  }),
+);
 
 vi.mock('./lib/platform/aone.js', async (importOriginal) => {
   const actual =
@@ -39,13 +42,24 @@ vi.mock('./lib/platform/aone.js', async (importOriginal) => {
   };
 });
 
-vi.mock('./lib/git.js', () => ({
+vi.mock('@qwen-code/serve/support/commands/review/lib/git.js', () => ({
   gitOpt: mocks.gitOpt,
 }));
 
-vi.mock('./lib/paths.js', () => ({
-  worktreePath: (n: string | number) => `/repo/.qwen/tmp/review-pr-${n}`,
-}));
+// PARTIAL, not a replacement: only `worktreePath` is being steered, and a
+// total mock silently deletes every other export — which broke this suite the
+// moment the handler's import graph reached `REVIEW_TMP_DIR` through the
+// worktree gate. `importOriginal` keeps the module's real surface behind the
+// one value the fixtures choose.
+vi.mock(
+  '@qwen-code/serve/support/commands/review/lib/paths.js',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('@qwen-code/serve/support/commands/review/lib/paths.js')
+    >()),
+    worktreePath: (n: string | number) => `/repo/.qwen/tmp/review-pr-${n}`,
+  }),
+);
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -61,7 +75,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-vi.mock('../../utils/stdioHelpers.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
   writeStdoutLine: mocks.writeStdoutLine,
 }));
 

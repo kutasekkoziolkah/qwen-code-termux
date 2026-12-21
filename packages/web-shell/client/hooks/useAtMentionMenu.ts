@@ -4,7 +4,6 @@ import type { RefObject, ReactNode } from 'react';
 import type { StateEffect } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type {
-  WebShellAtItem,
   WebShellAtProvider,
   WebShellAtProviderTab,
   WebShellBuiltinAtProviderId,
@@ -12,6 +11,57 @@ import type {
   WebShellComposerTag,
 } from '../customization';
 import { useI18n } from '../i18n';
+import {
+  BUILTIN_PROVIDER_IDS,
+  EXTENSIONS_PROVIDER_ID,
+  FILE_PROVIDER_ID,
+  FILE_ROOT_ITEM_LIMIT,
+  ITEM_LIMIT,
+  MCP_RESOURCES_PROVIDER_ID,
+  SAFE_DISPLAY_FALLBACK,
+  SESSION_PROVIDER_ID,
+  SESSION_REFERENCE_PREFIX,
+  createBuiltinProviderCache,
+  createComposerTagForItem,
+  createExtensionProvider,
+  createFileProvider,
+  createMcpResourcesProvider,
+  createSessionProvider,
+  escapeAtReferenceText,
+  fileSearchGlobPattern,
+  getCached,
+  matchesQuery,
+  normalizeDirectoryPath,
+  safeDisplayText,
+  sanitizeAtMentionItem,
+  sanitizeDisplayText,
+  sanitizeInsertText,
+  splitFileQuery,
+  unescapeAtReferenceText,
+} from './useAtMentionSources';
+import type {
+  AtMentionItem,
+  AtMentionWorkspaceActions,
+  BuiltinProviderCache,
+  McpStatus,
+} from './useAtMentionSources';
+import {
+  canInsertShellPath,
+  shellDirectoryInsertText,
+  shellPathInsertText,
+  type ShellKind,
+} from './shell-path-escape';
+
+export {
+  FILE_PROVIDER_ID,
+  MCP_RESOURCES_PROVIDER_ID,
+  fileReferenceInsertText,
+  sanitizeDisplayText,
+} from './useAtMentionSources';
+export type {
+  AtMentionItem,
+  AtMentionWorkspaceActions,
+} from './useAtMentionSources';
 
 export interface AtMentionProviderView {
   id: string;
@@ -22,13 +72,6 @@ export interface AtMentionProviderView {
   tabs?: readonly WebShellAtProviderTab[];
   selectedTabId?: string;
   renderItem?: WebShellAtProvider['renderItem'];
-}
-
-export interface AtMentionItem extends WebShellAtItem {
-  kind?: 'insert' | 'directory' | 'mcp-server' | 'upload';
-  fileKind?: DirectoryEntry['kind'];
-  targetPath?: string;
-  serverName?: string;
 }
 
 export interface AtMentionMenuState {
@@ -51,121 +94,32 @@ export interface AtMentionMenuState {
   selectedTabId?: string;
 }
 
-type GlobWorkspaceFn = (
-  pattern: string,
-  opts?: { maxResults?: number; signal?: AbortSignal },
-) => Promise<{ matches: string[] }>;
-
-interface ExtensionEntry {
-  name: string;
-  displayName?: string;
-  description?: string;
-  isActive: boolean;
-}
-
-type LoadExtensionsStatusFn = () => Promise<{
-  extensions: ExtensionEntry[];
-}>;
-
-interface DirectoryEntry {
-  name: string;
-  kind: 'file' | 'directory' | 'symlink' | 'other';
-  ignored: boolean;
-}
-
-type ListDirectoryFn = (
-  dirPath: string,
-  options?: { signal?: AbortSignal },
-) => Promise<{
-  kind: 'list';
-  path: string;
-  entries: DirectoryEntry[];
-  truncated: boolean;
-}>;
-
-interface McpServerEntry {
-  kind: 'mcp_server';
-  name: string;
-  disabled: boolean;
-  mcpStatus?: string;
-  resourceCount?: number;
-  description?: string;
-}
-
-type LoadMcpStatusFn = () => Promise<{
-  servers: McpServerEntry[];
-}>;
-
-type LoadMcpResourcesFn = (
-  serverName: string,
-  options?: { signal?: AbortSignal },
-) => Promise<{
-  resources: Array<{
-    uri: string;
-    name?: string;
-    title?: string;
-    description?: string;
-    mimeType?: string;
-    size?: number;
-  }>;
-}>;
-
-type DirectoryListing = Awaited<ReturnType<ListDirectoryFn>>;
-type GlobWorkspaceResult = Awaited<ReturnType<GlobWorkspaceFn>>;
-type ExtensionsStatus = Awaited<ReturnType<LoadExtensionsStatusFn>>;
-type McpStatus = Awaited<ReturnType<LoadMcpStatusFn>>;
-type McpResources = Awaited<ReturnType<LoadMcpResourcesFn>>;
-
-interface BuiltinProviderCache {
-  directories: Map<string, Promise<DirectoryListing>>;
-  globResults: Map<string, Promise<GlobWorkspaceResult>>;
-  extensionsStatus?: Promise<ExtensionsStatus>;
-  mcpStatus?: Promise<McpStatus>;
-  mcpResources: Map<string, Promise<McpResources>>;
-}
-
-function createBuiltinProviderCache(): BuiltinProviderCache {
-  return {
-    directories: new Map(),
-    globResults: new Map(),
-    mcpResources: new Map(),
-  };
-}
-
-function getCached<K, V>(
-  cache: Map<K, Promise<V>>,
-  key: K,
-  load: () => Promise<V>,
-) {
-  let promise = cache.get(key);
-  if (!promise) {
-    promise = load().catch((error) => {
-      cache.delete(key);
-      throw error;
-    });
-    cache.set(key, promise);
-  }
-  return promise;
-}
-
 interface LoadMcpResourceOptions {
   validateServer?: boolean;
 }
 
-export interface AtMentionWorkspaceActions {
-  globWorkspace?: GlobWorkspaceFn;
-  loadExtensionsStatus?: LoadExtensionsStatusFn;
-  listDirectory?: ListDirectoryFn;
-  loadMcpStatus?: LoadMcpStatusFn;
-  loadMcpResources?: LoadMcpResourcesFn;
+export interface AtMentionEditor {
+  getText: () => string;
+  getRevision: () => object | number;
+  isCurrent: () => boolean;
+  replace: (change: {
+    from: number;
+    to?: number;
+    insert: string;
+    tag?: WebShellComposerTag;
+    focus?: boolean;
+  }) => void;
 }
 
 export interface UseAtMentionMenuOptions {
   viewRef: RefObject<EditorView | null>;
+  getTouchEditor?: () => AtMentionEditor | null;
   disabledRef: RefObject<boolean>;
   shellModeRef: RefObject<boolean>;
+  shellKind?: ShellKind;
   workspaceActionsRef: RefObject<AtMentionWorkspaceActions | undefined>;
   workspaceKey?: string;
+  workspaceClient?: object;
   builtinProviders?: WebShellBuiltinAtProvidersConfig;
   providers?: readonly WebShellAtProvider[];
   createInlineTagEffect?: (range: {
@@ -186,24 +140,6 @@ export interface UseAtMentionMenuOptions {
 const AT_PATTERN = /@((?:[\p{L}\p{N}_./:-]|\\.)*)$/u;
 const EMPTY_PROVIDERS: readonly WebShellAtProvider[] = [];
 const SEARCH_DEBOUNCE_MS = 150;
-const ITEM_LIMIT = 50;
-// The empty-query file root view prefixes the current-directory item and,
-// when upload is available, the upload item ahead of the file entries.
-const FILE_ROOT_ITEM_LIMIT = ITEM_LIMIT + 2;
-export const FILE_PROVIDER_ID = 'files';
-const EXTENSIONS_PROVIDER_ID = 'extensions';
-export const MCP_RESOURCES_PROVIDER_ID = 'mcp-resources';
-const BUILTIN_PROVIDER_IDS: readonly WebShellBuiltinAtProviderId[] = [
-  FILE_PROVIDER_ID,
-  EXTENSIONS_PROVIDER_ID,
-  MCP_RESOURCES_PROVIDER_ID,
-];
-const ESC = String.fromCharCode(27);
-const ANSI_RE = new RegExp(`${ESC}(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])`, 'g');
-// Strip zero-width and BiDi controls so provider text cannot spoof paths/URIs.
-const BIDI_CONTROL_RE = /[\u200B\u200E\u200F\u061C\u2066-\u2069\u202A-\u202E]/g;
-const SAFE_DISPLAY_FALLBACK = '[invalid]';
-const AT_REFERENCE_UNSAFE_CHARS = /[^\p{L}\p{N}_./-]/gu;
 
 function shallowEqualMenuState(
   current: AtMentionMenuState | null,
@@ -250,13 +186,17 @@ function equalProviderViews(
   );
 }
 
-function isBuiltinProviderId(providerId: string): boolean {
+function isBuiltinProviderId(
+  providerId: string,
+  sessionProviderEnabled: boolean,
+): boolean {
+  if (providerId === SESSION_PROVIDER_ID) return sessionProviderEnabled;
   return BUILTIN_PROVIDER_IDS.includes(
     providerId as WebShellBuiltinAtProviderId,
   );
 }
 
-function isBuiltinProviderEnabled(
+export function isBuiltinProviderEnabled(
   providerId: WebShellBuiltinAtProviderId,
   config: WebShellBuiltinAtProvidersConfig | undefined,
 ): boolean {
@@ -279,8 +219,10 @@ function isBuiltinProviderEnabled(
 
 function getRegisteredCustomProviders(
   customProviders: readonly WebShellAtProvider[],
+  sessionProviderEnabled: boolean,
 ): WebShellAtProvider[] {
   const registeredIds = new Set<string>(BUILTIN_PROVIDER_IDS);
+  if (sessionProviderEnabled) registeredIds.add(SESSION_PROVIDER_ID);
   const accepted: WebShellAtProvider[] = [];
   for (const provider of customProviders) {
     if (registeredIds.has(provider.id)) {
@@ -301,71 +243,15 @@ function getProviderTextValue(provider: WebShellAtProvider): string {
       ? undefined
       : sanitizeDisplayText(provider.textValue)) ??
     (typeof provider.label === 'string'
-      ? (sanitizeDisplayText(provider.label) ?? undefined)
+      ? sanitizeDisplayText(provider.label)
       : undefined) ??
     safeDisplayText(provider.id) ??
     SAFE_DISPLAY_FALLBACK
   );
 }
 
-function joinWorkspacePath(dirPath: string, name: string): string {
-  if (dirPath === '.' || dirPath === '') return name;
-  return `${dirPath.replace(/\/+$/, '')}/${name}`;
-}
-
-function normalizeDirectoryPath(path: string): string {
-  const segments: string[] = [];
-  for (const segment of path.split('/')) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') {
-      segments.pop();
-      continue;
-    }
-    segments.push(segment);
-  }
-  return segments.length > 0 ? segments.join('/') : '.';
-}
-
-function escapeGlobQuery(query: string): string {
-  return Array.from(query, (char) => {
-    if (/[a-z]/i.test(char)) {
-      return `[${char.toLowerCase()}${char.toUpperCase()}]`;
-    }
-    return /[\\*?[{\]}()!@+|]/.test(char) ? `\\${char}` : char;
-  }).join('');
-}
-
-function fileSearchGlobPattern(query: string): string {
-  const normalizedQuery = unescapeAtReferenceText(query).replace(/^\.\//, '');
-  return normalizedQuery ? `**/*${escapeGlobQuery(normalizedQuery)}*` : '**/*';
-}
-
-function matchesQuery(query: string, ...values: Array<string | undefined>) {
-  const lowerQuery = query.toLowerCase();
-  return values.some((value) => value?.toLowerCase().includes(lowerQuery));
-}
-
-function directoryInsertText(path: string): string {
-  const normalized = normalizeDirectoryPath(path);
-  const safePath = sanitizeInsertText(normalized);
-  return normalized === '.' ? '@./ ' : `@${escapeAtReferenceText(safePath)}/ `;
-}
-
 function buildMcpResourceRef(serverName: string, uri: string): string {
   return `${serverName}:${uri}`;
-}
-
-function escapeAtReferenceText(ref: string): string {
-  return ref.replace(AT_REFERENCE_UNSAFE_CHARS, '\\$&');
-}
-
-function unescapeAtReferenceText(ref: string): string {
-  return ref.replace(/\\(.)/g, '$1');
-}
-
-function isSafeTextChar(char: string): boolean {
-  const code = char.charCodeAt(0);
-  return code > 0x1f && code !== 0x7f && (code < 0x80 || code > 0x9f);
 }
 
 function mcpResourceInsertText(serverName: string, uri: string): string {
@@ -381,12 +267,19 @@ function splitInsertedReferenceQuery(
   query: string,
   lastSelectedProviderId: string | null,
   lastSelectedMcpServerName: string | null,
+  sessionProviderEnabled: boolean,
 ): {
   providerId: string;
   serverName?: string;
   itemQuery: string;
   validateServer?: boolean;
 } | null {
+  if (sessionProviderEnabled && query.startsWith(SESSION_REFERENCE_PREFIX)) {
+    return {
+      providerId: SESSION_PROVIDER_ID,
+      itemQuery: query.slice(SESSION_REFERENCE_PREFIX.length),
+    };
+  }
   const unescapedQuery = unescapeAtReferenceText(query);
   if (
     lastSelectedProviderId === MCP_RESOURCES_PROVIDER_ID &&
@@ -418,8 +311,16 @@ function splitInsertedReferenceQuery(
 function getProviderQueryFromMention(
   providerId: string,
   parsedQuery: string,
+  sessionProviderEnabled: boolean,
   mcpServerName?: string,
 ): string {
+  if (
+    sessionProviderEnabled &&
+    providerId === SESSION_PROVIDER_ID &&
+    parsedQuery.startsWith(SESSION_REFERENCE_PREFIX)
+  ) {
+    return parsedQuery.slice(SESSION_REFERENCE_PREFIX.length);
+  }
   if (providerId === EXTENSIONS_PROVIDER_ID && parsedQuery.startsWith('ext:')) {
     return parsedQuery.slice('ext:'.length);
   }
@@ -438,7 +339,7 @@ function getProviderQueryFromMention(
     return unescapedQuery.slice(mcpServerName.length + 1);
   }
   if (
-    !isBuiltinProviderId(providerId) &&
+    !isBuiltinProviderId(providerId, sessionProviderEnabled) &&
     parsedQuery.startsWith(`${providerId}:`)
   ) {
     return parsedQuery.slice(providerId.length + 1);
@@ -474,442 +375,33 @@ function parentDirectoryPath(path: string): string {
   return slashIndex < 0 ? '.' : normalized.slice(0, slashIndex);
 }
 
-function splitFileQuery(query: string, fallbackDir: string) {
-  const normalizedQuery = unescapeAtReferenceText(query)
-    .replace(/^\.\/+/, '')
-    .replace(/\/+/g, '/');
-  const slashIndex = normalizedQuery.lastIndexOf('/');
-  if (slashIndex < 0) {
-    return {
-      dirPath: normalizeDirectoryPath(fallbackDir),
-      entryQuery: normalizedQuery,
-    };
-  }
-  const dirQuery = normalizedQuery.slice(0, slashIndex);
-  const fallback = normalizeDirectoryPath(fallbackDir);
-  const dirPath =
-    fallback === '.' ? dirQuery : joinWorkspacePath(fallback, dirQuery);
-  return {
-    dirPath: normalizeDirectoryPath(dirPath),
-    entryQuery: normalizedQuery.slice(slashIndex + 1),
-  };
-}
-
-function parseAtMention(view: EditorView | null) {
-  if (!view) return null;
-  const selection = view.state.selection.main;
-  if (!selection.empty) return null;
-  const line = view.state.doc.lineAt(selection.head);
-  const textBefore = line.text.slice(0, selection.head - line.from);
+function parseAtMention(textBefore: string, lineFrom: number) {
   const match = textBefore.match(AT_PATTERN);
   if (!match) return null;
-  const from = selection.head - match[0].length;
-  if (from > line.from) {
-    const previous = view.state.doc.sliceString(from - 1, from);
-    if (!/[\s([{'"]/.test(previous)) {
-      return null;
-    }
+  const from = textBefore.length - match[0].length;
+  if (from > 0 && !/[\s([{'"]/.test(textBefore.charAt(from - 1))) {
+    return null;
   }
   return {
-    from,
-    to: selection.head,
+    from: lineFrom + from,
+    to: lineFrom + textBefore.length,
     query: match[1] ?? '',
   };
 }
 
-export function sanitizeDisplayText(raw: string): string | undefined {
-  const stripped = raw
-    .replace(ANSI_RE, '')
-    .replace(BIDI_CONTROL_RE, '')
-    .split('')
-    .filter(isSafeTextChar)
-    .join('')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return stripped.length > 0 ? stripped : undefined;
-}
-
-function sanitizeInsertText(raw: string): string {
-  const stripped = raw
-    .replace(ANSI_RE, '')
-    .replace(BIDI_CONTROL_RE, '')
-    .split('')
-    .filter(isSafeTextChar)
-    .join('');
-  return stripped.length > 0 ? stripped : SAFE_DISPLAY_FALLBACK;
-}
-
-/**
- * Build the composer insert text for a workspace file reference, e.g.
- * `@path/to/file `. Shared by the @ file provider and the file-upload flow so
- * both escape identically (filenames with spaces / non-ASCII / `%` are common).
- */
-export function fileReferenceInsertText(filePath: string): string {
-  return `@${escapeAtReferenceText(sanitizeInsertText(filePath))} `;
-}
-
-function safeDisplayText(raw: string | undefined): string {
-  if (raw === undefined) return SAFE_DISPLAY_FALLBACK;
-  return sanitizeDisplayText(raw) ?? SAFE_DISPLAY_FALLBACK;
-}
-
-function sanitizeOptionalInsertText(
-  raw: string | undefined,
-): string | undefined {
-  if (raw === undefined) return undefined;
-  return sanitizeInsertText(raw).trim();
-}
-
-function sanitizeComposerTag(
-  tag: WebShellComposerTag | undefined,
-): WebShellComposerTag | undefined {
-  if (!tag) return undefined;
-  const kind =
-    tag.kind === undefined ? undefined : sanitizeDisplayText(tag.kind);
-  return {
-    id: sanitizeDisplayText(tag.id) ?? SAFE_DISPLAY_FALLBACK,
-    label: tag.label === undefined ? undefined : sanitizeDisplayText(tag.label),
-    value: tag.value === undefined ? undefined : sanitizeDisplayText(tag.value),
-    removable: tag.removable,
-    kind,
-    icon: tag.icon,
-    metadata: tag.metadata,
-    serialized: sanitizeOptionalInsertText(tag.serialized),
-  };
-}
-
-function sanitizeAtMentionItem(
-  item: AtMentionItem,
-  options?: { customProvider?: boolean },
-): AtMentionItem {
-  const sanitized = {
-    ...item,
-    label: sanitizeDisplayText(item.label) ?? safeDisplayText(item.id),
-    description:
-      item.description === undefined
-        ? undefined
-        : sanitizeDisplayText(item.description),
-    subtitle:
-      item.subtitle === undefined
-        ? undefined
-        : sanitizeDisplayText(item.subtitle),
-    detail:
-      item.detail === undefined ? undefined : sanitizeDisplayText(item.detail),
-    icon: item.icon,
-    iconTooltip:
-      item.iconTooltip === undefined
-        ? undefined
-        : sanitizeDisplayText(item.iconTooltip),
-    insertText:
-      item.insertText === undefined
-        ? undefined
-        : sanitizeInsertText(item.insertText),
-    composerTag: sanitizeComposerTag(item.composerTag),
-  };
-  if (!options?.customProvider) {
-    return sanitized;
+function getShellItemPath(item: AtMentionItem): string | null {
+  if (item.kind === 'upload') return null;
+  if (item.targetPath) {
+    return sanitizeInsertText(item.targetPath);
   }
-  const safe = { ...sanitized };
-  delete safe.targetPath;
-  delete safe.serverName;
-  return {
-    ...safe,
-    kind: 'insert',
-  };
-}
-
-function createComposerTagForItem(
-  providerId: string | undefined,
-  item: AtMentionItem,
-  insert: string,
-): WebShellComposerTag | null {
-  const serialized = insert.trim();
-  if (!serialized) return null;
-  if (item.composerTag) {
-    return {
-      ...item.composerTag,
-      serialized: item.composerTag.serialized?.trim() || serialized,
-    };
-  }
-  if (providerId === EXTENSIONS_PROVIDER_ID) {
-    return {
-      id: `extension:${serialized}`,
-      kind: 'extension',
-      value: item.label,
-      serialized,
-    };
-  }
-  if (providerId === MCP_RESOURCES_PROVIDER_ID) {
-    return {
-      id: `mcp:${serialized}`,
-      kind: 'mcp',
-      value: item.label,
-      serialized,
-    };
-  }
-  if (providerId === FILE_PROVIDER_ID) {
-    return {
-      id: `file:${serialized}`,
-      kind: 'file',
-      value: item.description ?? item.label,
-      ...(item.fileKind ? { metadata: { fileKind: item.fileKind } } : {}),
-      serialized,
-    };
-  }
-  return null;
-}
-
-function createFileProvider(
-  getActions: () => AtMentionWorkspaceActions | undefined,
-  getCurrentDir: () => string,
-  getCache: () => BuiltinProviderCache,
-  label: string,
-  description: string,
-  getUploadItem: () => AtMentionItem | null,
-): WebShellAtProvider {
-  return {
-    id: FILE_PROVIDER_ID,
-    label,
-    description,
-    order: 1,
-    async search({ query, signal }) {
-      const actions = getActions();
-      const currentDir = normalizeDirectoryPath(getCurrentDir());
-      const listDirectory = actions?.listDirectory;
-      if (listDirectory && (!query || !actions?.globWorkspace)) {
-        try {
-          const { dirPath, entryQuery } = splitFileQuery(query, currentDir);
-          const lowerQuery = entryQuery.toLowerCase();
-          const listing = await getCached(getCache().directories, dirPath, () =>
-            listDirectory(dirPath, { signal }),
-          );
-          if (signal.aborted) return [];
-          const entries = listing.entries
-            .filter((entry) => !entry.ignored)
-            .filter((entry) => entry.name.toLowerCase().includes(lowerQuery))
-            .sort((a, b) => {
-              if (a.kind === 'directory' && b.kind !== 'directory') return -1;
-              if (a.kind !== 'directory' && b.kind === 'directory') return 1;
-              return a.name.localeCompare(b.name);
-            });
-          const currentDirectoryItem: AtMentionItem = {
-            id: `current:${dirPath}`,
-            label: directoryInsertText(dirPath).trim(),
-            description: sanitizeDisplayText(dirPath),
-            insertText: directoryInsertText(dirPath),
-            kind: 'insert',
-            fileKind: 'directory',
-          };
-          // The upload item only shows with an empty entry query (like the
-          // current-directory item) so it never pollutes filtered results.
-          const uploadItem = entryQuery ? null : getUploadItem();
-          return [
-            ...(uploadItem ? [uploadItem] : []),
-            ...(entryQuery ? [] : [currentDirectoryItem]),
-            ...entries.slice(0, ITEM_LIMIT).map((entry): AtMentionItem => {
-              const path = joinWorkspacePath(dirPath, entry.name);
-              const safeName = safeDisplayText(entry.name);
-              const safePath = sanitizeDisplayText(path);
-              if (entry.kind === 'directory') {
-                return {
-                  id: `dir:${path}`,
-                  label: `${safeName}/`,
-                  description: safePath,
-                  kind: 'directory',
-                  targetPath: path,
-                };
-              }
-              return {
-                id: `file:${path}`,
-                label: safeName,
-                description: safePath,
-                insertText: fileReferenceInsertText(path),
-                kind: 'insert',
-                fileKind: entry.kind,
-              };
-            }),
-          ].slice(0, entryQuery ? ITEM_LIMIT : FILE_ROOT_ITEM_LIMIT);
-        } catch (error) {
-          if (!signal.aborted) {
-            console.warn('Failed to load @ file suggestions', error);
-          }
-          return [];
-        }
-      }
-      const globWorkspace = actions?.globWorkspace;
-      if (!globWorkspace) {
-        console.warn(
-          '[@mention] file provider unavailable: workspace actions are not configured',
-        );
-        return [];
-      }
-      try {
-        const pattern = fileSearchGlobPattern(query);
-        const result = await getCached(getCache().globResults, pattern, () =>
-          globWorkspace(pattern, { maxResults: ITEM_LIMIT, signal }),
-        );
-        if (signal.aborted) return [];
-        return result.matches
-          .filter((file) => file !== '.')
-          .map((file) => ({
-            id: file,
-            label: safeDisplayText(file),
-            insertText: fileReferenceInsertText(file),
-            kind: 'insert',
-            fileKind: 'file',
-          }));
-      } catch (error) {
-        if (!signal.aborted) {
-          console.warn('Failed to load @ file suggestions', error);
-        }
-        return [];
-      }
-    },
-  };
-}
-
-function createExtensionProvider(
-  getActions: () => AtMentionWorkspaceActions | undefined,
-  getCache: () => BuiltinProviderCache,
-  label: string,
-  description: string,
-): WebShellAtProvider {
-  return {
-    id: EXTENSIONS_PROVIDER_ID,
-    label,
-    description,
-    order: 2,
-    async search({ query, signal }) {
-      const loadExtensionsStatus = getActions()?.loadExtensionsStatus;
-      if (!loadExtensionsStatus) return [];
-      try {
-        const cache = getCache();
-        cache.extensionsStatus ??= loadExtensionsStatus().catch((error) => {
-          cache.extensionsStatus = undefined;
-          throw error;
-        });
-        const status = await cache.extensionsStatus;
-        if (signal.aborted) return [];
-        const lowerQuery = query.toLowerCase();
-        return status.extensions
-          .filter((ext) => ext.isActive)
-          .map((ext) => {
-            const label = safeDisplayText(ext.name);
-            const insertName = escapeAtReferenceText(
-              sanitizeInsertText(ext.name),
-            );
-            const serialized = `@ext:${insertName}`;
-            const displayName = sanitizeDisplayText(ext.displayName ?? '');
-            const description = sanitizeDisplayText(ext.description ?? '');
-            return {
-              id: ext.name,
-              label,
-              description:
-                displayName && displayName !== label
-                  ? displayName
-                  : description,
-              detail:
-                displayName && description
-                  ? `${displayName} - ${description}`
-                  : (displayName ?? description),
-              composerTag: {
-                id: `extension:${serialized}`,
-                kind: 'extension',
-                value: displayName || label,
-                serialized,
-              },
-              insertText: `${serialized} `,
-            };
-          })
-          .filter((ext) => {
-            return matchesQuery(lowerQuery, ext.label, ext.description);
-          })
-          .sort((a, b) => {
-            const aLabel = a.label.toLowerCase();
-            const bLabel = b.label.toLowerCase();
-            const aPrefix = aLabel.startsWith(lowerQuery) ? 0 : 1;
-            const bPrefix = bLabel.startsWith(lowerQuery) ? 0 : 1;
-            if (aPrefix !== bPrefix) return aPrefix - bPrefix;
-            return aLabel.localeCompare(bLabel);
-          })
-          .slice(0, ITEM_LIMIT);
-      } catch (error) {
-        if (!signal.aborted) {
-          console.warn('Failed to load @ extension suggestions', error);
-        }
-        return [];
-      }
-    },
-  };
-}
-
-function createMcpResourcesProvider(
-  getActions: () => AtMentionWorkspaceActions | undefined,
-  getCache: () => BuiltinProviderCache,
-  label: string,
-  description: string,
-  formatResourceCount: (count: number) => string,
-): WebShellAtProvider {
-  return {
-    id: MCP_RESOURCES_PROVIDER_ID,
-    label,
-    description,
-    order: 3,
-    async search({ query, signal }) {
-      const loadMcpStatus = getActions()?.loadMcpStatus;
-      if (!loadMcpStatus) return [];
-      try {
-        const cache = getCache();
-        cache.mcpStatus ??= loadMcpStatus().catch((error) => {
-          cache.mcpStatus = undefined;
-          throw error;
-        });
-        const status = await cache.mcpStatus;
-        if (signal.aborted) return [];
-        const lowerQuery = query.toLowerCase();
-        return status.servers
-          .filter((server) => !server.disabled)
-          .map((server): AtMentionItem => {
-            const safeName = sanitizeInsertText(server.name);
-            const count =
-              server.resourceCount === undefined
-                ? undefined
-                : formatResourceCount(server.resourceCount);
-            if (server.resourceCount === 0) {
-              return {
-                id: `mcp-server-ref:${server.name}`,
-                label: safeDisplayText(server.name),
-                description: sanitizeDisplayText(server.description ?? ''),
-                detail: sanitizeDisplayText(server.description ?? ''),
-                insertText: `@mcp:${escapeAtReferenceText(safeName)} `,
-                kind: 'insert',
-              };
-            }
-            return {
-              id: `mcp-server:${server.name}`,
-              label: safeDisplayText(server.name),
-              description:
-                count === undefined
-                  ? sanitizeDisplayText(server.description ?? '')
-                  : count,
-              detail: sanitizeDisplayText(server.description ?? ''),
-              kind: 'mcp-server',
-              serverName: server.name,
-            };
-          })
-          .filter((server) => {
-            return matchesQuery(lowerQuery, server.label, server.description);
-          })
-          .sort((a, b) => a.label.localeCompare(b.label))
-          .slice(0, ITEM_LIMIT);
-      } catch (error) {
-        if (!signal.aborted) {
-          console.warn('Failed to load @ MCP resource suggestions', error);
-        }
-        return [];
-      }
-    },
-  };
+  const insertText = item.insertText;
+  if (!insertText?.startsWith('@')) return null;
+  let body = insertText.slice(1);
+  // fileReferenceInsertText/directoryInsertText append exactly one separator
+  // space; strip only that separator so leading/trailing path spaces survive.
+  if (body.endsWith(' ')) body = body.slice(0, -1);
+  if (!body) return null;
+  return sanitizeInsertText(unescapeAtReferenceText(body));
 }
 
 function nextSelectionIndex(
@@ -924,10 +416,13 @@ function nextSelectionIndex(
 
 export function useAtMentionMenu({
   viewRef,
+  getTouchEditor,
   disabledRef,
   shellModeRef,
+  shellKind,
   workspaceActionsRef,
   workspaceKey,
+  workspaceClient,
   builtinProviders,
   providers = EMPTY_PROVIDERS,
   createInlineTagEffect,
@@ -946,7 +441,13 @@ export function useAtMentionMenu({
   const lastSelectedProviderIdRef = useRef<string | null>(null);
   const lastSelectedMcpServerNameRef = useRef<string | null>(null);
   const preserveProviderSelectionRef = useRef(false);
+  const shellKindRef = useRef(shellKind);
+  shellKindRef.current = shellKind;
 
+  const sessionProviderEnabled =
+    Boolean(workspaceActionsRef.current?.listSessionReferences) &&
+    isBuiltinProviderEnabled(SESSION_PROVIDER_ID, builtinProviders);
+  const currentSessionId = workspaceActionsRef.current?.currentSessionId;
   const allProviders = useMemo(() => {
     const builtinAtProviders = [
       createFileProvider(
@@ -979,6 +480,16 @@ export function useAtMentionMenu({
         t('at.category.mcpResources.description'),
         (count) => t('mcp.resourceCount', { count }),
       ),
+      ...(sessionProviderEnabled
+        ? [
+            createSessionProvider(
+              () => workspaceActionsRef.current,
+              () => builtinCacheRef.current,
+              t('at.category.sessions'),
+              t('at.category.sessions.description'),
+            ),
+          ]
+        : []),
     ].filter((provider) =>
       isBuiltinProviderEnabled(
         provider.id as WebShellBuiltinAtProviderId,
@@ -987,9 +498,16 @@ export function useAtMentionMenu({
     );
     return [
       ...builtinAtProviders,
-      ...getRegisteredCustomProviders(providers),
+      ...getRegisteredCustomProviders(providers, sessionProviderEnabled),
     ].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  }, [builtinProviders, providers, t, workspaceActionsRef, onUploadRequest]);
+  }, [
+    builtinProviders,
+    providers,
+    t,
+    workspaceActionsRef,
+    onUploadRequest,
+    sessionProviderEnabled,
+  ]);
   const allProvidersRef = useRef(allProviders);
   allProvidersRef.current = allProviders;
 
@@ -1037,7 +555,7 @@ export function useAtMentionMenu({
     builtinCacheRef.current = createBuiltinProviderCache();
     stateRef.current = null;
     setState(null);
-  }, [workspaceKey]);
+  }, [workspaceKey, workspaceClient, currentSessionId, sessionProviderEnabled]);
 
   const clearPendingLoad = useCallback(() => {
     abortRef.current?.abort();
@@ -1131,7 +649,10 @@ export function useAtMentionMenu({
       ) {
         return [];
       }
-      if (current.query !== query && !isBuiltinProviderId(providerId)) {
+      if (
+        current.query !== query &&
+        !isBuiltinProviderId(providerId, sessionProviderEnabled)
+      ) {
         return [];
       }
       if (
@@ -1143,7 +664,7 @@ export function useAtMentionMenu({
       }
       return current.items;
     },
-    [],
+    [sessionProviderEnabled],
   );
 
   const hasCachedProviderData = useCallback(
@@ -1168,6 +689,9 @@ export function useAtMentionMenu({
       }
       if (providerId === EXTENSIONS_PROVIDER_ID) {
         return cache.extensionsStatus !== undefined;
+      }
+      if (providerId === SESSION_PROVIDER_ID) {
+        return cache.sessionReferences !== undefined;
       }
       if (providerId === MCP_RESOURCES_PROVIDER_ID) {
         return cache.mcpStatus !== undefined;
@@ -1228,11 +752,20 @@ export function useAtMentionMenu({
               providerId === FILE_PROVIDER_ID
                 ? FILE_ROOT_ITEM_LIMIT
                 : ITEM_LIMIT;
+            const visibleItems =
+              shellModeRef.current && providerId === FILE_PROVIDER_ID
+                ? items.filter(
+                    (item) => (item as AtMentionItem).kind !== 'upload',
+                  )
+                : items;
             return {
               ...prev,
-              items: items.slice(0, maxItems).map((item) =>
+              items: visibleItems.slice(0, maxItems).map((item) =>
                 sanitizeAtMentionItem(item, {
-                  customProvider: !isBuiltinProviderId(providerId),
+                  customProvider: !isBuiltinProviderId(
+                    providerId,
+                    sessionProviderEnabled,
+                  ),
                 }),
               ),
               selectedIndex: 0,
@@ -1259,7 +792,7 @@ export function useAtMentionMenu({
           });
         });
     },
-    [getPreviousProviderItems, setMenu],
+    [getPreviousProviderItems, sessionProviderEnabled, setMenu, shellModeRef],
   );
 
   const scheduleLoadItems = useCallback(
@@ -1354,6 +887,7 @@ export function useAtMentionMenu({
             builtinCacheRef.current.mcpResources,
             serverName,
             () => loadMcpResources(serverName, { signal: abort.signal }),
+            abort.signal,
           );
         })
         .then((status) => {
@@ -1454,18 +988,30 @@ export function useAtMentionMenu({
     [loadMcpResourceItems, setMenu],
   );
 
-  const refreshForView = useCallback(
-    (view: EditorView | null) => {
-      if (disabledRef.current || shellModeRef.current) {
+  const refresh = useCallback(
+    (parsed: ReturnType<typeof parseAtMention>) => {
+      if (!parsed || disabledRef.current) {
         close();
         return false;
       }
-      const parsed = parseAtMention(view);
-      if (!parsed) {
+      const shellMode = shellModeRef.current === true;
+      const activeProviderViews = shellMode
+        ? providerViewsRef.current.filter(
+            (provider) => provider.id === FILE_PROVIDER_ID,
+          )
+        : providerViewsRef.current;
+      if (
+        shellMode &&
+        (shellKindRef.current === undefined || activeProviderViews.length === 0)
+      ) {
         close();
         return false;
       }
       const current = stateRef.current;
+      const typedSessionReference =
+        !shellMode &&
+        sessionProviderEnabled &&
+        parsed.query.startsWith(SESSION_REFERENCE_PREFIX);
       const keepItemsLevel =
         current?.level === 'items' &&
         current.from === parsed.from &&
@@ -1473,7 +1019,10 @@ export function useAtMentionMenu({
           (current.inputMode === 'search' && parsed.to >= current.to) ||
           (current.inputMode === 'context' && parsed.to >= current.to)) &&
         current.selectedProviderId !== undefined &&
-        providerViewsRef.current.some(
+        (!typedSessionReference ||
+          current.inputMode === 'search' ||
+          current.selectedProviderId === SESSION_PROVIDER_ID) &&
+        activeProviderViews.some(
           (provider) => provider.id === current.selectedProviderId,
         );
       if (keepItemsLevel) {
@@ -1484,6 +1033,7 @@ export function useAtMentionMenu({
             ? getProviderQueryFromMention(
                 providerId,
                 parsed.query,
+                sessionProviderEnabled,
                 current.mcpServerName,
               )
             : current.query;
@@ -1494,7 +1044,7 @@ export function useAtMentionMenu({
             to: parsed.to,
             query,
             selectedIndex: 0,
-            providers: providerViewsRef.current,
+            providers: activeProviderViews,
           };
           if (
             providerId === MCP_RESOURCES_PROVIDER_ID &&
@@ -1517,16 +1067,15 @@ export function useAtMentionMenu({
           from: parsed.from,
           to: parsed.to,
           query,
-          providers: providerViewsRef.current,
+          providers: activeProviderViews,
         });
         return true;
       }
-      const filteredProviders = providerViewsRef.current
+      const filteredProviders = activeProviderViews
         .filter((provider) => {
-          return matchesQuery(
-            parsed.query,
-            provider.textValue,
-            provider.description,
+          return (
+            !typedSessionReference &&
+            matchesQuery(parsed.query, provider.textValue, provider.description)
           );
         })
         .slice(0, ITEM_LIMIT);
@@ -1544,10 +1093,11 @@ export function useAtMentionMenu({
           parsed.query,
           lastSelectedProviderIdRef.current,
           lastSelectedMcpServerNameRef.current,
+          sessionProviderEnabled,
         );
         if (
           insertedReference &&
-          providerViewsRef.current.some(
+          activeProviderViews.some(
             (provider) => provider.id === insertedReference.providerId,
           )
         ) {
@@ -1566,7 +1116,7 @@ export function useAtMentionMenu({
                 level: 'items',
                 selectedProviderId: MCP_RESOURCES_PROVIDER_ID,
                 selectedIndex: 0,
-                providers: providerViewsRef.current,
+                providers: activeProviderViews,
                 itemMode: 'mcpResources',
                 mcpServerName: insertedReference.serverName,
                 fileDirectory: undefined,
@@ -1587,7 +1137,7 @@ export function useAtMentionMenu({
               level: 'items',
               selectedProviderId: insertedReference.providerId,
               selectedIndex: 0,
-              providers: providerViewsRef.current,
+              providers: activeProviderViews,
               itemMode: 'default',
               mcpServerName: undefined,
               fileDirectory:
@@ -1599,9 +1149,9 @@ export function useAtMentionMenu({
           );
           return true;
         }
-        const prefixedProvider = providerViewsRef.current.find(
+        const prefixedProvider = activeProviderViews.find(
           (provider) =>
-            !isBuiltinProviderId(provider.id) &&
+            !isBuiltinProviderId(provider.id, sessionProviderEnabled) &&
             parsed.query.startsWith(`${provider.id}:`),
         );
         if (prefixedProvider) {
@@ -1613,7 +1163,28 @@ export function useAtMentionMenu({
             level: 'items',
             selectedProviderId: prefixedProvider.id,
             selectedIndex: 0,
-            providers: providerViewsRef.current,
+            providers: activeProviderViews,
+            itemMode: 'default',
+            mcpServerName: undefined,
+            fileDirectory: undefined,
+            inputMode: 'context',
+          });
+          return true;
+        }
+        const claimingProvider = activeProviderViews.find(
+          (view) =>
+            !isBuiltinProviderId(view.id, sessionProviderEnabled) &&
+            view.provider.claimsTypedQuery?.(parsed.query),
+        );
+        if (claimingProvider) {
+          scheduleLoadItems(claimingProvider.id, parsed.query, {
+            from: parsed.from,
+            to: parsed.to,
+            query: parsed.query,
+            level: 'items',
+            selectedProviderId: claimingProvider.id,
+            selectedIndex: 0,
+            providers: activeProviderViews,
             itemMode: 'default',
             mcpServerName: undefined,
             fileDirectory: undefined,
@@ -1622,7 +1193,7 @@ export function useAtMentionMenu({
           return true;
         }
         if (
-          providerViewsRef.current.some(
+          activeProviderViews.some(
             (provider) => provider.id === FILE_PROVIDER_ID,
           )
         ) {
@@ -1634,7 +1205,7 @@ export function useAtMentionMenu({
             level: 'items',
             selectedProviderId: FILE_PROVIDER_ID,
             selectedIndex: 0,
-            providers: providerViewsRef.current,
+            providers: activeProviderViews,
             itemMode: 'default',
             mcpServerName: undefined,
             fileDirectory: fileDirectoryRef.current,
@@ -1661,9 +1232,36 @@ export function useAtMentionMenu({
       disabledRef,
       scheduleLoadItems,
       scheduleLoadMcpResourceItems,
+      sessionProviderEnabled,
       setMenu,
       shellModeRef,
     ],
+  );
+
+  const refreshForView = useCallback(
+    (view: EditorView | null) => {
+      if (!view) return refresh(null);
+      const selection = view.state.selection.main;
+      if (!selection.empty) return refresh(null);
+      const line = view.state.doc.lineAt(selection.head);
+      return refresh(
+        parseAtMention(
+          line.text.slice(0, selection.head - line.from),
+          line.from,
+        ),
+      );
+    },
+    [refresh],
+  );
+
+  const refreshForTextarea = useCallback(
+    (text: string, start: number, end: number, open = false) => {
+      const from = open ? start - 1 : stateRef.current?.from;
+      if (from === undefined) return false;
+      if (from < 0 || start <= from || start !== end) return refresh(null);
+      return refresh(parseAtMention(text.slice(from, start), from));
+    },
+    [refresh],
   );
 
   const moveSelection = useCallback(
@@ -1854,12 +1452,91 @@ export function useAtMentionMenu({
         return enterCategory(index);
       }
       const view = viewRef.current;
-      if (!view) return false;
-      if (current.loading) return true;
+      const editor: AtMentionEditor | null = view
+        ? {
+            getText: () => view.state.doc.toString(),
+            getRevision: () => view.state.doc,
+            isCurrent: () => viewRef.current === view,
+            replace: ({ tag, focus, ...changes }) => {
+              const { from, insert } = changes;
+              const effects =
+                tag && createInlineTagEffect
+                  ? [
+                      createInlineTagEffect({
+                        from,
+                        to: from + insert.trimEnd().length,
+                        tag,
+                      }),
+                    ]
+                  : undefined;
+              view.dispatch({
+                changes,
+                selection: { anchor: from + insert.length },
+                ...(effects ? { effects } : {}),
+                ...(focus ? { scrollIntoView: true } : {}),
+              });
+              if (focus) view.focus();
+            },
+          }
+        : (getTouchEditor?.() ?? null);
+      if (!editor) return false;
+      if (current.loading) {
+        return !shellModeRef.current;
+      }
       const item = current.items[index ?? current.selectedIndex];
       if (!item) return false;
       if (current.selectedProviderId) {
         lastSelectedProviderIdRef.current = current.selectedProviderId;
+      }
+      if (shellModeRef.current) {
+        const activeShellKind = shellKindRef.current;
+        if (!activeShellKind) {
+          close();
+          return true;
+        }
+        const shellPath = getShellItemPath(item);
+        if (!shellPath) {
+          close();
+          return true;
+        }
+        const text = editor.getText();
+        if (
+          current.from < 0 ||
+          current.to < current.from ||
+          current.to > text.length
+        ) {
+          console.warn('[@mention] stale insertion range', {
+            from: current.from,
+            to: current.to,
+            docLength: text.length,
+          });
+          close();
+          return true;
+        }
+        if (!text.slice(current.from, current.to).startsWith('@')) {
+          console.warn('[@mention] stale insertion text', {
+            from: current.from,
+            to: current.to,
+          });
+          close();
+          return true;
+        }
+        if (!canInsertShellPath(shellPath, activeShellKind)) {
+          close();
+          return true;
+        }
+        const isDirectory =
+          item.kind === 'directory' || item.fileKind === 'directory';
+        editor.replace({
+          from: current.from,
+          to: current.to,
+          insert: isDirectory
+            ? shellDirectoryInsertText(shellPath, activeShellKind)
+            : shellPathInsertText(shellPath, activeShellKind),
+          focus: true,
+        });
+        close({ preserveProviderSelection: true });
+        return true;
       }
       if (item.kind === 'upload') {
         // Menu items are not recomputed when upload availability changes,
@@ -1869,12 +1546,13 @@ export function useAtMentionMenu({
           close();
           return true;
         }
-        const removedText = view.state.sliceDoc(current.from, current.to);
-        view.dispatch({
-          changes: { from: current.from, to: current.to, insert: '' },
-          selection: { anchor: current.from },
+        const removedText = editor.getText().slice(current.from, current.to);
+        editor.replace({
+          from: current.from,
+          to: current.to,
+          insert: '',
         });
-        const docAfterRemoval = view.state.doc;
+        const textAfterRemoval = editor.getText();
         // Typed queries (`@src/`) browse a directory derived from the query
         // text without syncing fileDirectoryRef, so re-derive the same
         // directory the panel is displaying.
@@ -1883,25 +1561,35 @@ export function useAtMentionMenu({
           fileDirectoryRef.current,
         );
         onUploadRequest(dirPath, () => {
-          const doc = view.state.doc;
+          const text = editor.getText();
           // Tolerate a pure end-append — the upload flow's own completed
           // `@file` tags land there while the picker is open and never move
           // the insertion point. Whole-doc session swaps flush this callback
           // before the swap, so a foreign doc never reaches here.
           if (
-            current.from > doc.length ||
-            doc.length < docAfterRemoval.length ||
-            doc.sliceString(0, docAfterRemoval.length) !==
-              docAfterRemoval.toString()
+            shellModeRef.current ||
+            !editor.isCurrent() ||
+            current.from > text.length ||
+            !text.startsWith(textAfterRemoval)
           ) {
             return;
           }
-          view.dispatch({
-            changes: { from: current.from, insert: removedText },
-            selection: { anchor: current.from + removedText.length },
+          editor.replace({
+            from: current.from,
+            insert: removedText,
           });
         });
         close();
+        return true;
+      }
+      if (item.onSelect) {
+        editor.replace({
+          from: current.from,
+          to: current.to,
+          insert: '',
+        });
+        close();
+        item.onSelect();
         return true;
       }
       if (
@@ -1944,7 +1632,8 @@ export function useAtMentionMenu({
         item.composerTag && !/\s$/.test(rawInsert)
           ? `${rawInsert} `
           : rawInsert;
-      const docLength = view.state.doc.length;
+      const text = editor.getText();
+      const docLength = text.length;
       if (
         current.from < 0 ||
         current.to < current.from ||
@@ -1958,10 +1647,7 @@ export function useAtMentionMenu({
         close();
         return true;
       }
-      const currentMention = view.state.doc.sliceString(
-        current.from,
-        current.to,
-      );
+      const currentMention = text.slice(current.from, current.to);
       if (!currentMention.startsWith('@')) {
         console.warn('[@mention] stale insertion text', {
           from: current.from,
@@ -1976,25 +1662,36 @@ export function useAtMentionMenu({
         item,
         insert,
       );
-      const tagText = insert.trimEnd();
-      const effects =
-        tag && createInlineTagEffect
-          ? [
-              createInlineTagEffect({
-                from: current.from,
-                to: current.from + tagText.length,
-                tag,
-              }),
-            ]
-          : undefined;
-      view.dispatch({
-        changes: { from: current.from, to: current.to, insert },
-        ...(effects ? { effects } : {}),
-        selection: { anchor: current.from + insert.length },
-        scrollIntoView: true,
-      });
-      view.focus();
-      close({ preserveProviderSelection: true });
+      const insertPrepared = (prepared: WebShellComposerTag | null) => {
+        editor.replace({
+          from: current.from,
+          to: current.to,
+          insert,
+          tag: prepared ?? undefined,
+          focus: true,
+        });
+        close({ preserveProviderSelection: true });
+      };
+      const actions = workspaceActionsRef.current;
+      if (tag?.kind === 'file' && actions?.prepareFileReference) {
+        const revision = editor.getRevision();
+        close({ preserveProviderSelection: true });
+        void actions
+          .prepareFileReference(tag)
+          .then((prepared) => {
+            if (shellModeRef.current) {
+              if (workspaceActionsRef.current === actions) {
+                actions.onFileReferenceDiscarded?.();
+              }
+              return;
+            }
+            if (editor.isCurrent() && workspaceActionsRef.current === actions) {
+              if (editor.getRevision() === revision) insertPrepared(prepared);
+              else actions.onFileReferenceDiscarded?.();
+            }
+          })
+          .catch(() => undefined);
+      } else insertPrepared(tag);
       return true;
     },
     [
@@ -2004,8 +1701,11 @@ export function useAtMentionMenu({
       scheduleLoadItems,
       scheduleLoadMcpResourceItems,
       disabledRef,
+      getTouchEditor,
       viewRef,
       onUploadRequest,
+      workspaceActionsRef,
+      shellModeRef,
     ],
   );
 
@@ -2014,6 +1714,7 @@ export function useAtMentionMenu({
     close,
     closeIfOpen,
     refreshForView,
+    refreshForTextarea,
     moveSelection,
     select,
     accept,

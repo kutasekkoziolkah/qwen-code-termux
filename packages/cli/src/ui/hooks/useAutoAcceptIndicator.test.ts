@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import {
   describe,
@@ -29,15 +30,10 @@ import { SettingScope, type LoadedSettings } from '../../config/settings.js';
 
 vi.mock('./useKeypress.js');
 
-vi.mock('@qwen-code/qwen-code-core', async () => {
-  const actualServerModule = (await vi.importActual(
-    '@qwen-code/qwen-code-core',
-  )) as Record<string, unknown>;
-  return {
-    ...actualServerModule,
-    Config: vi.fn(),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core', async () => ({
+  ...(await import('@qwen-code/qwen-code-core/config/approval-mode.js')),
+  Config: vi.fn(),
+}));
 
 interface MockConfigInstanceShape {
   getApprovalMode: Mock<() => ApprovalMode>;
@@ -54,7 +50,7 @@ interface MockConfigInstanceShape {
   getFullContext: Mock<() => boolean>;
   getUserAgent: Mock<() => string>;
   getUserMemory: Mock<() => string>;
-  getGeminiMdFileCount: Mock<() => number>;
+  getMemoryFileCount: Mock<() => number>;
   getToolRegistry: Mock<() => { discoverTools: Mock<() => void> }>;
 }
 
@@ -110,7 +106,7 @@ describe('useAutoAcceptIndicator', () => {
           () => string
         >,
         getUserMemory: vi.fn().mockReturnValue('') as Mock<() => string>,
-        getGeminiMdFileCount: vi.fn().mockReturnValue(0) as Mock<() => number>,
+        getMemoryFileCount: vi.fn().mockReturnValue(0) as Mock<() => number>,
         getToolRegistry: vi
           .fn()
           .mockReturnValue({ discoverTools: vi.fn() }) as Mock<
@@ -548,6 +544,34 @@ describe('useAutoAcceptIndicator', () => {
       },
       expect.any(Number),
     );
+  });
+
+  it('reports retained Auto rules after a mode change without repeating on rerender', () => {
+    const addItem = vi.fn();
+    const manager = {
+      getStrippedDangerousRules: () => ({
+        persistent: [{ raw: 'Bash(*)' }],
+        session: [],
+      }),
+    };
+    const config = Object.assign(mockConfigInstance, {
+      getPermissionManager: () => manager,
+    });
+    mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.AUTO);
+    const { rerender } = renderHook(() =>
+      useAutoAcceptIndicator({
+        config: config as unknown as ActualConfigType,
+        settings: createMockSettings(true),
+        addItem,
+      }),
+    );
+    addItem.mockClear();
+    mockConfigInstance.getApprovalMode.mockReturnValue(ApprovalMode.DEFAULT);
+    rerender();
+    expect(addItem).toHaveBeenCalledOnce();
+    expect(addItem.mock.calls[0][0].text).toContain('last Auto owner exits');
+    rerender();
+    expect(addItem).toHaveBeenCalledOnce();
   });
 
   it('should fall back to readable English when the entry notice key is not loaded', async () => {

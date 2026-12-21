@@ -9,14 +9,25 @@ import * as path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_SNAPSHOT_CONSUMER_DIRECTORIES,
   WorkspaceRegistrationStore,
   WorkspaceRegistrationStoreError,
+  WorkspaceRegistrationStoreTooLargeError,
   WorkspaceDisplayNameValidationError,
   getWorkspaceRegistrationStorePath,
   normalizeWorkspaceDisplayName,
+  normalizeWorkspaceOrder,
   workspaceRegistrationId,
   workspaceRegistrationScopeHash,
 } from './workspace-registration-store.js';
+
+// The ecs-qwen pool runs several jobs at once; under that contention these
+// tests pass alone in milliseconds but blow the 15s ceiling without any
+// real hang. Give that pool the raised budget its other suites already use.
+const timeoutMs = process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
+  ? 60_000
+  : 15_000;
+vi.setConfig({ testTimeout: timeoutMs, hookTimeout: timeoutMs });
 
 const cleanup: string[] = [];
 
@@ -35,6 +46,203 @@ afterEach(async () => {
 });
 
 describe('WorkspaceRegistrationStore', () => {
+  it('persists order independently of registration membership and startup order', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.add('/work/second');
+    await store.add('/work/third');
+    const order = ['/work/third', '/work/primary', '/work/second'];
+    await store.setWorkspaceOrder(order);
+    const restored = new WorkspaceRegistrationStore('/work/primary', home);
+    expect((await restored.read()).workspaceOrder).toEqual(order);
+    expect((await restored.read()).workspaces).toEqual([
+      '/work/second',
+      '/work/third',
+    ]);
+    await Promise.all([
+      restored.setWorkspaceOrder([...order].reverse()),
+      store.setDisplayNameByIds(
+        [workspaceRegistrationId('/work/second')],
+        'Second',
+      ),
+      store.add('/work/fourth'),
+      store.removeById(workspaceRegistrationId('/work/third')),
+    ]);
+    const snapshot = await restored.read();
+    expect(snapshot.workspaceOrder).toEqual([...order].reverse());
+    expect(
+      snapshot.displayNames?.[workspaceRegistrationId('/work/second')],
+    ).toBe('Second');
+    expect(snapshot.workspaces).toEqual(['/work/second', '/work/fourth']);
+    expect(
+      (await new WorkspaceRegistrationStore('/other/primary', home).read())
+        .workspaceOrder,
+    ).toBeUndefined();
+  });
+
+  it('validates order before writing and rejects invalid stored metadata', async () => {
+    const store = new WorkspaceRegistrationStore(
+      '/work/primary',
+      await tempHome(),
+    );
+    expect((await store.read()).workspaceOrder).toBeUndefined();
+    await store.setWorkspaceOrder(['/work/primary']);
+    const before = await fs.readFile(store.filePath, 'utf8');
+    for (const value of [
+      null,
+      {},
+      ['relative'],
+      ['/a', '/a'],
+      [42],
+      ['/bad\0path'],
+      ['/' + 'x'.repeat(4096)],
+      Array(257).fill('/a'),
+      new Array<string>(2),
+    ]) {
+      expect(() => normalizeWorkspaceOrder(value)).toThrow();
+    }
+    await expect(store.setWorkspaceOrder(['/a', '/a'])).rejects.toThrow();
+    expect(await fs.readFile(store.filePath, 'utf8')).toBe(before);
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: [],
+        workspaceOrder: ['relative'],
+      }),
+    );
+    await expect(store.read()).rejects.toThrow(/absolute path/);
+  });
+
+  it('reads 255 named records independently of admission and preserves them on rejected add', async () => {
+    const store = new WorkspaceRegistrationStore(
+      '/work/primary',
+      await tempHome(),
+    );
+    const workspaces = Array.from(
+      { length: 255 },
+      (_, index) => `/work/${index}`,
+    );
+    const displayNames = Object.fromEntries(
+      workspaces.map((cwd, index) => [
+        workspaceRegistrationId(cwd),
+        `Workspace ${index}`,
+      ]),
+    );
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    const bytes = JSON.stringify({
+      schemaVersion: 1,
+      primaryWorkspace: '/work/primary',
+      workspaces,
+      displayNames,
+    });
+    await fs.writeFile(store.filePath, bytes);
+    expect((await store.read()).workspaces).toHaveLength(255);
+    await expect(store.add('/work/overflow')).rejects.toThrow(/limit of 255/);
+    await expect(store.add('/work/overflow', undefined, 2)).rejects.toThrow(
+      /limit of 1/,
+    );
+    expect(await fs.readFile(store.filePath, 'utf8')).toBe(bytes);
+    await store.setDisplayNameByIds(
+      [workspaceRegistrationId(workspaces[0]!)],
+      'Renamed',
+    );
+    await store.removeById(workspaceRegistrationId(workspaces[0]!));
+    await store.add('/work/replacement', 'Replacement');
+    expect((await store.read()).workspaces).toHaveLength(255);
+  });
+
+  it('round-trips maximum-length escaped paths and names within the structural byte budget', async () => {
+    const prefix = path.parse(path.resolve('/')).root;
+    const primary = prefix + '\ud800'.repeat(4096 - prefix.length);
+    const store = new WorkspaceRegistrationStore(primary, await tempHome());
+    const workspaces = Array.from(
+      { length: 255 },
+      (_, index) =>
+        prefix +
+        index.toString().padStart(3, '0') +
+        '\ud800'.repeat(4096 - prefix.length - 3),
+    );
+    const displayNames = Object.fromEntries(
+      workspaces.map((cwd) => [
+        workspaceRegistrationId(cwd),
+        '\ud800'.repeat(256),
+      ]),
+    );
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    const snapshot = {
+      schemaVersion: 1 as const,
+      primaryWorkspace: primary,
+      workspaces,
+      displayNames,
+    };
+    const bytes = JSON.stringify(snapshot, null, 2) + '\n';
+    expect(Buffer.byteLength(bytes)).toBeGreaterThan(6 * 1024 * 1024);
+    expect(Buffer.byteLength(bytes)).toBeLessThan(8 * 1024 * 1024);
+    await fs.writeFile(store.filePath, bytes);
+    expect(await store.read()).toEqual(snapshot);
+    const id = workspaceRegistrationId(workspaces[0]!);
+    await store.setDisplayNameByIds([id], 'Updated');
+    expect((await store.read()).displayNames?.[id]).toBe('Updated');
+  });
+
+  it('rejects more than 255 structural records without permitting a mutation', async () => {
+    const store = new WorkspaceRegistrationStore(
+      '/work/primary',
+      await tempHome(),
+    );
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    const bytes = JSON.stringify({
+      schemaVersion: 1,
+      primaryWorkspace: '/work/primary',
+      workspaces: Array.from({ length: 256 }, (_, index) => `/work/${index}`),
+    });
+    await fs.writeFile(store.filePath, bytes);
+    await expect(store.read()).rejects.toThrow(/exceeds 255 entries/);
+    await expect(
+      store.removeById(workspaceRegistrationId('/work/0')),
+    ).rejects.toThrow(/exceeds 255 entries/);
+    expect(await fs.readFile(store.filePath, 'utf8')).toBe(bytes);
+  });
+
+  it('admits only one concurrent writer into the final configured slot', async () => {
+    const store = new WorkspaceRegistrationStore(
+      '/work/primary',
+      await tempHome(),
+    );
+    const other = new WorkspaceRegistrationStore(
+      '/work/primary',
+      path.dirname(path.dirname(path.dirname(store.filePath))),
+    );
+    const results = await Promise.allSettled([
+      store.add('/work/a', undefined, 2),
+      other.add('/work/b', undefined, 2),
+    ]);
+    expect(
+      results.filter((result) => result.status === 'fulfilled'),
+    ).toHaveLength(1);
+    expect((await store.read()).workspaces).toHaveLength(1);
+  });
+
+  it('rejects an oversized serialized update before replacing the file', async () => {
+    const store = new WorkspaceRegistrationStore(
+      '/work/primary',
+      await tempHome(),
+    );
+    await store.add('/work/existing');
+    const before = await fs.readFile(store.filePath);
+    const original = await store.read();
+    vi.spyOn(store, 'read').mockResolvedValue({
+      ...original,
+      displayNames: { large: 'x'.repeat(8 * 1024 * 1024) },
+    });
+    await expect(store.add('/work/new')).rejects.toBeInstanceOf(
+      WorkspaceRegistrationStoreTooLargeError,
+    );
+    expect(await fs.readFile(store.filePath)).toEqual(before);
+  });
+
   it('uses a full stable scope hash and returns an empty missing store', async () => {
     const home = await tempHome();
     const hash = workspaceRegistrationScopeHash('/work/primary');
@@ -124,6 +332,7 @@ describe('WorkspaceRegistrationStore', () => {
       schemaVersion: 1,
       primaryWorkspace: '/work/primary',
       workspaces: [],
+      snapshotConsumerHistory: { complete: false, directories: [] },
     });
   });
 
@@ -258,6 +467,390 @@ describe('WorkspaceRegistrationStore', () => {
     ]);
   });
 
+  it('persists snapshot consumer directories without claiming legacy history is complete', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    const directory = {
+      repoCommonDir: '/work/repo/.git',
+      activeDir: '/work/runtime/chats',
+      archivedDir: '/work/runtime/chats/archive',
+    };
+    await store.recordSnapshotConsumerDirectories(directory.repoCommonDir, [
+      directory.activeDir,
+      directory.archivedDir,
+    ]);
+    await store.recordSnapshotConsumerDirectories(directory.repoCommonDir, [
+      directory.activeDir,
+      directory.archivedDir,
+    ]);
+    expect(
+      await new WorkspaceRegistrationStore(
+        '/work/primary',
+        home,
+      ).readSnapshotConsumerHistory(),
+    ).toEqual({ complete: true, directories: [directory] });
+
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: [],
+      }),
+    );
+    expect((await store.readSnapshotConsumerHistory()).complete).toBe(false);
+    await store.recordSnapshotConsumerDirectories(directory.repoCommonDir, [
+      directory.activeDir,
+      directory.archivedDir,
+    ]);
+    expect(await store.readSnapshotConsumerHistory()).toEqual({
+      complete: false,
+      directories: [directory],
+    });
+  });
+
+  it('does not treat an absent history store as proof of no consumers', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    const directory = {
+      repoCommonDir: '/work/repo/.git',
+      activeDir: '/work/runtime/chats',
+      archivedDir: '/work/runtime/chats/archive',
+    };
+    await expect(store.readSnapshotConsumerHistory()).resolves.toEqual({
+      complete: false,
+      directories: [],
+    });
+    await store.recordSnapshotConsumerDirectories(directory.repoCommonDir, [
+      directory.activeDir,
+      directory.archivedDir,
+    ]);
+    await expect(
+      new WorkspaceRegistrationStore(
+        '/work/primary',
+        home,
+      ).readSnapshotConsumerHistory(),
+    ).resolves.toEqual({
+      complete: true,
+      directories: [directory],
+    });
+    await fs.rm(store.filePath);
+    await expect(
+      new WorkspaceRegistrationStore(
+        '/work/primary',
+        home,
+      ).readSnapshotConsumerHistory(),
+    ).resolves.toEqual({
+      complete: false,
+      directories: [],
+    });
+  });
+
+  it('does not complete lost history through an unrelated update', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+      '/work/runtime/chats',
+      '/work/runtime/chats/archive',
+    ]);
+    await fs.rm(store.filePath);
+    await store.setWorkspaceOrder([]);
+    await expect(store.readSnapshotConsumerHistory()).resolves.toEqual({
+      complete: false,
+      directories: [],
+    });
+    await store.recordSnapshotConsumerDirectories('/work/unrelated/.git', [
+      '/work/new-runtime/chats',
+      '/work/new-runtime/chats/archive',
+    ]);
+    await expect(store.readSnapshotConsumerHistory()).resolves.toEqual({
+      complete: false,
+      directories: [
+        {
+          repoCommonDir: '/work/unrelated/.git',
+          activeDir: '/work/new-runtime/chats',
+          archivedDir: '/work/new-runtime/chats/archive',
+        },
+      ],
+    });
+  });
+
+  it('keeps a legacy store incomplete after its later store file is lost', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: [],
+      }),
+    );
+    await store.recordSnapshotConsumerDirectories('/work/repo-a/.git', [
+      '/work/runtime-a/chats',
+      '/work/runtime-a/chats/archive',
+    ]);
+    await fs.rm(store.filePath);
+    await store.recordSnapshotConsumerDirectories('/work/repo-b/.git', [
+      '/work/runtime-b/chats',
+      '/work/runtime-b/chats/archive',
+    ]);
+    expect((await store.readSnapshotConsumerHistory()).complete).toBe(false);
+    expect((await store.readSnapshotConsumerHistory()).directories).toEqual([
+      {
+        repoCommonDir: '/work/repo-b/.git',
+        activeDir: '/work/runtime-b/chats',
+        archivedDir: '/work/runtime-b/chats/archive',
+      },
+    ]);
+  });
+
+  it('can initialize consumer history after an ordinary first registration', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.add('/work/secondary');
+    await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+      '/work/runtime/chats',
+      '/work/runtime/chats/archive',
+    ]);
+    await expect(store.readSnapshotConsumerHistory()).resolves.toEqual({
+      complete: true,
+      directories: [
+        {
+          repoCommonDir: '/work/repo/.git',
+          activeDir: '/work/runtime/chats',
+          archivedDir: '/work/runtime/chats/archive',
+        },
+      ],
+    });
+  });
+
+  it('allows a first consumer registration after an unrecorded write failure', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+
+    await store.recordSnapshotConsumerHistoryUnavailable();
+    await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+      '/work/runtime/chats',
+      '/work/runtime/chats/archive',
+    ]);
+
+    expect(await store.readSnapshotConsumerHistory()).toEqual({
+      complete: true,
+      directories: [
+        {
+          repoCommonDir: '/work/repo/.git',
+          activeDir: '/work/runtime/chats',
+          archivedDir: '/work/runtime/chats/archive',
+        },
+      ],
+    });
+  });
+
+  it.each(['after add', 'before add'])(
+    'makes an unavailable-history declaration terminal %s',
+    async (order) => {
+      const home = await tempHome();
+      const store = new WorkspaceRegistrationStore('/work/primary', home);
+      if (order === 'after add') await store.add('/work/secondary');
+      if (order === 'before add') {
+        await store.recordSnapshotConsumerHistoryUnavailable();
+      }
+      await store.add('/work/secondary');
+      await store.recordSnapshotConsumerHistoryUnavailable();
+      await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+        '/work/runtime/chats',
+        '/work/runtime/chats/archive',
+      ]);
+      expect((await store.readSnapshotConsumerHistory()).complete).toBe(false);
+    },
+  );
+
+  it('does not replay pending consumer initialization after store loss', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.add('/work/secondary');
+    await fs.rm(store.filePath);
+    for (const name of ['a', 'b']) {
+      await store.recordSnapshotConsumerDirectories(`/work/repo-${name}/.git`, [
+        `/work/runtime-${name}/chats`,
+        `/work/runtime-${name}/chats/archive`,
+      ]);
+    }
+    expect((await store.readSnapshotConsumerHistory()).complete).toBe(false);
+  });
+
+  it('does not consume a fresh first record in an empty no-op mutation', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.removeById('missing');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+        '/work/runtime/chats',
+        '/work/runtime/chats/archive',
+      ]);
+    }
+    expect((await store.readSnapshotConsumerHistory()).complete).toBe(true);
+    await fs.rm(store.filePath);
+    expect((await store.readSnapshotConsumerHistory()).complete).toBe(false);
+  });
+
+  it('persists incomplete consumer history across store instances', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    const directory = {
+      repoCommonDir: '/work/repo/.git',
+      activeDir: '/work/runtime/chats',
+      archivedDir: '/work/runtime/chats/archive',
+    };
+    await store.recordSnapshotConsumerDirectories(directory.repoCommonDir, [
+      directory.activeDir,
+      directory.archivedDir,
+    ]);
+
+    await store.recordSnapshotConsumerHistoryUnavailable();
+    await store.recordSnapshotConsumerHistoryUnavailable();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(
+        new WorkspaceRegistrationStore(
+          '/work/primary',
+          home,
+        ).readSnapshotConsumerHistory(),
+      ).resolves.toEqual({ complete: false, directories: [directory] });
+    }
+  });
+
+  it('rejects malformed snapshot consumer directories', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: [],
+        snapshotConsumerHistory: {
+          complete: true,
+          directories: [
+            {
+              repoCommonDir: '/work/repo/.git',
+              activeDir: 'relative/chats',
+              archivedDir: '/work/runtime/chats/archive',
+            },
+          ],
+        },
+      }),
+    );
+    await expect(store.readSnapshotConsumerHistory()).rejects.toBeInstanceOf(
+      WorkspaceRegistrationStoreError,
+    );
+  });
+
+  it('rejects consumer directories the reader would refuse before writing', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    await store.add('/work/secondary');
+    const before = await fs.readFile(store.filePath, 'utf8');
+    const tooLong = `/${'x'.repeat(4096)}`;
+    await expect(
+      store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+        tooLong,
+        `${tooLong}/archive`,
+      ]),
+    ).rejects.toBeInstanceOf(WorkspaceRegistrationStoreError);
+    await expect(
+      store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+        '/work/runtime/chats',
+        '/work/runtime/not-archive',
+      ]),
+    ).rejects.toBeInstanceOf(WorkspaceRegistrationStoreError);
+    await expect(store.read()).resolves.toMatchObject({
+      workspaces: ['/work/secondary'],
+    });
+    expect(await fs.readFile(store.filePath, 'utf8')).toBe(before);
+  });
+
+  it('bounds snapshot consumer history and fails closed when the cap overflows', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    const registeredActiveDir = path.join(
+      '/runtime',
+      'projects',
+      '-work-registered',
+      'chats',
+    );
+    const directories = [
+      {
+        repoCommonDir: '/work/registered/.git',
+        activeDir: registeredActiveDir,
+        archivedDir: path.join(registeredActiveDir, 'archive'),
+      },
+      ...Array.from(
+        { length: MAX_SNAPSHOT_CONSUMER_DIRECTORIES - 1 },
+        (_, index) => ({
+          repoCommonDir: `/work/repo-${index}/.git`,
+          activeDir: `/work/runtime-${index}/chats`,
+          archivedDir: `/work/runtime-${index}/chats/archive`,
+        }),
+      ),
+    ];
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: ['/work/registered'],
+        snapshotConsumerHistory: { complete: true, directories },
+      }),
+    );
+    await store.recordSnapshotConsumerDirectories('/work/overflow/.git', [
+      '/work/overflow-runtime/chats',
+      '/work/overflow-runtime/chats/archive',
+    ]);
+    const history = await new WorkspaceRegistrationStore(
+      '/work/primary',
+      home,
+    ).readSnapshotConsumerHistory();
+    expect(history.complete).toBe(false);
+    expect(history.directories.length).toBeLessThanOrEqual(
+      MAX_SNAPSHOT_CONSUMER_DIRECTORIES,
+    );
+    expect(history.directories.map((entry) => entry.repoCommonDir)).toEqual([
+      '/work/registered/.git',
+      '/work/overflow/.git',
+    ]);
+  });
+
+  it('rejects stored snapshot consumer history above the directory cap', async () => {
+    const home = await tempHome();
+    const store = new WorkspaceRegistrationStore('/work/primary', home);
+    const directories = Array.from(
+      { length: MAX_SNAPSHOT_CONSUMER_DIRECTORIES + 1 },
+      (_, index) => ({
+        repoCommonDir: `/work/repo-${index}/.git`,
+        activeDir: `/work/runtime-${index}/chats`,
+        archivedDir: `/work/runtime-${index}/chats/archive`,
+      }),
+    );
+    await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+    await fs.writeFile(
+      store.filePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        primaryWorkspace: '/work/primary',
+        workspaces: [],
+        snapshotConsumerHistory: { complete: true, directories },
+      }),
+    );
+    await expect(store.readSnapshotConsumerHistory()).rejects.toBeInstanceOf(
+      WorkspaceRegistrationStoreError,
+    );
+  });
+
   it('refuses a malformed store without overwriting it', async () => {
     const home = await tempHome();
     const store = new WorkspaceRegistrationStore('/work/primary', home);
@@ -358,7 +951,7 @@ describe('WorkspaceRegistrationStore', () => {
     },
   );
 
-  it('rejects additions after reaching the secondary workspace limit', async () => {
+  it('rejects additions after reaching an explicitly lowered secondary workspace limit', async () => {
     const home = await tempHome();
     const store = new WorkspaceRegistrationStore('/work/primary', home);
     await fs.mkdir(path.dirname(store.filePath), { recursive: true });
@@ -375,7 +968,7 @@ describe('WorkspaceRegistrationStore', () => {
       }),
     );
 
-    await expect(store.add('/work/overflow')).rejects.toThrow(
+    await expect(store.add('/work/overflow', undefined, 25)).rejects.toThrow(
       /limit of 24 reached/,
     );
     await expect(store.read()).resolves.toMatchObject({ workspaces });
@@ -391,12 +984,63 @@ describe('WorkspaceRegistrationStore', () => {
     await expect(store.read()).rejects.toThrow(/regular file/);
   });
 
+  it('reports an unverifiable store identity as a store error', async () => {
+    const home = await tempHome();
+    vi.resetModules();
+    vi.doMock('node:fs', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:fs')>();
+      const modifiedPromises = {
+        ...actual.promises,
+        lstat: vi.fn(
+          async (...args: Parameters<typeof actual.promises.lstat>) => {
+            const stats = await actual.promises.lstat(...args);
+            return new Proxy(stats, {
+              get: (target, property, receiver) =>
+                property === 'ino'
+                  ? 0
+                  : Reflect.get(target, property, receiver),
+            });
+          },
+        ),
+      };
+      const modified = {
+        ...actual,
+        constants: { ...actual.constants, O_NOFOLLOW: undefined },
+        promises: modifiedPromises,
+      };
+      return { ...modified, default: modified };
+    });
+    try {
+      const storeModule = await import('./workspace-registration-store.js');
+      const store = new storeModule.WorkspaceRegistrationStore(
+        '/work/primary',
+        home,
+      );
+      await fs.mkdir(path.dirname(store.filePath), { recursive: true });
+      await fs.writeFile(
+        store.filePath,
+        JSON.stringify({
+          schemaVersion: 1,
+          primaryWorkspace: '/work/primary',
+          workspaces: [],
+        }),
+      );
+
+      await expect(store.read()).rejects.toThrow(
+        /identity could not be verified/,
+      );
+    } finally {
+      vi.doUnmock('node:fs');
+      vi.resetModules();
+    }
+  });
+
   it('rejects an oversized store', async () => {
     const home = await tempHome();
     const store = new WorkspaceRegistrationStore('/work/primary', home);
     await fs.mkdir(path.dirname(store.filePath), { recursive: true });
-    await fs.writeFile(store.filePath, Buffer.alloc(256 * 1024 + 1));
-    await expect(store.read()).rejects.toThrow(/exceeds 262144 bytes/);
+    await fs.writeFile(store.filePath, Buffer.alloc(8 * 1024 * 1024 + 1));
+    await expect(store.read()).rejects.toThrow(/exceeds 8388608 bytes/);
   });
 
   it('recovers an orphaned stale lock', async () => {
@@ -472,9 +1116,19 @@ describe('WorkspaceRegistrationStore', () => {
         }),
       },
     }));
-    vi.doMock('@qwen-code/qwen-code-core', () => ({
-      atomicWriteFile: vi.fn().mockRejectedValue(writeError),
-    }));
+    vi.doMock(
+      '@qwen-code/qwen-code-core/atomicFileWrite',
+      async (importOriginal) => {
+        const actual =
+          await importOriginal<
+            typeof import('@qwen-code/qwen-code-core/atomicFileWrite')
+          >();
+        return {
+          ...actual,
+          atomicWriteFile: vi.fn().mockRejectedValue(writeError),
+        };
+      },
+    );
     try {
       const storeModule = await import('./workspace-registration-store.js');
       const store = new storeModule.WorkspaceRegistrationStore(
@@ -499,7 +1153,58 @@ describe('WorkspaceRegistrationStore', () => {
       expect(writeError.cause).toBe(releaseError);
     } finally {
       vi.doUnmock('proper-lockfile');
-      vi.doUnmock('@qwen-code/qwen-code-core');
+      vi.doUnmock('@qwen-code/qwen-code-core/atomicFileWrite');
+      vi.resetModules();
+    }
+  });
+
+  it('keeps first consumer history initializable when the first store write fails', async () => {
+    const home = await tempHome();
+    const storePath = getWorkspaceRegistrationStorePath('/work/primary', home);
+    let failStoreWrite = true;
+    vi.resetModules();
+    vi.doMock(
+      '@qwen-code/qwen-code-core/atomicFileWrite',
+      async (importOriginal) => {
+        const actual =
+          await importOriginal<
+            typeof import('@qwen-code/qwen-code-core/atomicFileWrite')
+          >();
+        return {
+          ...actual,
+          atomicWriteFile: vi.fn(async (...args: unknown[]) => {
+            if (failStoreWrite && args[0] === storePath) {
+              failStoreWrite = false;
+              throw new Error('first store write failed');
+            }
+            return (
+              actual.atomicWriteFile as (...input: unknown[]) => Promise<void>
+            )(...args);
+          }),
+        };
+      },
+    );
+    try {
+      const storeModule = await import('./workspace-registration-store.js');
+      const store = new storeModule.WorkspaceRegistrationStore(
+        '/work/primary',
+        home,
+      );
+
+      await expect(store.add('/work/secondary')).rejects.toThrow(
+        'first store write failed',
+      );
+      await expect(fs.lstat(store.filePath)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+
+      await store.recordSnapshotConsumerDirectories('/work/repo/.git', [
+        '/work/runtime/chats',
+        '/work/runtime/chats/archive',
+      ]);
+      expect((await store.readSnapshotConsumerHistory()).complete).toBe(true);
+    } finally {
+      vi.doUnmock('@qwen-code/qwen-code-core/atomicFileWrite');
       vi.resetModules();
     }
   });

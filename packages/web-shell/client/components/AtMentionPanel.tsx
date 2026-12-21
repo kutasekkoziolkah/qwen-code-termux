@@ -16,7 +16,9 @@ import {
   sanitizeDisplayText,
   type AtMentionMenuState,
 } from '../hooks/useAtMentionMenu';
+import { resolveScrollBehavior } from '../hooks/usePrefersReducedMotion';
 import { cssUrlVar } from '../utils/cssUrlVar';
+import { POPOVER_MIN_HEIGHT, readPopoverSafeTop } from '../utils/popoverRoom';
 import styles from './ChatEditor.module.css';
 import { isSafeImageSrc } from './messages/Markdown';
 
@@ -35,6 +37,8 @@ export function AtMentionPanel({
   menu,
   anchorRef,
   panelRef,
+  compact,
+  mobile,
   onSelect,
   onAccept,
   onBack,
@@ -44,6 +48,8 @@ export function AtMentionPanel({
   menu: AtMentionMenuState;
   anchorRef: RefObject<HTMLElement | null>;
   panelRef: RefObject<HTMLDivElement | null>;
+  compact?: boolean;
+  mobile?: boolean;
   onSelect: (index: number) => boolean;
   onAccept: (index?: number) => boolean;
   onBack: () => boolean;
@@ -104,21 +110,27 @@ export function AtMentionPanel({
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
     if (!anchor) return undefined;
+    const visualViewport = mobile ? window.visualViewport : null;
     let frame: number | null = null;
 
     const updatePosition = () => {
       const rect = anchor.getBoundingClientRect();
       const panelWidth = panelRef.current?.offsetWidth ?? 360;
-      const computedStyle = getComputedStyle(anchor);
-      const safeTop =
-        Number.parseFloat(
-          computedStyle.getPropertyValue('--web-shell-popover-safe-top'),
-        ) || 48;
-      const maxHeight = Math.max(96, Math.min(300, rect.top - safeTop - 8));
+      const safeTop = Math.max(
+        readPopoverSafeTop(anchor) ?? 48,
+        visualViewport?.offsetTop ?? 0,
+      );
+      const maxHeight = Math.max(
+        POPOVER_MIN_HEIGHT,
+        Math.min(300, rect.top - safeTop - 8),
+      );
       const next = {
         left: Math.max(
-          12,
-          Math.min(rect.left + 16, window.innerWidth - panelWidth - 12),
+          compact ? 8 : 12,
+          Math.min(
+            rect.left + (compact ? 0 : 16),
+            window.innerWidth - panelWidth - (compact ? 8 : 12),
+          ),
         ),
         bottom: window.innerHeight - rect.top + 8,
         width: rect.width,
@@ -150,6 +162,8 @@ export function AtMentionPanel({
     resizeObserver.observe(anchor);
     window.addEventListener('resize', scheduleUpdatePosition);
     window.addEventListener('scroll', scheduleUpdatePosition, true);
+    visualViewport?.addEventListener('resize', scheduleUpdatePosition);
+    visualViewport?.addEventListener('scroll', scheduleUpdatePosition);
     return () => {
       if (frame !== null) {
         window.cancelAnimationFrame(frame);
@@ -157,8 +171,10 @@ export function AtMentionPanel({
       resizeObserver.disconnect();
       window.removeEventListener('resize', scheduleUpdatePosition);
       window.removeEventListener('scroll', scheduleUpdatePosition, true);
+      visualViewport?.removeEventListener('resize', scheduleUpdatePosition);
+      visualViewport?.removeEventListener('scroll', scheduleUpdatePosition);
     };
-  }, [anchorRef, panelRef]);
+  }, [anchorRef, compact, mobile, panelRef]);
 
   const rows =
     menu.level === 'categories'
@@ -223,6 +239,8 @@ export function AtMentionPanel({
         ref={panelRef}
         className={styles.atPanel}
         data-at-mention-panel="true"
+        data-web-shell-mobile-at-mention-panel={mobile || undefined}
+        data-web-shell-compact-overlay={compact ? '' : undefined}
         style={
           {
             ...themeVars,
@@ -316,7 +334,7 @@ export function AtMentionPanel({
                 <button
                   type="button"
                   className={styles.atTabScrollButton}
-                  aria-label="Previous tab"
+                  aria-label={t('at.previousTab')}
                   onClick={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -356,7 +374,7 @@ export function AtMentionPanel({
                 <button
                   type="button"
                   className={styles.atTabScrollButton}
-                  aria-label="Next tab"
+                  aria-label={t('at.nextTab')}
                   onClick={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -525,7 +543,7 @@ function scrollTabs(
   const delta = Math.max(96, element.clientWidth * 0.75);
   element.scrollBy({
     left: direction === 'previous' ? -delta : delta,
-    behavior: 'smooth',
+    behavior: resolveScrollBehavior('smooth'),
   });
 }
 

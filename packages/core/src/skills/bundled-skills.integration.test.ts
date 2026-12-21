@@ -5,10 +5,20 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { MAX_SKILL_LISTING_CHARS } from '../core/environmentContext.js';
+import {
+  buildSkillLlmContent,
+  renderAvailableSkillsBlock,
+  searchSkillEntries,
+  type AvailableSkillEntry,
+} from '../tools/skill-utils.js';
 import { parseSkillContent } from './skill-load.js';
+import { SkillManager } from './skill-manager.js';
+import { makeFakeConfig } from '../test-utils/config.js';
 
 // Bundled skills are loaded from disk at runtime by SkillManager. A typo in
 // frontmatter (missing `description`, malformed YAML, broken `---` delimiter,
@@ -23,15 +33,30 @@ const bundledDir = path.join(
   'bundled',
 );
 
+const projectDir = path.resolve(bundledDir, '../../../../../.qwen/skills');
+
 const skillNames = fs
   .readdirSync(bundledDir, { withFileTypes: true })
-  .filter((d) => d.isDirectory())
+  .filter(
+    (d) =>
+      d.isDirectory() &&
+      fs.existsSync(path.join(bundledDir, d.name, 'SKILL.md')),
+  )
   .map((d) => d.name);
 
 describe('bundled SKILL.md files', () => {
   it('discovers at least one bundled skill', () => {
     expect(skillNames.length).toBeGreaterThan(0);
   });
+
+  it.each(['browser-use', 'computer-use', 'new-app'])(
+    'keeps retired %s documentation out of the bundled skill catalog',
+    async (name) => {
+      expect(skillNames).not.toContain(name);
+      const manager = new SkillManager(makeFakeConfig());
+      await expect(manager.loadSkill(name, 'bundled')).resolves.toBeNull();
+    },
+  );
 
   it.each(skillNames)('%s/SKILL.md parses with required fields', (name) => {
     const file = path.join(bundledDir, name, 'SKILL.md');
@@ -44,6 +69,90 @@ describe('bundled SKILL.md files', () => {
     if (cfg.allowedTools !== undefined) {
       expect(Array.isArray(cfg.allowedTools)).toBe(true);
     }
+  });
+
+  it.each([
+    ['a relative QWEN_HOME', 'profile with spaces $&'],
+    ['the default home', undefined],
+  ])('gives qc-helper the user settings path for %s', async (_, qwenHome) => {
+    vi.stubEnv('QWEN_HOME', qwenHome);
+    try {
+      const config = makeFakeConfig();
+      const manager = new SkillManager(config);
+      const skill = await manager.loadSkill('qc-helper', 'bundled');
+      expect(skill).not.toBeNull();
+      vi.stubEnv('QWEN_HOME', path.resolve('another profile'));
+      const content = buildSkillLlmContent(
+        path.dirname(skill!.filePath),
+        skill!.body,
+        skill!,
+        config,
+      );
+      const userSettings = path.join(
+        qwenHome === undefined
+          ? path.join(os.homedir(), '.qwen')
+          : path.resolve(qwenHome),
+        'settings.json',
+      );
+
+      expect(content).toContain(JSON.stringify(userSettings));
+      expect(content).not.toContain('{{userSettingsPath}}');
+      expect(content).not.toContain('~/.qwen/settings.json');
+      expect(content).toContain('`.qwen/settings.json`');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Measure before runtime trimming: bundled and single-line descriptions
+  // survive it verbatim. Shorten frontmatter before raising either budget.
+  it('fits both model-invocable catalogs in the startup listing', () => {
+    const entries: AvailableSkillEntry[] = [];
+    for (const [level, dir, budget] of [
+      ['bundled', bundledDir, 3_550],
+      ['project', projectDir, 4_440],
+    ] as const) {
+      const catalog: AvailableSkillEntry[] = [];
+      for (const name of fs.readdirSync(dir)) {
+        if (level === 'project' && /^(auto|learned)-skill-/.test(name)) {
+          continue;
+        }
+        const file = path.join(dir, name, 'SKILL.md');
+        if (!fs.existsSync(file)) continue;
+        const cfg = parseSkillContent(fs.readFileSync(file, 'utf8'), file);
+        if (cfg.disableModelInvocation) continue;
+        catalog.push({
+          name: cfg.name,
+          description: cfg.description,
+          whenToUse: cfg.whenToUse,
+          level,
+        });
+      }
+      expect(catalog.length).toBeGreaterThan(0);
+      expect
+        .soft(renderAvailableSkillsBlock(catalog).length)
+        .toBeLessThanOrEqual(budget);
+      entries.push(...catalog);
+    }
+    expect(renderAvailableSkillsBlock(entries).length).toBeLessThanOrEqual(
+      MAX_SKILL_LISTING_CHARS,
+    );
+  });
+
+  it.each([
+    ['verify-pr', '深度验证这个 PR'],
+    ['verify-pr', '验证这个 PR'],
+    ['verify-pr', '重新验证 PR'],
+    ['codegraph', 'hotspots'],
+    ['codegraph', 'module coupling'],
+    ['codegraph', 'class diagrams'],
+  ])('keeps %s searchable by %s', (name, query) => {
+    const file = path.join(projectDir, name, 'SKILL.md');
+    const skill = parseSkillContent(fs.readFileSync(file, 'utf8'), file);
+    expect(skill.disableModelInvocation).not.toBe(true);
+    expect(searchSkillEntries([skill], query).matched).toContainEqual(
+      expect.objectContaining({ name }),
+    );
   });
 
   it('ships dataviz validator and references with the bundled skill', () => {

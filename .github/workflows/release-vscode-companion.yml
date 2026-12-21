@@ -37,7 +37,7 @@ concurrency:
 jobs:
   # First job: Determine version and run tests once
   prepare:
-    runs-on: 'ubuntu-latest'
+    runs-on: '${{ (github.repository == ''QwenLM/qwen-code'' && vars.ECS_RELEASE_HOST_RUNNER_ENABLED == ''true'') && fromJSON(''["self-hosted", "linux", "ecs-qwen-release-host"]'') || fromJSON(''["ubuntu-latest"]'') }}'
     # The release-event (sync-with-CLI) path can be paused by setting the
     # repository variable RELEASE_VSCODE_SYNC_PUBLISH=false; manual
     # workflow_dispatch releases keep working either way.
@@ -63,8 +63,35 @@ jobs:
       is_dry_run: '${{ steps.vars.outputs.is_dry_run }}'
 
     steps:
+      - &prepare_release_runner
+        name: 'Prepare isolated release runner'
+        if: "${{ runner.environment == 'self-hosted' }}"
+        working-directory: '${{ runner.temp }}'
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          WORKFLOW_SHA: '${{ github.workflow_sha }}'
+        shell: 'bash'
+        run: |-
+          set -euo pipefail
+          bootstrap=$(mktemp -d "${RUNNER_TEMP:?}/release-bootstrap.XXXXXX")
+          trap 'rm -rf -- "$bootstrap"' EXIT
+          export GH_CONFIG_DIR="$bootstrap/gh"
+          mkdir -p "$GH_CONFIG_DIR"
+          for script in prepare-release-runner.sh check-disk-floor.sh; do
+            for attempt in 1 2 3; do
+              if gh api "repos/${GITHUB_REPOSITORY}/contents/.github/scripts/${script}?ref=${WORKFLOW_SHA}" --jq .content | base64 --decode > "$bootstrap/$script" && [ -s "$bootstrap/$script" ]; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep 2
+            done
+          done
+          bash "$bootstrap/prepare-release-runner.sh"
+          node -e 'if (Number(process.versions.node.split(".")[0]) !== 22) throw new Error("Release hosts require Node 22")'
+          bash "$bootstrap/check-disk-floor.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
       - name: 'Checkout'
-        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10'  # v6.0.3
+        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # v6.0.3
         with:
           ref: '${{ github.event.release.tag_name || github.event.inputs.ref || github.sha }}'
           fetch-depth: 0
@@ -88,17 +115,73 @@ jobs:
           echo "is_dry_run=${is_dry_run}" >> "${GITHUB_OUTPUT}"
 
       - name: 'Setup Node.js'
+        if: "${{ runner.environment != 'self-hosted' }}"
         uses: 'actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e' # v6.4.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
-          cache-dependency-path: 'package-lock.json'
+          package-manager-cache: false
 
-      - name: 'Install Dependencies'
+      # A bare `corepack pnpm install` has no retry, and this is the workflow
+      # where one costs the most: run 47863353815's darwin-x64 leg died at this
+      # step on a ConnectTimeoutError fetching pnpm itself from
+      # registry.npmjs.org, `publish` was skipped behind it, and 0.29.6 reached
+      # neither marketplace (#19429). The same job's `git fetch` had timed out
+      # three minutes earlier and actions/checkout's own retry absorbed it, so
+      # the transient was provably recoverable on that runner. This is the
+      # bounded retry e2e.yml and qwen-autofix.yml already wrap their installs
+      # in; a deterministically broken tree fails all three attempts and stays
+      # red. `shell: bash` is load-bearing, not cosmetic — the build matrix
+      # includes windows-latest, whose default shell is pwsh and which cannot
+      # parse this loop.
+      - &install_dependencies
+        name: 'Install Dependencies'
         env:
           NPM_CONFIG_PREFER_OFFLINE: 'true'
+        shell: 'bash'
         run: |-
-          npm ci
+          for attempt in 1 2 3; do
+            if corepack pnpm install --frozen-lockfile --prefer-offline --reporter=append-only; then
+              if [[ "${attempt}" != "1" ]]; then
+                echo "::warning::corepack pnpm install failed $((attempt - 1)) time(s) before the retry absorbed it — this step also runs prepare's build, so check the failure class before counting it toward #11726."
+              fi
+              break
+            fi
+            if [[ "${attempt}" == "3" ]]; then
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
+
+      - name: 'Verify published export renderer'
+        # An exported transcript loads its renderer from content-addressed
+        # Aliyun OSS URLs guarded by sha384 SRI digests and CORS (Origin: null
+        # for file:// opens). release.yml publishes and verifies these assets
+        # before creating the GitHub Release, so a short bounded retry suffices.
+        if: "${{ steps.vars.outputs.is_dry_run == 'false' }}"
+        run: |-
+          if [[ -f scripts/publish-export-renderer-oss.js ]]; then
+            exec node scripts/publish-export-renderer-oss.js --verify-only
+          fi
+
+          # Older refs still emit version-pinned unpkg URLs. Only those refs
+          # use the legacy check; a failed OSS verification never falls back.
+          renderer_version=$(node -p "require('./package.json').version")
+          published_renderer=$(mktemp)
+          trap 'rm -f "${published_renderer}"' EXIT
+          deadline=$(($(date +%s) + 2400))
+          for asset in js css; do
+            budget=$((deadline - $(date +%s)))
+            if [[ "${budget}" -lt 1 ]]; then
+              exit 1
+            fi
+            curl --fail --location --silent --show-error \
+              --retry 80 --retry-delay 30 --retry-all-errors \
+              --retry-max-time "${budget}" --max-time "${budget}" \
+              "https://unpkg.com/@qwen-code/qwen-code@${renderer_version}/export-transcript-document.${asset}" \
+              --output "${published_renderer}"
+            cmp "packages/web-templates/src/export-html/dist/export-transcript-document.${asset}" \
+              "${published_renderer}"
+          done
 
       - name: 'Get the version'
         id: 'version'
@@ -152,22 +235,12 @@ jobs:
           IS_PREVIEW: '${{ steps.vars.outputs.is_preview }}'
           MANUAL_VERSION: '${{ inputs.version }}'
 
-      - name: 'Build webui dependency'
-        if: |-
-          ${{ github.event.inputs.force_skip_tests != 'true' }}
-        run: |
-          npm run build --workspace=@qwen-code/webui
-
       - name: 'Run Tests'
         if: |-
           ${{ github.event.inputs.force_skip_tests != 'true' }}
         working-directory: 'packages/vscode-ide-companion'
         run: |
           npm run test:ci
-        env:
-          OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}'
-          OPENAI_BASE_URL: '${{ secrets.OPENAI_BASE_URL }}'
-          OPENAI_MODEL: '${{ secrets.OPENAI_MODEL }}'
 
   # Second job: Build platform-specific VSIXes in parallel
   build:
@@ -198,29 +271,33 @@ jobs:
             target: ''
             universal: true
 
-    runs-on: '${{ matrix.os }}'
+    # Only the universal leg can leave the hosted pool: it packages with
+    # --omit=optional, so it carries no native node-pty and does not depend on
+    # the build host's architecture. The linux-x64 leg resolves native
+    # dependencies for the host it builds on and stays hosted until that
+    # selection is explicitly cross-target. The release-only runners are ARM64,
+    # so the label carries no architecture component.
+    runs-on: '${{ (github.repository == ''QwenLM/qwen-code'' && vars.ECS_RELEASE_HOST_RUNNER_ENABLED == ''true'' && matrix.universal) && fromJSON(''["self-hosted", "linux", "ecs-qwen-release-host"]'') || matrix.os }}'
     permissions:
       contents: 'read'
 
     steps:
+      - *prepare_release_runner
+
       - name: 'Checkout'
-        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10'  # v6.0.3
+        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # v6.0.3
         with:
           ref: '${{ github.event.release.tag_name || github.event.inputs.ref || github.sha }}'
           fetch-depth: 0
 
       - name: 'Setup Node.js'
+        if: "${{ runner.environment != 'self-hosted' }}"
         uses: 'actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e' # v6.4.0
         with:
           node-version-file: '.nvmrc'
-          cache: 'npm'
-          cache-dependency-path: 'package-lock.json'
+          package-manager-cache: false
 
-      - name: 'Install Dependencies'
-        env:
-          NPM_CONFIG_PREFER_OFFLINE: 'true'
-        run: |-
-          npm ci
+      - *install_dependencies
 
       - name: 'Install VSCE'
         run: |-
@@ -231,6 +308,8 @@ jobs:
           RELEASE_VERSION: '${{ needs.prepare.outputs.release_version }}'
         shell: 'bash'
         run: |-
+          # Keep the verified, prebuilt export renderer reference pinned to the
+          # published CLI version from the selected source ref.
           npm run release:version -- "${RELEASE_VERSION}"
 
       - name: 'Prepare VSCode Extension'
@@ -279,7 +358,7 @@ jobs:
     needs:
       - 'prepare'
       - 'build'
-    runs-on: 'ubuntu-latest'
+    runs-on: '${{ (github.repository == ''QwenLM/qwen-code'' && vars.ECS_RELEASE_HOST_RUNNER_ENABLED == ''true'') && fromJSON(''["self-hosted", "linux", "ecs-qwen-release-host"]'') || fromJSON(''["ubuntu-latest"]'') }}'
     environment:
       name: 'production-release'
       url: '${{ github.server_url }}/${{ github.repository }}/releases/tag/vscode-companion-${{ needs.prepare.outputs.release_tag }}'
@@ -288,8 +367,10 @@ jobs:
       issues: 'write'
 
     steps:
+      - *prepare_release_runner
+
       - name: 'Checkout'
-        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10'  # v6.0.3
+        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # v6.0.3
         with:
           ref: '${{ github.event.release.tag_name || github.event.inputs.ref || github.sha }}'
 
@@ -376,9 +457,7 @@ jobs:
         always() &&
         (
           needs.build.result == 'failure' ||
-          needs.build.result == 'cancelled' ||
-          needs.publish.result == 'failure' ||
-          needs.publish.result == 'cancelled'
+          needs.publish.result == 'failure'
         )
       }}
     runs-on: 'ubuntu-latest'
@@ -397,3 +476,49 @@ jobs:
             --repo "${GH_REPO}" \
             --title "VSCode IDE Companion Release Failed for ${RELEASE_VERSION} on $(date +'%Y-%m-%d')" \
             --body "The VSCode IDE Companion release workflow failed. See the full run for details: ${DETAILS_URL}"
+
+  reconcile-failure:
+    name: 'Close Stale Failure Issue'
+    # Success-gated sibling of report-failure: a re-run that passes skips the
+    # notifier, which is why the issue an earlier attempt filed would otherwise
+    # stay open against a shipped release (#15840).
+    needs:
+      - 'prepare'
+      - 'build'
+      - 'publish'
+    if: |-
+      ${{
+        always() &&
+        needs.prepare.result == 'success' &&
+        needs.prepare.outputs.is_dry_run == 'false' &&
+        needs.build.result == 'success' &&
+        needs.publish.result == 'success'
+      }}
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 10
+    permissions:
+      contents: 'read'
+      issues: 'write'
+      pull-requests: 'read'
+    steps:
+      - name: 'Checkout release workflow scripts'
+        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # v6.0.3
+        with:
+          ref: '${{ github.workflow_sha }}'
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |-
+            /.github/scripts
+          sparse-checkout-cone-mode: false
+          path: '.release-workflow'
+
+      - name: 'Close the issue an earlier attempt filed'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          GH_REPO: '${{ github.repository }}'
+          RELEASE_VERSION: '${{ needs.prepare.outputs.release_version }}'
+          FAILURE_TITLE_PREFIX: 'VSCode IDE Companion Release Failed for '
+          DETAILS_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+          RUN_ATTEMPT: '${{ github.run_attempt }}'
+        run: '.release-workflow/.github/scripts/run-release-step.sh reconcile-failure'

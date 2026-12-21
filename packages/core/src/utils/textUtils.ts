@@ -25,6 +25,14 @@ export function stripAnsiAndControl(text: string): string {
 }
 
 /**
+ * Whether `stripAnsiAndControl` would change `text`, found without building the
+ * stripped copy: every sequence it strips holds a C0/C1 control character.
+ */
+export function containsControlCharacters(text: string): boolean {
+  return text.search(CONTROL_CHARS_RE) !== -1;
+}
+
+/**
  * Safely replaces text with literal strings, avoiding ECMAScript GetSubstitution issues.
  * Escapes $ characters to prevent template interpretation.
  */
@@ -92,4 +100,24 @@ export function normalizeContent(content: string): string {
   normalized = normalized.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
   return normalized;
+}
+
+/**
+ * Removes HTML comments from text that is about to be injected into a prompt.
+ *
+ * The strip is iterative so adjacent or malformed-looking sequences (e.g.
+ * `<!-- A --><!-- B -->`) fully clear. Any residual unclosed `<!--` marker is
+ * removed too: not a security issue in a system-prompt context (the output is
+ * never rendered as HTML), but leaving it would waste tokens and trip static
+ * analyzers (CodeQL flags "incomplete multi-character sanitization" without
+ * this step).
+ */
+export function stripHtmlComments(content: string): string {
+  let result = content;
+  let prev: string;
+  do {
+    prev = result;
+    result = prev.replace(/<!--[\s\S]*?-->/g, '');
+  } while (result !== prev);
+  return result.replace(/<!--/g, '');
 }

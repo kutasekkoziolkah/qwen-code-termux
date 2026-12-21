@@ -5,13 +5,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonTranscriptBlock } from '@qwen-code/sdk/daemon';
 import type { Message } from '../adapters/types';
 import { getTranslator } from '../i18n';
+import { TRANSCRIPT_STATUS_CARD_RENDERERS } from './messages/daemon-status-cards';
+import type { DaemonStatusCardRenderers } from './messages/daemon-status-cards-context';
 
 interface Observation {
   props: Record<string, unknown> & { messages: Message[] };
   theme: string;
+  presetId: string;
   language: string;
   renderMode: string;
+  documentExpanded: boolean;
   compactMode: boolean;
+  daemonStatusCards: DaemonStatusCardRenderers;
   customization: Record<string, unknown>;
 }
 
@@ -50,8 +55,14 @@ vi.mock('./MessageList', async () => {
   const { CompactModeContext } = await import('../WebShellContexts');
   const { useWebShellCustomization } = await import('../customization');
   const { useI18n } = await import('../i18n');
-  const { useTheme } = await import('../themeContext');
+  const { useTheme, usePresetId } = await import('../themeContext');
   const { useTranscriptRenderMode } = await import('../transcriptRenderMode');
+  const { useTranscriptDocumentExpanded } = await import(
+    '../transcriptRenderMode'
+  );
+  const { useDaemonStatusCards } = await import(
+    './messages/daemon-status-cards-context'
+  );
   return {
     MessageList: (props: Record<string, unknown> & { messages: Message[] }) => {
       if (observed.shouldThrow) throw new Error('message-list boom');
@@ -59,9 +70,12 @@ vi.mock('./MessageList', async () => {
       observed.values.push({
         props,
         theme: useTheme(),
+        presetId: usePresetId(),
         language: useI18n().language,
         renderMode: useTranscriptRenderMode(),
+        documentExpanded: useTranscriptDocumentExpanded(),
         compactMode: React.useContext(CompactModeContext),
+        daemonStatusCards: useDaemonStatusCards(),
         customization: customization as Record<string, unknown>,
       });
       return React.createElement('div', { 'data-testid': 'message-list' });
@@ -134,10 +148,13 @@ describe('WebShellTranscript contract', () => {
         language="zh-CN"
         workspaceCwd="/workspace"
         virtualScrollThreshold={25}
+        overscan={0}
       />,
     );
 
-    const { props } = latestObservation();
+    const { props, customization, daemonStatusCards } = latestObservation();
+    expect(daemonStatusCards).toBe(TRANSCRIPT_STATUS_CARD_RENDERERS);
+    expect(customization.overscan).toBe(0);
     expect(props.messages).toMatchObject([
       { id: 'user', role: 'user', content: 'hello' },
       {
@@ -165,9 +182,33 @@ describe('WebShellTranscript contract', () => {
     }
   });
 
+  it('can update one light preset without changing a second transcript or the host', () => {
+    const instance = (light: 'classic-light' | 'graphite-light') => (
+      <WebShellTranscript blocks={[]} theme="light" themePresets={{ light }} />
+    );
+    const host = document.documentElement.className;
+    const first = mount(instance('graphite-light'));
+    const second = mount(instance('graphite-light'));
+    const root = (container: HTMLElement) =>
+      container.querySelector('[data-web-shell-root]');
+    const before = root(first.container);
+    first.render(instance('classic-light'));
+    expect(root(first.container)).toBe(before);
+    expect(before?.getAttribute('data-web-shell-preset')).toBe('classic-light');
+    expect(latestObservation()).toMatchObject({
+      theme: 'light',
+      presetId: 'classic-light',
+    });
+    expect(root(second.container)?.getAttribute('data-web-shell-preset')).toBe(
+      'graphite-light',
+    );
+    expect(document.documentElement.className).toBe(host);
+  });
+
   it('provides visual customization without enabling interactive mode', () => {
     const renderToolHeaderExtra = vi.fn();
     const renderAssistantTurnFooter = vi.fn();
+    const artifact = { renderImage: vi.fn() };
     mount(
       <WebShellTranscript
         blocks={[]}
@@ -178,6 +219,7 @@ describe('WebShellTranscript contract', () => {
         collapseCompletedTurns={false}
         markdownTableMode="advanced"
         composerTagIcons={{ file: '/file.svg' }}
+        artifact={artifact}
         renderToolHeaderExtra={renderToolHeaderExtra}
         renderAssistantTurnFooter={renderAssistantTurnFooter}
       />,
@@ -195,6 +237,7 @@ describe('WebShellTranscript contract', () => {
       collapseCompletedTurns: false,
       markdownTableMode: 'advanced',
       composerTagIcons: { file: '/file.svg' },
+      artifact,
       renderToolHeaderExtra,
       renderAssistantTurnFooter,
     });
@@ -202,6 +245,129 @@ describe('WebShellTranscript contract', () => {
     expect(root?.classList.contains('dark')).toBe(false);
     expect(root?.lang).toBe('zh-CN');
     expect(root?.style.getPropertyValue('--chat-content-width')).toBe('720px');
+    expect(
+      root?.style.getPropertyValue('--chat-responsive-content-width'),
+    ).toBe('min(720px, clamp(440px, 85cqw, calc(100cqw - 128px)))');
+  });
+
+  it('shallow-memoizes the artifact customization object across parent rerenders', () => {
+    const renderImage = vi.fn();
+    const renderActions = vi.fn();
+    const { render } = mount(
+      <WebShellTranscript
+        blocks={[]}
+        artifact={{ renderImage, renderActions }}
+      />,
+    );
+    const firstCustomization = latestObservation().customization;
+    const firstArtifact = firstCustomization.artifact;
+
+    render(
+      <WebShellTranscript
+        blocks={[]}
+        artifact={{ renderImage, renderActions }}
+      />,
+    );
+    const secondCustomization = latestObservation().customization;
+    expect(secondCustomization.artifact).toBe(firstArtifact);
+    expect(secondCustomization).toBe(firstCustomization);
+  });
+
+  it('uses the non-virtualized, expanded document boundary', () => {
+    mount(
+      <WebShellTranscript
+        blocks={[]}
+        renderMode="document"
+        collapseCompletedTurns
+        markdownTableMode="advanced"
+        virtualScrollThreshold={1}
+      />,
+    );
+
+    const observation = latestObservation();
+    expect(observation.renderMode).toBe('document');
+    expect(observation.documentExpanded).toBe(true);
+    expect(observation.props.virtualScrollThreshold).toBe(
+      Number.MAX_SAFE_INTEGER,
+    );
+    expect(observation.props.hideSessionTimeline).toBe(true);
+    expect(observation.customization.collapseCompletedTurns).toBe(false);
+    expect(observation.customization.markdownTableMode).toBe('basic');
+    expect(
+      document
+        .querySelector('[data-web-shell-root]')
+        ?.getAttribute('data-transcript-render-mode'),
+    ).toBe('document');
+  });
+
+  it('projects the document-wide expansion state without changing render mode', () => {
+    mount(
+      <WebShellTranscript
+        blocks={[]}
+        renderMode="document"
+        documentExpanded={false}
+      />,
+    );
+
+    const observation = latestObservation();
+    expect(observation.renderMode).toBe('document');
+    expect(observation.documentExpanded).toBe(false);
+    expect(
+      document
+        .querySelector('[data-web-shell-root]')
+        ?.getAttribute('data-document-expanded'),
+    ).toBe('false');
+  });
+
+  it('uses safe tool projections only in document mode', () => {
+    const blocks: DaemonTranscriptBlock[] = [
+      {
+        id: 'write-block',
+        kind: 'tool',
+        toolCallId: 'write-call',
+        toolName: 'write_file',
+        title: 'Write file',
+        status: 'completed',
+        rawInput: {
+          file_path: 'src/generated.ts',
+          content: 'RAW_CONTENT\n',
+        },
+        rawOutput: { audit: 'RAW_RESULT' },
+        preview: {
+          kind: 'file_diff',
+          path: 'src/generated.ts',
+          newText: 'SAFE_CONTENT\n',
+        },
+        resultPreview: { kind: 'text', text: 'SAFE_RESULT' },
+        clientReceivedAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const view = mount(<WebShellTranscript blocks={blocks} />);
+
+    const readonlyMessage = latestObservation().props.messages[0];
+    const readonlyTool =
+      readonlyMessage?.role === 'tool_group'
+        ? readonlyMessage.tools[0]
+        : undefined;
+    expect(readonlyTool?.args).toEqual({
+      file_path: 'src/generated.ts',
+      content: 'RAW_CONTENT\n',
+    });
+    expect(readonlyTool?.rawOutput).toEqual({ audit: 'RAW_RESULT' });
+
+    view.render(<WebShellTranscript blocks={blocks} renderMode="document" />);
+    const documentMessage = latestObservation().props.messages[0];
+    const documentTool =
+      documentMessage?.role === 'tool_group'
+        ? documentMessage.tools[0]
+        : undefined;
+    expect(documentTool?.args).toEqual({
+      path: 'src/generated.ts',
+      newText: 'SAFE_CONTENT\n',
+    });
+    expect(documentTool?.rawOutput).toBe('SAFE_RESULT');
   });
 
   it('reconverts on language or block changes and supports an empty list', () => {
@@ -216,8 +382,20 @@ describe('WebShellTranscript contract', () => {
       content: getTranslator('zh-CN')('request.cancelled'),
     });
 
+    view.render(<WebShellTranscript blocks={blocks} language="ar" />);
+    expect(latestObservation().props.messages[0]).toMatchObject({
+      content: getTranslator('ar')('request.cancelled'),
+    });
+
     view.render(<WebShellTranscript blocks={[]} language="zh-CN" />);
     expect(latestObservation().props.messages).toEqual([]);
+  });
+
+  it('sets dir="rtl" and lang="ar" when language is ar', () => {
+    mount(<WebShellTranscript blocks={[]} language="ar" />);
+    const root = document.querySelector<HTMLElement>('[data-web-shell-root]');
+    expect(root?.lang).toBe('ar');
+    expect(root?.dir).toBe('rtl');
   });
 
   it('contains failures from the message tree in the public root boundary', () => {

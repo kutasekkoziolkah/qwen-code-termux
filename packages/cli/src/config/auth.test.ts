@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { AuthType } from '@qwen-code/qwen-code-core';
+import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
 import { vi } from 'vitest';
 import { validateAuthMethod } from './auth.js';
-import * as settings from './settings.js';
+import * as settings from '@qwen-code/settings/config/settings.js';
 
-vi.mock('./settings.js', () => ({
+vi.mock('@qwen-code/settings/config/settings.js', () => ({
   loadEnvironment: vi.fn(),
   loadSettings: vi.fn().mockReturnValue({
     merged: {},
@@ -43,6 +43,18 @@ describe('validateAuthMethod', () => {
   it('should return null for USE_OPENAI with default env key', () => {
     process.env['OPENAI_API_KEY'] = 'fake-key';
     expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
+  });
+
+  it('validates USE_OPENAI_RESPONSES with the default OpenAI API key', () => {
+    process.env['OPENAI_API_KEY'] = 'fake-key';
+
+    expect(validateAuthMethod(AuthType.USE_OPENAI_RESPONSES)).toBeNull();
+  });
+
+  it('reports the OpenAI API key requirement for USE_OPENAI_RESPONSES', () => {
+    expect(validateAuthMethod(AuthType.USE_OPENAI_RESPONSES)).toBe(
+      "Missing API key for OpenAI-compatible auth. Set settings.security.auth.apiKey, or set the 'OPENAI_API_KEY' environment variable.",
+    );
   });
 
   it('should return an error message for USE_OPENAI if no API key is available', () => {
@@ -92,6 +104,54 @@ describe('validateAuthMethod', () => {
     process.env['IDEALAB_KEY'] = 'idealab-key';
 
     expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
+  });
+
+  it('finds the canonical Responses entry during OpenAI preflight', () => {
+    vi.mocked(settings.loadSettings).mockReturnValue({
+      merged: {
+        model: { name: 'gpt-model' },
+        modelProviders: {
+          openai: [
+            { id: 'gpt-model', wireApi: 'responses', envKey: 'CUSTOM_API_KEY' },
+          ],
+        },
+      },
+    } as unknown as ReturnType<typeof settings.loadSettings>);
+    vi.stubEnv('CUSTOM_API_KEY', 'responses-key');
+
+    expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
+    expect(validateAuthMethod(AuthType.USE_OPENAI_RESPONSES)).toBeNull();
+  });
+
+  it('checks the effective API credential when both API routes share an id and URL', () => {
+    vi.mocked(settings.loadSettings).mockReturnValue({
+      merged: {
+        model: { name: 'gpt-model', baseUrl: 'https://example.test/v1' },
+        modelProviders: {
+          openai: [
+            {
+              id: 'gpt-model',
+              baseUrl: 'https://example.test/v1',
+              wireApi: 'chat-completions',
+              envKey: 'CHAT_KEY',
+            },
+            {
+              id: 'gpt-model',
+              baseUrl: 'https://example.test/v1',
+              wireApi: 'responses',
+              envKey: 'RESPONSES_KEY',
+            },
+          ],
+        },
+      },
+    } as unknown as ReturnType<typeof settings.loadSettings>);
+    vi.stubEnv('CHAT_KEY', 'chat-key');
+    vi.stubEnv('RESPONSES_KEY', '');
+
+    expect(validateAuthMethod(AuthType.USE_OPENAI)).toBeNull();
+    expect(validateAuthMethod(AuthType.USE_OPENAI_RESPONSES)).toContain(
+      "'RESPONSES_KEY'",
+    );
   });
 
   it('disambiguates by settings.model.baseUrl when providers share a model id', () => {
@@ -471,4 +531,18 @@ describe('validateAuthMethod', () => {
     const result = validateAuthMethod(AuthType.USE_OPENAI);
     expect(result).toContain('CUSTOM_API_KEY');
   });
+});
+
+describe('Qwen Subscription authentication', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([undefined, 'false', 'true'])(
+    'accepts subscription auth without an API key when DEV=%s',
+    (dev) => {
+      vi.stubEnv('DEV', false);
+      if (dev === undefined) delete process.env['DEV'];
+      else process.env['DEV'] = dev;
+      expect(validateAuthMethod('qwen-subscription')).toBeNull();
+    },
+  );
 });

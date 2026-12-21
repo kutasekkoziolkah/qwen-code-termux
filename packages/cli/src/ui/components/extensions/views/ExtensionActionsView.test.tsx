@@ -3,17 +3,17 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { act } from 'react';
 import { render } from 'ink-testing-library';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '@testing-library/react';
+import type { Config, Extension } from '@qwen-code/qwen-code-core';
 import {
   ExtensionUpdateState,
   SettingScope,
-  type Config,
-  type Extension,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/extension/extensionManager.js';
 import type { StatusMessage } from '../ExtensionsManagerDialog.js';
 import type { PluginDetailAction } from './PluginDetailView.js';
 import { ExtensionActionsView } from './ExtensionActionsView.js';

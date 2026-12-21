@@ -8,6 +8,7 @@
  * @fileoverview TaskStop tool — lets the model stop a background task.
  */
 
+import { codeModeFields } from '../code-mode/tool-call-runtime.js';
 import type { Config } from '../config/config.js';
 import { ToolErrorType } from './tool-error.js';
 import { ToolNames, ToolDisplayNames } from './tool-names.js';
@@ -68,6 +69,11 @@ class TaskStopInvocation extends BaseToolInvocation<
           llmContent:
             `Cancelled paused background agent "${taskId}".\n` +
             `Description: ${desc}`,
+          ...codeModeFields(() => ({
+            task_id: taskId,
+            kind: 'agent',
+            task_status: 'cancelled',
+          })),
           returnDisplay: `Cancelled: ${desc}`,
         };
       }
@@ -85,6 +91,11 @@ class TaskStopInvocation extends BaseToolInvocation<
           `Cancellation requested for background agent "${taskId}". ` +
           `A final task-notification carrying the agent's last result will ` +
           `follow.\nDescription: ${desc}`,
+        ...codeModeFields(() => ({
+          task_id: taskId,
+          kind: 'agent',
+          task_status: 'cancellation_requested',
+        })),
         returnDisplay: `Cancelled: ${desc}`,
       };
     }
@@ -112,6 +123,12 @@ class TaskStopInvocation extends BaseToolInvocation<
           `Final status will be visible via /tasks (text) or the interactive Background tasks dialog (focus the footer Background tasks pill, then Enter) once the process drains; ` +
           `captured output remains at ${shellEntry.outputPath}.\n` +
           `Command: ${shellEntry.command}`,
+        ...codeModeFields(() => ({
+          task_id: taskId,
+          kind: 'shell',
+          task_status: 'cancellation_requested',
+          output_file: shellEntry.outputPath,
+        })),
         returnDisplay: `Cancelled shell: ${shellEntry.command}`,
       };
     }
@@ -132,13 +149,18 @@ class TaskStopInvocation extends BaseToolInvocation<
           `Monitor "${taskId}" cancelled. ` +
           `Status is visible via /tasks (text) or the interactive Background tasks dialog (focus the footer Background tasks pill, then Enter).\n` +
           `Command: ${monitorEntry.command}`,
+        ...codeModeFields(() => ({
+          task_id: taskId,
+          kind: 'monitor',
+          task_status: 'cancelled',
+        })),
         returnDisplay: `Cancelled monitor: ${monitorEntry.description}`,
       };
     }
 
-    // MemoryManager memory tasks (dream + extract). Memory tasks live
+    // MemoryManager memory tasks (dream + migration + extract). Memory tasks live
     // outside the registry trio (MemoryManager owns its own task map).
-    // Only `dream` is cancellable — extract is short-lived and runs on
+    // Only `dream` and `migration` are cancellable — extract is short-lived and runs on
     // the request loop, so cancelling it would interfere with the
     // user's own turn. Surface a distinct error for known-but-not-
     // cancellable records so the model doesn't conclude the id was
@@ -146,11 +168,14 @@ class TaskStopInvocation extends BaseToolInvocation<
     const memoryManager = this.config.getMemoryManager();
     const memoryRecord = memoryManager.getTask(taskId);
     if (memoryRecord) {
-      if (memoryRecord.taskType !== 'dream') {
+      if (
+        memoryRecord.taskType !== 'dream' &&
+        memoryRecord.taskType !== 'migration'
+      ) {
         return {
           llmContent:
             `Error: Memory task "${taskId}" (${memoryRecord.taskType}) is ` +
-            `not cancellable. Only dream consolidation tasks support ` +
+            `not cancellable. Dream and migration tasks support ` +
             `cancellation; extract tasks run on the request loop and ` +
             `complete in milliseconds.`,
           returnDisplay: `Task not cancellable (${memoryRecord.taskType}).`,
@@ -161,7 +186,11 @@ class TaskStopInvocation extends BaseToolInvocation<
         };
       }
       if (memoryRecord.status !== 'running') {
-        return notRunningError('dream', taskId, memoryRecord.status);
+        return notRunningError(
+          memoryRecord.taskType,
+          taskId,
+          memoryRecord.status,
+        );
       }
       // cancelTask returns false if the AbortController is missing for
       // a running record (logic-level invariant violation; see
@@ -177,23 +206,28 @@ class TaskStopInvocation extends BaseToolInvocation<
         // scheduleDream.
         return {
           llmContent:
-            `Error: Dream task "${taskId}" could not be cancelled ` +
+            `Error: Memory ${memoryRecord.taskType} task "${taskId}" could not be cancelled ` +
             `(internal state inconsistency — abort controller missing).`,
-          returnDisplay: 'Dream cancellation failed (internal state).',
+          returnDisplay: `${memoryRecord.taskType} cancellation failed (internal state).`,
           error: {
-            message: `dream cancel failed: ${taskId}`,
+            message: `${memoryRecord.taskType} cancel failed: ${taskId}`,
             type: ToolErrorType.TASK_STOP_INTERNAL_ERROR,
           },
         };
       }
       return {
         llmContent:
-          `Cancellation requested for dream task "${taskId}". ` +
-          `The fork agent is being aborted; the consolidation lock will ` +
-          `be released as the agent unwinds. Status is visible via the ` +
+          `Cancellation requested for ${memoryRecord.taskType} task "${taskId}". ` +
+          `The fork agent is being aborted; task state will settle as it ` +
+          `unwinds. Status is visible via the ` +
           `interactive Background tasks dialog (focus the footer Background ` +
           `tasks pill, then Enter).`,
-        returnDisplay: `Cancelled dream: ${taskId}`,
+        ...codeModeFields(() => ({
+          task_id: taskId,
+          kind: memoryRecord.taskType,
+          task_status: 'cancellation_requested',
+        })),
+        returnDisplay: `Cancelled ${memoryRecord.taskType}: ${taskId}`,
       };
     }
 
@@ -209,7 +243,7 @@ class TaskStopInvocation extends BaseToolInvocation<
 }
 
 function notRunningError(
-  kind: 'agent' | 'shell' | 'monitor' | 'dream',
+  kind: 'agent' | 'shell' | 'monitor' | 'dream' | 'migration',
   taskId: string,
   status: string,
 ): ToolResult {
@@ -227,6 +261,8 @@ export class TaskStopTool extends BaseDeclarativeTool<
   TaskStopParams,
   ToolResult
 > {
+  override readonly codeModeResultSignature =
+    'task_id?: string; kind?: "agent" | "shell" | "monitor" | "dream" | "migration"; task_status?: "cancelled" | "cancellation_requested"; output_file?: string; truncated?: boolean';
   static readonly Name = ToolNames.TASK_STOP;
 
   constructor(private readonly config: Config) {

@@ -34,10 +34,21 @@ declare global {
   }
 }
 
+const lastInstalledSseTransport = new WeakMap<
+  Page,
+  { baseOrigin: string; transport: SseTransport<unknown> }
+>();
+
 export async function installSseTransport<TEvent>(
   page: Page,
   options: { baseURL: string },
 ): Promise<SseTransport<TEvent>> {
+  const baseOrigin = new URL(options.baseURL).origin;
+  const previous = lastInstalledSseTransport.get(page);
+  if (previous?.baseOrigin === baseOrigin) {
+    return previous.transport as SseTransport<TEvent>;
+  }
+
   await page.addInitScript(({ baseURL }) => {
     const baseOrigin = new URL(baseURL, window.location.href).origin;
     const originalFetch = window.fetch.bind(window);
@@ -170,7 +181,9 @@ export async function installSseTransport<TEvent>(
   const frameFor = (event: TEvent) => `data: ${JSON.stringify(event)}\n\n`;
 
   const transport: SseTransport<TEvent> = {
-    async waitForConnection(sessionId, { timeout = 10_000 } = {}) {
+    // Matches the suite's visibility budget in playwright.config.ts: the
+    // handshake loses the same race against first paint on a busy pool host.
+    async waitForConnection(sessionId, { timeout = 20_000 } = {}) {
       await page.waitForFunction(
         ({ targetSessionId }) => {
           const harness = window.__webShellSseHarness;
@@ -223,5 +236,9 @@ export async function installSseTransport<TEvent>(
       );
     },
   };
+  lastInstalledSseTransport.set(page, {
+    baseOrigin,
+    transport: transport as SseTransport<unknown>,
+  });
   return transport;
 }

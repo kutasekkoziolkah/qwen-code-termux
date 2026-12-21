@@ -1,5 +1,6 @@
-import 'katex/dist/katex.min.css';
+import { getSourceEntries } from './sources/sourceEntries';
 import '../styles/globals.css';
+import 'katex/dist/katex.min.css';
 import {
   useLayoutEffect,
   useMemo,
@@ -8,11 +9,17 @@ import {
   type CSSProperties,
   type ReactElement,
 } from 'react';
-import type { DaemonTranscriptBlock } from '@qwen-code/sdk/daemon';
+import type {
+  DaemonSessionArtifact,
+  DaemonTranscriptBlock,
+  SessionSource,
+  DaemonSessionAttachmentReference,
+} from '@qwen-code/sdk/daemon';
 import { CompactModeContext, TodoContextsProvider } from '../WebShellContexts';
 import {
   WebShellCustomizationProvider,
   type AssistantTurnFooterRenderer,
+  type WebShellArtifactCustomization,
   type ComposerTagRenderer,
   type MarkdownTableMode,
   type ToolHeaderExtraRenderer,
@@ -20,25 +27,40 @@ import {
   type UserMessageContentRenderer,
   type WebShellComposerTagIconMap,
   type WebShellMarkdownCustomization,
+  type WebShellSource,
+  type WebShellSourceReference,
+  type WebShellSourceIconResolver,
 } from '../customization';
 import { ErrorBoundary } from './ErrorBoundary';
 import { MessageList } from './MessageList';
+import { DaemonStatusCardsContext } from './messages/daemon-status-cards-context';
+import { TRANSCRIPT_STATUS_CARD_RENDERERS } from './messages/daemon-status-cards';
 import { RootErrorFallback } from './RootErrorFallback';
 import {
-  getTranslator,
   I18nProvider,
+  languageDirection,
   normalizeLanguage,
+  useTranslator,
   type WebShellLanguage,
 } from '../i18n';
-import { transcriptBlocksToLocalizedMessages } from '../hooks/useMessages';
+import { transcriptBlocksToLocalizedMessages } from '../adapters/localizedMessages';
 import { WebShellPortalRootContext } from '../portalRoot';
 import { computeTodoDetails, computeTodoTimeline } from '../utils/todos';
+import { useShallowMemo } from '../hooks/useShallowMemo';
 import {
   ThemeProvider,
   WebShellThemeId,
   type WebShellTheme,
 } from '../themeContext';
-import { TranscriptRenderModeProvider } from '../transcriptRenderMode';
+import {
+  resolvePreset,
+  syncPortalPreset,
+  type WebShellThemePresets,
+} from '../themes/presets';
+import {
+  TranscriptDocumentExpandedProvider,
+  TranscriptRenderModeProvider,
+} from '../transcriptRenderMode';
 import styles from '../App.module.css';
 import { McpAppHostContext } from '../mcpAppHostContext';
 
@@ -47,19 +69,52 @@ const CHAT_SHELL_HORIZONTAL_PADDING = 40;
 
 export interface WebShellTranscriptProps {
   blocks: readonly DaemonTranscriptBlock[];
+  renderMode?: 'readonly' | 'document';
   theme?: WebShellTheme;
-  language?: 'en' | 'zh-CN' | 'zh' | 'zh-cn';
+  themePresets?: WebShellThemePresets;
+  language?:
+    | 'en'
+    | 'zh-CN'
+    | 'zh'
+    | 'zh-cn'
+    | 'zh-TW'
+    | 'zh-tw'
+    | 'zh-HK'
+    | 'zh-hk'
+    | 'zh-Hant'
+    | 'zh-hant'
+    | 'zh-MO'
+    | 'zh-mo'
+    | 'ru'
+    | 'ru-ru'
+    | 'ar'
+    | 'ar-sa';
   className?: string;
   style?: CSSProperties;
   chatMaxWidth?: number;
   workspaceCwd?: string;
   compactThinking?: boolean;
+  documentExpanded?: boolean;
   collapseCompletedTurns?: boolean;
   markdownTableMode?: MarkdownTableMode;
   virtualScrollThreshold?: number;
+  /** Extra transcript rows to render on each side of the viewport when virtualized. Defaults to 15. */
+  overscan?: number;
   markdown?: WebShellMarkdownCustomization;
+  sourceSessionId?: string;
+  sources?: readonly SessionSource[];
+  sourceAttachments?: readonly DaemonSessionAttachmentReference[];
+  sourceReferences?: readonly WebShellSourceReference[];
+  getAssistantSourcesIcon?: WebShellSourceIconResolver;
+  onSourceOpen?: (source: WebShellSource) => void;
   composerTagIcons?: WebShellComposerTagIconMap;
   renderToolHeaderExtra?: ToolHeaderExtraRenderer;
+  artifact?: WebShellArtifactCustomization;
+  /**
+   * Artifacts keyed by the ID of the transcript block that starts each turn.
+   * Reuse the map while its contents are unchanged and pass a new map for updates.
+   */
+  turnArtifacts?: ReadonlyMap<string, readonly DaemonSessionArtifact[]>;
   parseUserMessageContent?: UserMessageContentParser;
   renderUserMessageContent?: UserMessageContentRenderer;
   renderComposerTag?: ComposerTagRenderer;
@@ -87,29 +142,45 @@ function getChatWidthStyle(chatMaxWidth: number | undefined): CSSProperties {
       ? chatMaxWidth
       : DEFAULT_CHAT_MAX_WIDTH;
   const contentWidth = `${width}px`;
-  const shellWidth = `calc(${contentWidth} + ${CHAT_SHELL_HORIZONTAL_PADDING}px)`;
+  // Reserve timeline gutters where they fit without over-shrinking phone layouts.
+  const responsiveContentWidth = `min(${contentWidth}, clamp(440px, 85cqw, calc(100cqw - 128px)))`;
+  const regularShellWidth = `calc(${contentWidth} + ${CHAT_SHELL_HORIZONTAL_PADDING}px)`;
+  const shellWidth = `calc(${responsiveContentWidth} + ${CHAT_SHELL_HORIZONTAL_PADDING}px)`;
   return {
     '--chat-regular-content-width': contentWidth,
-    '--chat-regular-shell-width': shellWidth,
+    '--chat-regular-shell-width': regularShellWidth,
     '--chat-content-width': contentWidth,
+    '--chat-responsive-content-width': responsiveContentWidth,
     '--chat-shell-width': shellWidth,
   } as CSSProperties;
 }
 
 function WebShellTranscriptContent({
   blocks,
+  renderMode = 'readonly',
   theme = WebShellThemeId.Dark,
+  themePresets,
   language,
   className,
   style,
   chatMaxWidth,
   workspaceCwd = '',
   compactThinking = false,
-  collapseCompletedTurns = true,
+  documentExpanded = true,
+  collapseCompletedTurns,
   markdownTableMode = 'basic',
   virtualScrollThreshold,
+  overscan,
   markdown,
+  sourceSessionId,
+  sources,
+  sourceAttachments,
+  sourceReferences,
+  getAssistantSourcesIcon,
+  onSourceOpen,
   composerTagIcons,
+  artifact: artifactProp,
+  turnArtifacts,
   renderToolHeaderExtra,
   parseUserMessageContent,
   renderUserMessageContent,
@@ -118,16 +189,26 @@ function WebShellTranscriptContent({
   renderAssistantTurnFooter,
   mcpAppBaseUrl,
 }: WebShellTranscriptProps): ReactElement {
+  const documentMode = renderMode === 'document';
+  const effectiveCollapseCompletedTurns =
+    !documentMode && (collapseCompletedTurns ?? true);
+  const effectiveMarkdownTableMode = documentMode ? 'basic' : markdownTableMode;
   const resolvedLanguage = resolveLanguage(language);
-  const t = useMemo(() => getTranslator(resolvedLanguage), [resolvedLanguage]);
+  const artifact = useShallowMemo(artifactProp);
+  const t = useTranslator(resolvedLanguage);
   const messages = useMemo(
-    () => transcriptBlocksToLocalizedMessages(blocks, t),
-    [blocks, t],
+    () => transcriptBlocksToLocalizedMessages(blocks, t, documentMode),
+    [blocks, documentMode, t],
+  );
+  const sourceEntries = useMemo(
+    () => getSourceEntries(sources ?? [], sourceAttachments ?? []),
+    [sources, sourceAttachments],
   );
   const todoDetails = useMemo(() => computeTodoDetails(messages), [messages]);
   const todoTimeline = useMemo(() => computeTodoTimeline(messages), [messages]);
   const customization = useMemo(
     () => ({
+      artifact,
       composerTagIcons,
       renderToolHeaderExtra,
       parseUserMessageContent,
@@ -136,16 +217,23 @@ function WebShellTranscriptContent({
       renderComposerTagTooltip,
       renderAssistantTurnFooter,
       compactThinking,
-      collapseCompletedTurns,
-      markdownTableMode,
+      collapseCompletedTurns: effectiveCollapseCompletedTurns,
+      markdownTableMode: effectiveMarkdownTableMode,
+      overscan,
       markdown,
+      sourceReferences,
+      getAssistantSourcesIcon,
     }),
     [
-      collapseCompletedTurns,
+      artifact,
+      effectiveCollapseCompletedTurns,
       compactThinking,
       composerTagIcons,
       markdown,
-      markdownTableMode,
+      sourceReferences,
+      getAssistantSourcesIcon,
+      effectiveMarkdownTableMode,
+      overscan,
       parseUserMessageContent,
       renderAssistantTurnFooter,
       renderComposerTag,
@@ -166,9 +254,14 @@ function WebShellTranscriptContent({
   ]
     .filter(Boolean)
     .join(' ');
+  const presetId = resolvePreset(theme, themePresets?.[theme]);
   const rootStyle = useMemo(
-    () => ({ ...style, ...getChatWidthStyle(chatMaxWidth) }),
-    [chatMaxWidth, style],
+    () => ({
+      colorScheme: theme,
+      ...style,
+      ...getChatWidthStyle(chatMaxWidth),
+    }),
+    [chatMaxWidth, style, theme],
   );
 
   useLayoutEffect(() => {
@@ -193,8 +286,9 @@ function WebShellTranscriptContent({
       const computedStyle = getComputedStyle(root);
       const nextNames = new Set<string>();
       portalRoot.dataset.webShellShadcn = '';
-      portalRoot.classList.toggle('dark', theme === WebShellThemeId.Dark);
+      syncPortalPreset(portalRoot, presetId);
       portalRoot.lang = resolvedLanguage;
+      portalRoot.dir = languageDirection(resolvedLanguage);
       for (let index = 0; index < computedStyle.length; index += 1) {
         const name = computedStyle[index];
         if (!name.startsWith('--')) continue;
@@ -218,7 +312,7 @@ function WebShellTranscriptContent({
     while (element) {
       observer.observe(element, {
         attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme', 'lang'],
+        attributeFilter: ['class', 'style', 'data-theme', 'lang', 'dir'],
       });
       element = element.parentElement;
     }
@@ -228,46 +322,71 @@ function WebShellTranscriptContent({
       window.removeEventListener('resize', scheduleSync);
       if (frameId !== null) cancelAnimationFrame(frameId);
     };
-  }, [portalRoot, resolvedLanguage, rootClassName, rootStyle, theme]);
+  }, [portalRoot, resolvedLanguage, rootClassName, rootStyle, presetId]);
 
   return (
-    <ThemeProvider value={theme}>
+    <ThemeProvider value={theme} themePresets={themePresets}>
       <I18nProvider language={resolvedLanguage}>
         <McpAppHostContext.Provider value={mcpAppBaseUrl}>
           <WebShellPortalRootContext.Provider value={portalRoot}>
-            <TranscriptRenderModeProvider value="readonly">
-              <WebShellCustomizationProvider value={customization}>
-                <TodoContextsProvider
-                  timeline={todoTimeline}
-                  details={todoDetails}
-                >
-                  {/* Embedded read-only transcript API (not the main chat):
-                      keep tool groups unmerged so hosts see the full record,
-                      independent of the main app's always-on compact view. */}
-                  <CompactModeContext.Provider value={false}>
-                    <div
-                      ref={rootRef}
-                      className={rootClassName}
-                      style={rootStyle}
-                      data-web-shell-root
-                      data-web-shell-shadcn
-                      lang={resolvedLanguage}
+            <TranscriptRenderModeProvider value={renderMode}>
+              <TranscriptDocumentExpandedProvider value={documentExpanded}>
+                <WebShellCustomizationProvider value={customization}>
+                  <TodoContextsProvider
+                    timeline={todoTimeline}
+                    details={todoDetails}
+                  >
+                    <DaemonStatusCardsContext.Provider
+                      value={TRANSCRIPT_STATUS_CARD_RENDERERS}
                     >
-                      <div
-                        className={`${styles.content} ${styles.contentHasMessages}`}
-                      >
-                        <MessageList
-                          messages={messages}
-                          pendingApproval={null}
-                          isResponding={false}
-                          workspaceCwd={workspaceCwd}
-                          virtualScrollThreshold={virtualScrollThreshold}
-                        />
-                      </div>
-                    </div>
-                  </CompactModeContext.Provider>
-                </TodoContextsProvider>
-              </WebShellCustomizationProvider>
+                      {/* Embedded read-only transcript API (not the main chat):
+                        keep tool groups unmerged so hosts see the full record,
+                        independent of the main app's always-on compact view. */}
+                      <CompactModeContext.Provider value={false}>
+                        <div
+                          ref={rootRef}
+                          className={rootClassName}
+                          style={rootStyle}
+                          data-web-shell-root
+                          data-web-shell-preset={presetId}
+                          data-web-shell-shadcn
+                          data-transcript-render-mode={renderMode}
+                          data-document-expanded={
+                            documentMode ? String(documentExpanded) : undefined
+                          }
+                          lang={resolvedLanguage}
+                          dir={languageDirection(resolvedLanguage)}
+                        >
+                          <div
+                            className={`${styles.content} ${styles.contentHasMessages}`}
+                          >
+                            <MessageList
+                              messages={messages}
+                              sourceSessionId={sourceSessionId}
+                              turnArtifacts={
+                                documentMode ? undefined : turnArtifacts
+                              }
+                              sourceEntries={
+                                documentMode ? undefined : sourceEntries
+                              }
+                              onSourceOpen={onSourceOpen}
+                              pendingApproval={null}
+                              isResponding={false}
+                              workspaceCwd={workspaceCwd}
+                              virtualScrollThreshold={
+                                documentMode
+                                  ? Number.MAX_SAFE_INTEGER
+                                  : virtualScrollThreshold
+                              }
+                              hideSessionTimeline={documentMode}
+                            />
+                          </div>
+                        </div>
+                      </CompactModeContext.Provider>
+                    </DaemonStatusCardsContext.Provider>
+                  </TodoContextsProvider>
+                </WebShellCustomizationProvider>
+              </TranscriptDocumentExpandedProvider>
             </TranscriptRenderModeProvider>
           </WebShellPortalRootContext.Provider>
         </McpAppHostContext.Provider>

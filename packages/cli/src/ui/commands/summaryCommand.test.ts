@@ -11,17 +11,17 @@ import path from 'node:path';
 import { summaryCommand } from './summaryCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import type { CommandContext } from './types.js';
-import { runSideQuery } from '@qwen-code/qwen-code-core';
+import { runSideQuery } from '@qwen-code/qwen-code-core/utils/sideQuery.js';
+import type { Content } from '@google/genai';
+import { getAutoMemorySnapshot } from '@qwen-code/qwen-code-core/memory/request-context.js';
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    getProjectSummaryPrompt: () => 'summary prompt',
-    runSideQuery: vi.fn(async () => ({ text: 'SUMMARY BODY' })),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/core/prompts.js', () => ({
+  getProjectSummaryPrompt: () => 'summary prompt',
+}));
+
+vi.mock('@qwen-code/qwen-code-core/utils/sideQuery.js', () => ({
+  runSideQuery: vi.fn(async () => ({ text: 'SUMMARY BODY' })),
+}));
 
 const makeContext = (projectRoot: string): CommandContext => {
   const chat = {
@@ -34,8 +34,9 @@ const makeContext = (projectRoot: string): CommandContext => {
   };
   const config = {
     getProjectRoot: () => projectRoot,
-    getGeminiClient: () => ({ getChat: () => chat }),
+    getLlmClient: () => ({ getChat: () => chat }),
     getModel: () => 'test-model',
+    getAutoMemoryContext: () => '',
   };
   return createMockCommandContext({
     executionMode: 'non_interactive',
@@ -99,6 +100,67 @@ describe('summaryCommand custom export path', () => {
       const stat = await fs.stat(path.dirname(fullPath));
       expect(stat.mode & 0o777).toBe(0o700);
     }
+  });
+
+  it.each(['CURRENT_CATALOG', ''])(
+    'projects retained snapshots before appending the current catalog %j',
+    async (catalog) => {
+      const context = makeContext(projectRoot);
+      const config = context.services.config!;
+      const history: Content[] = [
+        {
+          role: 'user',
+          parts: [
+            { text: 'real prompt' },
+            getAutoMemorySnapshot([], 'OLD_CATALOG')!,
+          ],
+        },
+        { role: 'model', parts: [{ text: 'answer' }] },
+        {
+          role: 'user',
+          parts: [getAutoMemorySnapshot([], 'CURRENT_CATALOG')!],
+        },
+      ];
+      const original = structuredClone(history);
+      vi.spyOn(
+        config.getLlmClient().getChat(),
+        'getHistoryShallow',
+      ).mockReturnValue(history);
+      vi.spyOn(config, 'getAutoMemoryContext').mockReturnValue(catalog);
+      await summaryCommand.action?.(context, '');
+      expect(runSideQuery).toHaveBeenCalledOnce();
+      const contents = vi.mocked(runSideQuery).mock.calls[0][1].contents;
+      const texts = contents.flatMap(
+        (entry) => entry.parts?.map((part) => part.text) ?? [],
+      );
+      expect(texts).toContain('real prompt');
+      expect(texts.filter((text) => text === 'CURRENT_CATALOG')).toHaveLength(
+        catalog ? 1 : 0,
+      );
+      expect(JSON.stringify(contents)).not.toContain('OLD_CATALOG');
+      expect(JSON.stringify(contents)).not.toContain(
+        'qwen-code:memory-catalog-snapshot',
+      );
+      if (!catalog)
+        expect(JSON.stringify(contents)).not.toContain('CURRENT_CATALOG');
+      expect(history).toEqual(original);
+    },
+  );
+
+  it('appends the memory catalog after the summary prompt', async () => {
+    const context = makeContext(projectRoot);
+    (
+      context.services.config as unknown as {
+        getAutoMemoryContext: () => string;
+      }
+    ).getAutoMemoryContext = () => 'CATALOG SENTINEL';
+    await summaryCommand.action?.(context, '');
+    const last = vi.mocked(runSideQuery).mock.calls[0][1].contents.at(-1);
+    expect(last?.role).toBe('user');
+    expect(last?.parts?.map((part) => part.text)).toEqual([
+      'summary prompt',
+      'CATALOG SENTINEL',
+    ]);
   });
 
   it('overwrites a hand-written file at the default path', async () => {
@@ -578,8 +640,9 @@ describe('summaryCommand custom export path', () => {
     };
     const config = {
       getProjectRoot: () => projectRoot,
-      getGeminiClient: () => ({ getChat: () => chat }),
+      getLlmClient: () => ({ getChat: () => chat }),
       getModel: () => 'test-model',
+      getAutoMemoryContext: () => '',
     };
     const context = createMockCommandContext({
       executionMode: 'interactive',

@@ -1,5 +1,6 @@
 import { FolderXIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { languageDirection, type WebShellLanguage } from '../i18n';
 import { Button } from './ui/button';
 import {
   Empty,
@@ -13,9 +14,10 @@ import {
 interface WorkspaceUnavailableStateProps {
   title: string;
   description: string;
-  actionLabel: string;
-  onAction: () => void;
+  actionLabel?: string;
+  onAction?: () => void;
   theme?: 'dark' | 'light';
+  language?: WebShellLanguage;
   icon?: ReactNode;
 }
 
@@ -25,12 +27,16 @@ export function WorkspaceUnavailableState({
   actionLabel,
   onAction,
   theme,
+  language = 'en',
   icon,
 }: WorkspaceUnavailableStateProps) {
   return (
     <div
       data-web-shell-root
+      data-web-shell-chrome
       data-web-shell-shadcn
+      lang={language}
+      dir={languageDirection(language)}
       className={`flex min-h-48 w-full items-center justify-center p-4 ${theme === 'dark' ? 'dark' : ''}`}
     >
       <Empty className="border">
@@ -39,9 +45,11 @@ export function WorkspaceUnavailableState({
           <EmptyTitle>{title}</EmptyTitle>
           <EmptyDescription>{description}</EmptyDescription>
         </EmptyHeader>
-        <EmptyContent>
-          <Button onClick={onAction}>{actionLabel}</Button>
-        </EmptyContent>
+        {actionLabel && onAction ? (
+          <EmptyContent>
+            <Button onClick={onAction}>{actionLabel}</Button>
+          </EmptyContent>
+        ) : null}
       </Empty>
     </div>
   );

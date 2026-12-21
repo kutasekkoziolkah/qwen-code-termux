@@ -1,4 +1,5 @@
-import { fork } from 'node:child_process';
+import { aotBundleDir } from '@qwen-code/qwen-code-core/utils/bundlePaths.js';
+import { fork, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -13,12 +14,13 @@ import type { ServeChannelSelection } from './types.js';
 import {
   CHANNEL_DAEMON_WORKER_SENTINEL,
   CHANNEL_WORKER_HEARTBEAT_INTERVAL_MS,
+  MANAGED_RUNTIME_BROKER_TOKEN_ENV,
   QWEN_DAEMON_TOKEN_ENV,
   QWEN_DAEMON_URL_ENV,
   QWEN_DAEMON_WORKSPACE_ENV,
   QWEN_SERVER_TOKEN_ENV,
 } from './channel-worker-env.js';
-import { sanitizeLogText } from '@qwen-code/channel-base';
+import { sanitizeLogText } from '@qwen-code/channel-base/sanitize';
 import type { ChannelWebhookTask } from '@qwen-code/channel-base';
 import {
   CHANNEL_WORKER_KILL_GRACE_MS,
@@ -44,7 +46,7 @@ import {
   type ChannelDeliveryAccepted,
   type ChannelDeliveryErrorCode,
   type ChannelDeliveryRequest,
-} from '../runtime/channel-delivery-ipc.js';
+} from '@qwen-code/serve/support/runtime/channel-delivery-ipc.js';
 import {
   createWorkerDiagnosticRedactor,
   normalizeWorkerDiagnostic,
@@ -242,7 +244,7 @@ export interface CreateChannelWorkerSupervisorOptions {
    * so rotating this file in place invalidates the merged bundle and rebuilds
    * it from the NEW contents — the same restart loop. Either way, rotating
    * `--tls-cert` requires a daemon restart; see the HTTPS / TLS notes in
-   * docs/users/qwen-serve.md.
+   * docs/users/qwen-serve-security.md.
    */
   tlsCaCertPath?: string;
   startupTimeoutMs?: number;
@@ -264,10 +266,7 @@ export interface CreateChannelWorkerSupervisorOptions {
 }
 
 function selectionChannelArgs(selection: ServeChannelSelection): string[] {
-  return channelSelectionNames(selection).flatMap((name) => [
-    '--channel',
-    name,
-  ]);
+  return channelSelectionNames(selection).map((name) => `--channel=${name}`);
 }
 
 function defaultSpawnWorker(
@@ -279,12 +278,12 @@ function defaultSpawnWorker(
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'];
   },
 ): ChannelWorkerChild {
-  const child = fork(argv[0]!, argv.slice(1), {
-    execPath,
-    cwd: options.cwd,
-    env: options.env,
-    stdio: options.stdio,
-  });
+  // Bun implements fork() by re-entering the runtime through BUN_BE_BUN, which
+  // a compiled AOT application does not carry, so relaunch the application
+  // directly and keep the IPC channel the worker reports readiness over.
+  const child = aotBundleDir()
+    ? spawn(execPath, argv, options)
+    : fork(argv[0]!, argv.slice(1), { execPath, ...options });
   return child as ChildProcess & ChannelWorkerChild;
 }
 
@@ -665,6 +664,7 @@ function createWorkerEnv(opts: {
   delete env[QWEN_SERVER_TOKEN_ENV];
   delete env[QWEN_DAEMON_TOKEN_ENV];
   delete env[EXTERNAL_TOOL_GUARD_TOKEN_ENV];
+  delete env[MANAGED_RUNTIME_BROKER_TOKEN_ENV];
   if (opts.daemonToken) {
     env[QWEN_DAEMON_TOKEN_ENV] = opts.daemonToken;
   }
@@ -1056,7 +1056,7 @@ export function createChannelWorkerSupervisor(
   const launch = async (kind: 'initial' | 'restart'): Promise<void> => {
     clearStaleHeartbeatTimer();
     const argv = [
-      opts.cliEntryPath,
+      ...(aotBundleDir() ? [] : [opts.cliEntryPath]),
       'channel',
       'daemon-worker',
       ...selectionChannelArgs(opts.selection),

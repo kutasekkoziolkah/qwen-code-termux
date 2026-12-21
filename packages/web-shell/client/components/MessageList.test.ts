@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { Message, TurnCollapseHead } from '../adapters/types';
+import type { ACPToolCall, Message, TurnCollapseHead } from '../adapters/types';
 import {
   attachTurnOutputs,
+  applyBackgroundRoundCollapse,
   applyTurnCollapse,
   findDisplayItemIndex,
   findTurnIdForIndex,
@@ -72,7 +73,12 @@ function makeSystemMessage(id: string): Message {
   return { id, role: 'system', content: 'heads up', variant: 'error' };
 }
 
-function makeBackgroundNotification(id: string, toolUseId?: string): Message {
+function makeBackgroundNotification(
+  id: string,
+  toolUseId?: string,
+  status = 'completed',
+  timestamp?: number,
+): Message {
   return {
     id,
     role: 'system',
@@ -81,9 +87,10 @@ function makeBackgroundNotification(id: string, toolUseId?: string): Message {
     source: 'background_notification',
     data: {
       kind: 'agent',
-      status: 'completed',
+      status,
       ...(toolUseId ? { toolUseId } : {}),
     },
+    ...(timestamp !== undefined ? { timestamp } : {}),
   };
 }
 
@@ -350,6 +357,80 @@ describe('groupParallelAgents', () => {
     }
   });
 
+  it('normalizes matched terminal agent notifications before grouping', () => {
+    const items = groupParallelAgents([
+      makeBackgroundAgentToolGroup('a1'),
+      makeBackgroundAgentToolGroup('a2'),
+      makeBackgroundNotification('done-a1', 'call-a1'),
+      makeBackgroundNotification('done-a2', 'call-a2'),
+    ]);
+
+    expect(items[0]).toMatchObject({
+      type: 'parallel_agents',
+      agents: [{ status: 'completed' }, { status: 'completed' }],
+    });
+  });
+
+  it.each([
+    ['failed', 'failed', 'background'],
+    ['cancelled', 'completed', 'cancelled'],
+    ['canceled', 'completed', 'cancelled'],
+  ] as const)(
+    'normalizes a %s agent notification before grouping',
+    (notificationStatus, toolStatus, rawStatus) => {
+      const items = groupParallelAgents([
+        makeBackgroundAgentToolGroup('a1'),
+        makeBackgroundNotification(
+          'done-a1',
+          'call-a1',
+          notificationStatus,
+          1_234,
+        ),
+      ]);
+
+      expect(items[0]).toMatchObject({
+        type: 'message',
+        message: {
+          role: 'tool_group',
+          tools: [
+            {
+              status: toolStatus,
+              endTime: 1_234,
+              rawOutput: {
+                type: 'task_execution',
+                taskDescription: 'task a1',
+                status: rawStatus,
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  it('does not normalize an explicitly non-terminal agent notification', () => {
+    const items = groupParallelAgents([
+      makeBackgroundAgentToolGroup('a1'),
+      {
+        id: 'running-a1',
+        role: 'system',
+        content: 'Background agent is still running.',
+        variant: 'info',
+        source: 'background_notification',
+        data: {
+          kind: 'agent',
+          status: 'in_progress',
+          toolUseId: 'call-a1',
+        },
+      },
+    ]);
+
+    expect(items[0]).toMatchObject({
+      type: 'message',
+      message: { role: 'tool_group', tools: [{ status: 'pending' }] },
+    });
+  });
+
   it('preserves background thought narration when it is not between launches', () => {
     const msgs = [
       makeBackgroundAgentToolGroup('a1'),
@@ -366,6 +447,16 @@ describe('groupParallelAgents', () => {
     }
   });
 });
+
+function labelsOf(items: DisplayItem[]): string[] {
+  return items.map((item) =>
+    item.type === 'message'
+      ? item.message.id
+      : item.type === 'turn_outputs'
+        ? 'turn_outputs'
+        : item.type,
+  );
+}
 
 describe('attachTurnOutputs', () => {
   it('keeps outputs for a transcript that starts before a user turn', () => {
@@ -425,6 +516,146 @@ describe('attachTurnOutputs', () => {
       turnId: 'x1',
       changes,
     });
+  });
+
+  it('keeps the turn outputs above a trailing recap message', () => {
+    const message = makeMultiToolGroup('tg1');
+    const recap: Extract<Message, { role: 'system' }> = {
+      id: 'local-recap-1',
+      role: 'system',
+      content: '※ Recap: earlier work',
+      variant: 'info',
+      source: 'recap',
+    };
+    const changes: TurnOutputFileChange[] = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        toolCallId: 'call-tg1-a',
+        diffs: [{ oldText: 'one\n', newText: 'two\n' }],
+      },
+    ];
+
+    const items = attachTurnOutputs(
+      [
+        { type: 'message', key: message.id, message },
+        { type: 'message', key: recap.id, message: recap },
+      ],
+      false,
+      new Map([[message.id, changes]]),
+    );
+
+    expect(labelsOf(items)).toEqual(['tg1', 'turn_outputs', 'local-recap-1']);
+  });
+
+  it('keeps a turn boundary outputs row above the recap that follows it', () => {
+    const first = makeUserMessage('u1');
+    const recap: Extract<Message, { role: 'system' }> = {
+      id: 'local-recap-1',
+      role: 'system',
+      content: '※ Recap: earlier work',
+      variant: 'info',
+      source: 'recap',
+    };
+    const second = makeUserMessage('u2');
+    const changes: TurnOutputFileChange[] = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        toolCallId: 'call-u1-a',
+        diffs: [{ oldText: 'one\n', newText: 'two\n' }],
+      },
+    ];
+
+    const items = attachTurnOutputs(
+      [
+        { type: 'message', key: first.id, message: first },
+        { type: 'message', key: recap.id, message: recap },
+        { type: 'message', key: second.id, message: second },
+      ],
+      false,
+      new Map([[first.id, changes]]),
+    );
+
+    expect(labelsOf(items)).toEqual([
+      'u1',
+      'turn_outputs',
+      'local-recap-1',
+      'u2',
+    ]);
+  });
+
+  it('keeps the turn outputs above a recap that a later status message follows', () => {
+    const message = makeMultiToolGroup('tg1');
+    const recap: Extract<Message, { role: 'system' }> = {
+      id: 'local-recap-1',
+      role: 'system',
+      content: '※ Recap: earlier work',
+      variant: 'info',
+      source: 'recap',
+    };
+    const notice: Extract<Message, { role: 'system' }> = {
+      id: 'bg-1',
+      role: 'system',
+      content: 'Background agent completed.',
+      variant: 'info',
+      source: 'background_notification',
+    };
+    const changes: TurnOutputFileChange[] = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        toolCallId: 'call-tg1-a',
+        diffs: [{ oldText: 'one\n', newText: 'two\n' }],
+      },
+    ];
+
+    const items = attachTurnOutputs(
+      [
+        { type: 'message', key: message.id, message },
+        { type: 'message', key: recap.id, message: recap },
+        { type: 'message', key: notice.id, message: notice },
+      ],
+      false,
+      new Map([[message.id, changes]]),
+    );
+
+    expect(labelsOf(items)).toEqual([
+      'tg1',
+      'turn_outputs',
+      'local-recap-1',
+      'bg-1',
+    ]);
+  });
+
+  it('keeps the turn outputs last when no recap trails the turn', () => {
+    const message = makeMultiToolGroup('tg1');
+    const notice: Extract<Message, { role: 'system' }> = {
+      id: 'bg-1',
+      role: 'system',
+      content: 'Background agent completed.',
+      variant: 'info',
+      source: 'background_notification',
+    };
+    const changes: TurnOutputFileChange[] = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        toolCallId: 'call-tg1-a',
+        diffs: [{ oldText: 'one\n', newText: 'two\n' }],
+      },
+    ];
+
+    const items = attachTurnOutputs(
+      [
+        { type: 'message', key: message.id, message },
+        { type: 'message', key: notice.id, message: notice },
+      ],
+      false,
+      new Map([[message.id, changes]]),
+    );
+
+    expect(labelsOf(items)).toEqual(['tg1', 'bg-1', 'turn_outputs']);
   });
 });
 
@@ -1023,6 +1254,7 @@ describe('getDisplayItemVirtualKey', () => {
     expect(
       getDisplayItemVirtualKey({
         type: 'turn_collapse',
+        tools: [],
         key: 'u1',
         turnCollapse: {
           turnId: 'u1',
@@ -1035,6 +1267,7 @@ describe('getDisplayItemVirtualKey', () => {
     expect(
       getDisplayItemVirtualKey({
         type: 'turn_collapse',
+        tools: [],
         key: 'u1',
         turnCollapse: {
           turnId: 'u1',
@@ -1093,6 +1326,28 @@ describe('findDisplayItemIndex', () => {
     expect(findDisplayItemIndex(items, 'g2', 'call-x')).toBe(-1);
   });
 
+  it('disambiguates repeated call ids by persisted records', () => {
+    const g1: Message = {
+      id: 'g-1',
+      role: 'tool_group',
+      sourceRecordIds: ['rec-a'],
+      tools: [{ callId: 'call_1', toolName: 'Read', status: 'completed' }],
+    };
+    const g2: Message = {
+      id: 'g-2',
+      role: 'tool_group',
+      sourceRecordIds: ['rec-b'],
+      tools: [{ callId: 'call_1', toolName: 'Read', status: 'completed' }],
+    };
+    const items = groupParallelAgents([g1, g2]);
+    // The call-id scan runs first (split segments keep the original id on
+    // segment 0); without records it lands on the first occurrence.
+    expect(findDisplayItemIndex(items, 'g-2', 'call_1')).toBe(0);
+    expect(findDisplayItemIndex(items, 'gone', 'call_1', ['rec-b'])).toBe(1);
+    expect(findDisplayItemIndex(items, 'gone', 'call_1')).toBe(0);
+    expect(findDisplayItemIndex(items, 'g-2')).toBe(1);
+  });
+
   it('finds tool calls grouped into a parallel agents row', () => {
     const items = groupParallelAgents([
       makeAgentToolGroup('a1'),
@@ -1108,6 +1363,7 @@ describe('findDisplayItemIndex', () => {
       { type: 'message', key: 'msg-u1', message: makeUserMessage('u1') },
       {
         type: 'turn_collapse',
+        tools: [],
         key: 'tc-u1',
         turnCollapse: {
           turnId: 'u1',
@@ -1133,6 +1389,7 @@ function collapseItems(
     waitForUnmatchedAgentCompletions: boolean;
     terminalBackgroundShellTaskIds: ReadonlySet<string>;
     automaticallyExpandedAgentKeys: ReadonlySet<string>;
+    paginatedExpanded: ReadonlySet<string>;
     enabled: boolean;
   }> = {},
 ): DisplayItem[] {
@@ -1145,6 +1402,7 @@ function collapseItems(
       opts.waitForUnmatchedAgentCompletions ?? true,
     terminalBackgroundShellTaskIds: opts.terminalBackgroundShellTaskIds,
     automaticallyExpandedAgentKeys: opts.automaticallyExpandedAgentKeys,
+    paginatedExpanded: opts.paginatedExpanded,
     enabled: opts.enabled ?? true,
   });
 }
@@ -1190,6 +1448,33 @@ describe('applyTurnCollapse', () => {
     expect(collapseOf(out, 1)).toBeUndefined();
   });
 
+  it('keeps both segments of a final answer split by a completion and a Mod log', () => {
+    const items = groupParallelAgents([
+      makeUserMessage('u1'),
+      makeMultiToolGroup('g1'),
+      makeAssistantMessage('a1'),
+      {
+        id: 'completion',
+        role: 'system',
+        variant: 'info',
+        source: 'background_task_completed',
+        content: 'Background task completed',
+      },
+      {
+        id: 'mod-log',
+        role: 'system',
+        variant: 'info',
+        source: 'mod_log',
+        content: '[Mod diagnostics] message',
+      },
+      makeAssistantMessage('a2'),
+    ]);
+
+    const out = collapseItems(items);
+    expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'a1', 'mod-log', 'a2']);
+    expect(collapseOf(out, 0)?.collapsed).toBe(true);
+  });
+
   it('folds vision bridge notices and restores them when expanded', () => {
     const items = groupParallelAgents([
       makeUserMessage('u1'),
@@ -1218,6 +1503,50 @@ describe('applyTurnCollapse', () => {
       collapsed: false,
       hiddenCount: 1,
     });
+  });
+
+  it('keeps a turn expanded when its tail was shown before pagination completed its head', () => {
+    const items = groupParallelAgents([
+      makeUserMessage('u1'),
+      makeMultiToolGroup('g1'),
+      makeAssistantMessage('a1'),
+      makeUserMessage('u2'),
+      makeMultiToolGroup('g2'),
+      makeAssistantMessage('a2'),
+    ]);
+    const out = collapseItems(items, {
+      paginatedExpanded: new Set(['u1']),
+    });
+    // The pagination-completed turn stays open (its steps are visible); the
+    // following complete turn still collapses as usual.
+    expect(rowIds(out)).toEqual([
+      'u1',
+      'tc-u1',
+      'g1',
+      'a1',
+      'u2',
+      'tc-u2',
+      'a2',
+    ]);
+    expect(collapseOf(out, 0)).toMatchObject({
+      collapsed: false,
+      hiddenCount: 1,
+    });
+    expect(collapseOf(out, 4)).toMatchObject({ collapsed: true });
+  });
+
+  it('lets an explicit user toggle override the pagination keep-open', () => {
+    const items = groupParallelAgents([
+      makeUserMessage('u1'),
+      makeMultiToolGroup('g1'),
+      makeAssistantMessage('a1'),
+    ]);
+    const out = collapseItems(items, {
+      paginatedExpanded: new Set(['u1']),
+      overrides: new Map([['u1', false]]),
+    });
+    expect(rowIds(out)).toEqual(['u1', 'tc-u1', 'a1']);
+    expect(collapseOf(out, 0)).toMatchObject({ collapsed: true });
   });
 
   it('keeps every row but still tags the head when the turn is expanded', () => {
@@ -2726,5 +3055,1026 @@ describe('findTurnIdForIndex', () => {
       'shell',
       'shell',
     ]);
+  });
+});
+
+it('retains a complete main reply when a later background tool-only execution ends', () => {
+  const messages: Message[] = [
+    makeUserMessage('u1'),
+    makeAssistantMessage('main-reply'),
+    {
+      id: 'marker',
+      role: 'system',
+      variant: 'info',
+      source: 'background_notification_turn_started',
+      content: 'Background result',
+    },
+    makeMultiToolGroup('automatic-read'),
+    makeUserMessage('u2'),
+    makeAssistantMessage('next-reply'),
+  ];
+  const rows = collapseItems(groupParallelAgents(messages));
+  expect(
+    rows.some(
+      (item) => item.type === 'message' && item.message.id === 'main-reply',
+    ),
+  ).toBe(true);
+  expect(
+    rows.some(
+      (item) => item.type === 'message' && item.message.id === 'marker',
+    ),
+  ).toBe(false);
+  const ordinary = collapseItems(
+    groupParallelAgents(messages.filter((message) => message.id !== 'marker')),
+  );
+  expect(
+    ordinary.some(
+      (item) => item.type === 'message' && item.message.id === 'main-reply',
+    ),
+  ).toBe(false);
+});
+
+describe('background completion markers', () => {
+  it.each(['agent', 'shell', 'peer'] as const)(
+    'folds a %s result marker even when it is the only step',
+    (kind) => {
+      const items = groupParallelAgents([
+        makeUserMessage('u1'),
+        {
+          id: 'result',
+          role: 'system',
+          source: 'background_notification_turn_started',
+          variant: 'info',
+          content: 'Task result',
+          backgroundTurn: {
+            turnId: 'auto-task',
+            taskId: 'task',
+            kind,
+            startedAt: 100,
+          },
+        },
+        makeAssistantMessage('answer'),
+      ]);
+      const collapsed = collapseItems(items);
+      expect(rowIds(collapsed)).toEqual(['u1', 'tc-u1', 'answer']);
+      expect(collapseOf(collapsed, 'u1')).toMatchObject({
+        collapsed: true,
+        hiddenCount: 1,
+      });
+      expect(
+        rowIds(collapseItems(items, { overrides: new Map([['u1', true]]) })),
+      ).toEqual(['u1', 'tc-u1', 'result', 'answer']);
+    },
+  );
+
+  it.each(['agent', 'shell'] as const)(
+    'reconciles a consumed %s completion from the transcript producer without a task record',
+    async (kind) => {
+      const {
+        normalizeDaemonEvent,
+        createDaemonTranscriptState,
+        reduceDaemonTranscriptEvents,
+      } = await import('@qwen-code/sdk/daemon');
+      const { transcriptBlocksToDaemonMessages } = await import(
+        '../adapters/transcriptToMessages'
+      );
+      const backgroundTurn = {
+        turnId: 'auto-without-task-record',
+        taskId: 'bg_1234abcd',
+        kind,
+        toolUseId: 'call-a1',
+        startedAt: 100,
+      };
+      const state = reduceDaemonTranscriptEvents(
+        createDaemonTranscriptState({ now: 1 }),
+        normalizeDaemonEvent({
+          v: 1,
+          id: 1,
+          type: 'session_update',
+          promptId: backgroundTurn.turnId,
+          data: {
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Task result received' },
+              _meta: {
+                source: 'background_notification_turn_started',
+                backgroundTurn,
+              },
+            },
+          },
+        }),
+        { now: 100 },
+      );
+      const markers = transcriptBlocksToDaemonMessages(state.blocks);
+      expect(markers).toHaveLength(1);
+      expect(markers[0]).toMatchObject({
+        source: 'background_notification_turn_started',
+        data: { ...backgroundTurn, backgroundTask: undefined },
+      });
+      const launch =
+        kind === 'agent'
+          ? makeBackgroundAgentToolGroup('a1')
+          : makeBackgroundShellToolGroup('shell', backgroundTurn.taskId);
+      const messages: Message[] = [
+        makeUserMessage('u1'),
+        launch,
+        makeAssistantMessage('launched'),
+        makeUserMessage('u2'),
+        makeMultiToolGroup('other'),
+        makeAssistantMessage('other-answer'),
+      ];
+      expect(
+        collapseOf(collapseItems(groupParallelAgents(messages)), 'u1')
+          ?.collapsed,
+      ).toBe(false);
+      const collapsed = collapseItems(
+        groupParallelAgents([
+          ...messages,
+          ...markers,
+          makeAssistantMessage('summary'),
+        ]),
+      );
+      expect(collapseOf(collapsed, 'u1')?.collapsed).toBe(true);
+      expect(rowIds(collapsed)).not.toContain(markers[0]!.id);
+    },
+  );
+
+  it.each(['agent', 'shell'] as const)(
+    'reconciles a consumed %s completion from marker metadata',
+    (kind) => {
+      const launch =
+        kind === 'agent'
+          ? makeBackgroundAgentToolGroup('a1')
+          : makeBackgroundShellToolGroup('shell', 'bg_1234abcd');
+      const messages: Message[] = [
+        makeUserMessage('u1'),
+        launch,
+        makeAssistantMessage('launched'),
+        makeUserMessage('u2'),
+        makeMultiToolGroup('other'),
+        makeAssistantMessage('other-answer'),
+      ];
+      expect(
+        collapseOf(collapseItems(groupParallelAgents(messages)), 'u1')
+          ?.collapsed,
+      ).toBe(false);
+      messages.push(
+        {
+          id: 'marker',
+          role: 'system',
+          source: 'background_notification_turn_started',
+          variant: 'info',
+          content: 'Task completed',
+          data: {
+            backgroundTask: {
+              kind,
+              status: 'completed',
+              toolUseId: 'call-a1',
+              taskId: 'bg_1234abcd',
+            },
+          },
+        },
+        makeAssistantMessage('summary'),
+      );
+      const collapsed = collapseItems(groupParallelAgents(messages));
+      expect(collapseOf(collapsed, 'u1')?.collapsed).toBe(true);
+      expect(collapseOf(collapsed, 'u2')?.collapsed).toBe(true);
+      expect(rowIds(collapsed)).not.toContain('marker');
+    },
+  );
+
+  function backgroundTurn(taskId: string) {
+    return {
+      turnId: `auto-${taskId}`,
+      taskId,
+      kind: 'agent' as const,
+      sourceTurnId: 'user-1',
+      toolUseId: `tool-${taskId}`,
+      startedAt: 100,
+    };
+  }
+
+  function marker(taskId: string): Message {
+    return {
+      id: `marker-${taskId}`,
+      role: 'system',
+      source: 'background_notification_turn_started',
+      variant: 'info',
+      content: `${taskId} completed`,
+      backgroundTurn: backgroundTurn(taskId),
+    };
+  }
+
+  it('hides completion markers and keeps only the last parent reply when collapsed', () => {
+    const messages: Message[] = [
+      makeUserMessage('user-1'),
+      makeMultiToolGroup('launch-tools'),
+      makeAssistantMessage('launch-ack'),
+      marker('baidu'),
+      makeThinkingMessage('baidu-thinking'),
+      makeAssistantMessage('baidu-reply'),
+      marker('alibaba'),
+      makeMultiToolGroup('comparison-tools'),
+      makeAssistantMessage('comparison-final'),
+    ];
+    const items = groupParallelAgents(messages);
+    const collapsed = collapseItems(items);
+    expect(rowIds(collapsed)).toEqual([
+      'user-1',
+      'tc-user-1',
+      'comparison-final',
+    ]);
+    expect(collapseOf(collapsed, 'user-1')).toMatchObject({
+      collapsed: true,
+      hiddenCount: 7,
+    });
+    expect(
+      getSessionTimelineEntries(messages).map((entry) => entry.id),
+    ).toEqual(['user-1']);
+    expect(getTurnTimelineNode(messageById(items, 'marker-baidu')).kind).toBe(
+      'none',
+    );
+    expect(new Set(getTurnIdByDisplayIndex(items))).toEqual(
+      new Set(['user-1']),
+    );
+    expect(
+      rowIds(collapseItems(items, { overrides: new Map([['user-1', true]]) })),
+    ).toEqual(['user-1', 'tc-user-1', ...rowIds(items).slice(1)]);
+  });
+
+  it('keeps user interleaving chronological without turning old-task results into prompts', () => {
+    const messages: Message[] = [
+      makeUserMessage('user-1'),
+      makeAssistantMessage('launch-ack'),
+      makeUserMessage('user-2'),
+      makeAssistantMessage('second-answer'),
+      marker('baidu'),
+      {
+        id: 'steering',
+        role: 'system',
+        source: 'mid_turn_message_injected',
+        variant: 'info',
+        content: 'Verify',
+      },
+      makeAssistantMessage('auto-answer'),
+    ];
+    const items = groupParallelAgents(messages);
+    expect(findTurnIdForIndex(items, 1)).toBe('user-1');
+    expect(findTurnIdForIndex(items, 4)).toBe('user-2');
+    expect(findTurnIdForIndex(items, 6)).toBe('user-2');
+    expect(
+      getSessionTimelineEntries(messages).map((entry) => entry.id),
+    ).toEqual(['user-1', 'user-2']);
+    expect(rowIds(collapseItems(items))).toEqual([
+      'user-1',
+      'launch-ack',
+      'user-2',
+      'tc-user-2',
+      'steering',
+      'auto-answer',
+    ]);
+  });
+});
+
+describe('completion during a streamed final answer', () => {
+  it.each(['shell', 'agent-loaded', 'agent-unloaded'])(
+    'preserves both answer segments around %s completion',
+    async (kind) => {
+      const { normalizeDaemonEvent } = await import('@qwen-code/sdk/daemon');
+      const { createDaemonTranscriptState, reduceDaemonTranscriptEvents } =
+        await import('@qwen-code/sdk/daemon');
+      const { transcriptBlocksToDaemonMessages } = await import(
+        '../adapters/transcriptToMessages'
+      );
+      let state = createDaemonTranscriptState({ now: 1 });
+      let id = 0;
+      const push = (update: Record<string, unknown>, promptId = 'new-user') => {
+        state = reduceDaemonTranscriptEvents(
+          state,
+          normalizeDaemonEvent({
+            v: 1,
+            id: ++id,
+            type: 'session_update',
+            promptId,
+            data: { update },
+          }),
+          { now: id },
+        );
+      };
+      const user = (text: string, promptId: string) =>
+        push(
+          {
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text },
+          },
+          promptId,
+        );
+      const answer = (text: string, promptId = 'new-user') =>
+        push(
+          {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text },
+          },
+          promptId,
+        );
+      user('Old question', 'old-user');
+      if (kind === 'agent-loaded')
+        push(
+          {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'old-tool',
+            status: 'completed',
+            title: 'Agent old',
+            rawInput: { subagent_type: 'Explore', description: 'Old task' },
+            rawOutput: { task_id: 'old-task' },
+            _meta: { toolName: 'Task' },
+          },
+          'old-user',
+        );
+      answer('Old reply', 'old-user');
+      user('New question', 'new-user');
+      answer('Answer first half. ');
+      push({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Old task completed' },
+        _meta: {
+          source: 'background_task_completed',
+          backgroundTask: {
+            taskId: 'old-task',
+            kind: kind === 'shell' ? 'shell' : 'agent',
+            toolUseId: 'old-tool',
+            status: 'completed',
+            description: 'Old task',
+          },
+        },
+      });
+      answer('Answer second half.');
+      state = reduceDaemonTranscriptEvents(
+        state,
+        normalizeDaemonEvent({
+          v: 1,
+          id: ++id,
+          type: 'turn_complete',
+          promptId: 'new-user',
+          data: { stopReason: 'end_turn' },
+        }),
+        { now: id },
+      );
+      const blocks = state.blocks;
+      const messages = transcriptBlocksToDaemonMessages(blocks);
+      const items = groupParallelAgents(messages);
+      const collapsed = collapseItems(items, {
+        backgroundSummaryGraceActive: false,
+      });
+      const visible = collapsed
+        .filter((x) => x.type === 'message')
+        .map((x) => x.message.content);
+      if (kind === 'agent-loaded')
+        expect(visible).toContain('Answer first half. Answer second half.');
+      else {
+        expect(visible).toContain('Answer second half.');
+        expect(visible).toContain('Answer first half. ');
+        expect(visible).not.toContain('Old task completed');
+        expect(visible.indexOf('Answer first half. ')).toBeLessThan(
+          visible.indexOf('Answer second half.'),
+        );
+        const expanded = collapseItems(items, {
+          overrides: new Map([
+            [messages.find((m) => m.content === 'New question')!.id, true],
+          ]),
+          backgroundSummaryGraceActive: false,
+        });
+        expect(
+          expanded
+            .filter((item) => item.type === 'message')
+            .map((item) => item.message.content),
+        ).toContain('Old task completed');
+      }
+    },
+  );
+});
+
+describe('applyBackgroundRoundCollapse', () => {
+  function shellRound(
+    n: number,
+    options?: {
+      status?: 'completed' | 'failed';
+      kind?: 'shell' | 'monitor' | 'agent' | 'peer';
+      editTool?: boolean;
+      toolKind?: ACPToolCall['kind'];
+      toolName?: string;
+      toolRawOutput?: unknown;
+      toolCount?: number;
+      streaming?: boolean;
+      agentReply?: boolean;
+      fromSession?: { sessionId: string };
+      approvalCallId?: string;
+    },
+  ): Message[] {
+    const kind = options?.kind ?? 'shell';
+    const startedAt = 1_795_940_000_000 + n * 600_000;
+    const label = `Capture review-pr completion (stage ${n})`;
+    const marker: Message = {
+      id: `bg-marker-${n}`,
+      role: 'system',
+      variant: 'info',
+      source: 'background_notification_turn_started',
+      content: label,
+      timestamp: startedAt,
+      backgroundTurn: {
+        turnId: `bg-turn-${n}`,
+        taskId: `bg_${n}`,
+        kind,
+        label,
+        toolUseId: `call_prev_${n}`,
+        startedAt,
+      },
+      data: {
+        turnId: `bg-turn-${n}`,
+        taskId: `bg_${n}`,
+        kind,
+        label,
+        toolUseId: `call_prev_${n}`,
+        startedAt,
+        backgroundTask: {
+          status: options?.status ?? 'completed',
+          ...(options?.fromSession ? { fromSession: options.fromSession } : {}),
+        },
+      },
+    };
+    const count = options?.toolCount ?? 1;
+    const tools = Array.from({ length: count }, (_, idx) => ({
+      callId:
+        idx === 0 && options?.approvalCallId
+          ? options.approvalCallId
+          : `call_${n}_${idx}`,
+      toolName:
+        idx === 0 && options?.toolName
+          ? options.toolName
+          : options?.editTool && idx === 0
+            ? 'edit'
+            : 'run_shell_command',
+      kind:
+        idx === 0 && options?.toolKind
+          ? options.toolKind
+          : ((options?.editTool && idx === 0 ? 'edit' : 'execute') as
+              | 'edit'
+              | 'execute'),
+      status: 'completed' as const,
+      title: `stage ${n}`,
+      rawOutput:
+        idx === 0 && options?.toolRawOutput !== undefined
+          ? options.toolRawOutput
+          : `Background shell bg_${n + 1} started (pid 100${n}).`,
+    }));
+    return [
+      marker,
+      {
+        id: `think-${n}`,
+        role: 'thinking',
+        content: `checking stage ${n}`,
+        isStreaming: false,
+      },
+      {
+        id: `tool-${n}`,
+        role: 'tool_group',
+        tools,
+      },
+      {
+        id: `asst-${n}`,
+        role: 'assistant',
+        content: `Stage ${n} running`,
+        isStreaming: options?.streaming ?? false,
+        ...(options?.agentReply
+          ? {
+              agentMessage: {
+                kind: 'agent_message' as const,
+                author: {
+                  agentId: 'agent-1',
+                  name: 'Worker',
+                },
+              },
+            }
+          : {}),
+      },
+    ];
+  }
+
+  it('does not fold fewer than 3 consecutive background rounds (trailing or before substantive work)', () => {
+    const trailingTwo = groupParallelAgents([
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+    ]);
+    expect(applyBackgroundRoundCollapse(trailingTwo)).toBe(trailingTwo);
+
+    // Pins MIN_FOLDED_BACKGROUND_ROUNDS = 3 on an early run (where
+    // `foldedSegs.length >= 2` would otherwise allow a 2-round fold).
+    const earlyTwo = groupParallelAgents([
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+      ...shellRound(3, { editTool: true }),
+    ]);
+    expect(applyBackgroundRoundCollapse(earlyTwo)).toBe(earlyTwo);
+  });
+
+  it('returns the exact same array reference when disabled', () => {
+    const items = groupParallelAgents([
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+      ...shellRound(3),
+      ...shellRound(4),
+    ]);
+    expect(applyBackgroundRoundCollapse(items, { enabled: false })).toBe(items);
+  });
+
+  it('folds the preceding N-1 rounds of a trailing run and keeps the latest round visible', () => {
+    const messages: Message[] = [makeUserMessage('u1')];
+    for (let i = 1; i <= 5; i++) messages.push(...shellRound(i));
+    const items = groupParallelAgents(messages);
+
+    const collapsed = applyBackgroundRoundCollapse(items);
+    const foldRow = collapsed.find(
+      (item) => item.type === 'background_round_collapse',
+    );
+    expect(foldRow?.type).toBe('background_round_collapse');
+    if (foldRow?.type !== 'background_round_collapse') throw new Error();
+
+    expect(foldRow.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      turnId: 'u1',
+      roundCount: 4,
+      kind: 'shell',
+      label: 'Capture review-pr completion (stage 4)',
+      collapsed: true,
+    });
+    expect(
+      foldRow.backgroundRoundCollapse.lastStartedAt! -
+        foldRow.backgroundRoundCollapse.firstStartedAt!,
+    ).toBe(3 * 600_000);
+    expect(foldRow.backgroundRoundCollapse.hiddenToolCallIds).toContain(
+      'call_1_0',
+    );
+    expect(foldRow.backgroundRoundCollapse.hiddenToolCallIds).toContain(
+      'call_4_0',
+    );
+
+    const visibleIds = collapsed
+      .filter((item) => item.type === 'message')
+      .map((item) => item.message.id);
+    expect(visibleIds).toEqual([
+      'u1',
+      'bg-marker-5',
+      'think-5',
+      'tool-5',
+      'asst-5',
+    ]);
+  });
+
+  it('keeps the newest background round visible when a trailing turn_outputs and recap end the turn', () => {
+    const recapMsg: Message = {
+      id: 'local-recap-1',
+      role: 'system',
+      variant: 'info',
+      source: 'recap',
+      content: 'Session recap',
+    };
+    const changes: TurnOutputFileChange[] = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        toolCallId: 'call_1_0',
+        isArtifact: false,
+        diffs: [{ oldText: 'one\n', newText: 'two\n' }],
+      },
+    ];
+    // Build [turn_outputs, recap] via attachTurnOutputs (production order:
+    // turn_outputs sits ABOVE a trailing recap row).
+    const fiveRounds: Message[] = [makeUserMessage('u1')];
+    for (let i = 1; i <= 5; i++) fiveRounds.push(...shellRound(i));
+    fiveRounds.push(recapMsg);
+    const withOutputsAndRecap = attachTurnOutputs(
+      groupParallelAgents(fiveRounds),
+      false,
+      new Map([['u1', changes]]),
+    );
+    expect(withOutputsAndRecap.slice(-2).map((i) => i.type)).toEqual([
+      'turn_outputs',
+      'message',
+    ]);
+    const collapsedFive = applyBackgroundRoundCollapse(withOutputsAndRecap);
+    const foldFive = collapsedFive.find(
+      (item) => item.type === 'background_round_collapse',
+    );
+    expect(foldFive?.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      roundCount: 4,
+      collapsed: true,
+    });
+    const visibleFiveIds = collapsedFive
+      .filter((item) => item.type === 'message')
+      .map((item) => item.message.id);
+    expect(visibleFiveIds).toEqual([
+      'u1',
+      'bg-marker-5',
+      'think-5',
+      'tool-5',
+      'asst-5',
+      'local-recap-1',
+    ]);
+    expect(collapsedFive.some((item) => item.type === 'turn_outputs')).toBe(
+      true,
+    );
+
+    // 3-round boundary with [turn_outputs, recap] AND standalone [recap].
+    const threeRounds: Message[] = [
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+      ...shellRound(3),
+      recapMsg,
+    ];
+    const threeWithBoth = attachTurnOutputs(
+      groupParallelAgents(threeRounds),
+      false,
+      new Map([['u1', changes]]),
+    );
+    expect(threeWithBoth.slice(-2).map((i) => i.type)).toEqual([
+      'turn_outputs',
+      'message',
+    ]);
+    for (const candidate of [threeWithBoth, groupParallelAgents(threeRounds)]) {
+      const collapsedThree = applyBackgroundRoundCollapse(candidate);
+      const foldThree = collapsedThree.find(
+        (item) => item.type === 'background_round_collapse',
+      );
+      expect(foldThree?.backgroundRoundCollapse).toMatchObject({
+        groupId: 'bg-marker-1',
+        roundCount: 2,
+        collapsed: true,
+      });
+      const visibleThreeIds = collapsedThree
+        .filter((item) => item.type === 'message')
+        .map((item) => item.message.id);
+      expect(visibleThreeIds).toEqual([
+        'u1',
+        'bg-marker-3',
+        'think-3',
+        'tool-3',
+        'asst-3',
+        'local-recap-1',
+      ]);
+    }
+  });
+
+  it('folds replayed background shell rounds whose replayed tool kind is other', () => {
+    const messages: Message[] = [makeUserMessage('u1')];
+    for (let i = 1; i <= 4; i++) {
+      messages.push(...shellRound(i, { toolKind: 'other' }));
+    }
+    const items = groupParallelAgents(messages);
+    const collapsed = applyBackgroundRoundCollapse(items);
+    const foldRow = collapsed.find(
+      (item) => item.type === 'background_round_collapse',
+    );
+    expect(foldRow?.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      roundCount: 3,
+      collapsed: true,
+    });
+  });
+
+  it('folds all rounds before a single-tool edit round and folds trailing rounds separately', () => {
+    const messages: Message[] = [
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+      ...shellRound(3),
+      ...shellRound(4, { editTool: true }),
+      ...shellRound(5),
+      ...shellRound(6),
+      ...shellRound(7),
+    ];
+    const items = groupParallelAgents(messages);
+    const collapsed = applyBackgroundRoundCollapse(items);
+
+    const foldRows = collapsed.filter(
+      (item) => item.type === 'background_round_collapse',
+    );
+    expect(foldRows).toHaveLength(2);
+    expect(foldRows[0]!.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      roundCount: 3,
+      collapsed: true,
+    });
+    expect(foldRows[1]!.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-5',
+      roundCount: 2,
+      collapsed: true,
+    });
+
+    const visibleIds = collapsed
+      .filter((item) => item.type === 'message')
+      .map((item) => item.message.id);
+    expect(visibleIds).toContain('bg-marker-4');
+    expect(visibleIds).toContain('tool-4');
+    expect(visibleIds).toContain('bg-marker-7');
+    expect(visibleIds).not.toContain('bg-marker-1');
+    expect(visibleIds).not.toContain('bg-marker-5');
+  });
+
+  it('breaks folding on failed tasks, streaming rounds, pending approvals, large tool bursts, MCP write/app cards, agent replies, and peer/cross-session replies', () => {
+    const cases: Array<{ name: string; badRound: Message[] }> = [
+      { name: 'failed', badRound: shellRound(2, { status: 'failed' }) },
+      { name: 'streaming', badRound: shellRound(2, { streaming: true }) },
+      {
+        name: 'compact-streaming-thought',
+        badRound: shellRound(2).map((m) =>
+          m.role === 'tool_group'
+            ? {
+                ...m,
+                thoughts: [{ content: 'thinking live', isStreaming: true }],
+              }
+            : m,
+        ),
+      },
+      { name: 'large-burst', badRound: shellRound(2, { toolCount: 13 }) },
+      {
+        name: 'pending-approval',
+        badRound: shellRound(2, { approvalCallId: 'approve-me' }),
+      },
+      {
+        name: 'execute-write-image-gen',
+        badRound: shellRound(2, {
+          toolName: 'image_gen',
+          toolKind: 'execute',
+        }),
+      },
+      {
+        name: 'execute-write-autofix-pr',
+        badRound: shellRound(2, {
+          toolName: 'autofix_pr',
+          toolKind: 'execute',
+        }),
+      },
+      {
+        name: 'mcp-other-kind',
+        badRound: shellRound(2, {
+          toolName: 'mcp__fs__write_file',
+          toolKind: 'other',
+        }),
+      },
+      {
+        name: 'mcp-app-card',
+        badRound: shellRound(2, {
+          toolName: 'mcp__ui__chart',
+          toolKind: 'read',
+          toolRawOutput: {
+            type: 'mcp_app',
+            serverName: 'ui-server',
+            resourceUri: 'ui://chart/1',
+            html: '<div>chart</div>',
+            toolResult: { content: [] },
+            toolArguments: {},
+            fallbackText: 'chart fallback',
+          },
+        }),
+      },
+      {
+        name: 'agent-reply',
+        badRound: shellRound(2, { agentReply: true }),
+      },
+      { name: 'peer', badRound: shellRound(2, { kind: 'peer' }) },
+      {
+        name: 'cross-session',
+        badRound: shellRound(2, {
+          fromSession: { sessionId: 'other-session' },
+        }),
+      },
+      {
+        name: 'in-segment-from-session-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-from-session',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Cross-session completion',
+            data: {
+              backgroundTask: {
+                status: 'completed',
+                fromSession: { sessionId: 'other-session' },
+              },
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+      {
+        name: 'in-segment-peer-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-peer',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Peer completion',
+            backgroundTurn: {
+              turnId: 'peer-turn-in-seg',
+              taskId: 'peer-1',
+              kind: 'peer',
+              startedAt: 1_795_940_000_000,
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+      {
+        name: 'in-segment-flat-failed-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-flat-failed',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Task failed',
+            data: {
+              taskId: 'bg_other_failed',
+              kind: 'shell',
+              status: 'failed',
+              awaitingProcessing: true,
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+      {
+        name: 'in-segment-flat-cancelled-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-flat-cancelled',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Task cancelled',
+            data: {
+              taskId: 'bg_other_cancelled',
+              kind: 'shell',
+              status: 'cancelled',
+              awaitingProcessing: true,
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+      {
+        name: 'in-segment-flat-from-session-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-flat-from-session',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Cross-session notice',
+            data: {
+              taskId: 'bg_other_session',
+              kind: 'shell',
+              status: 'completed',
+              fromSession: { sessionId: 'other-session' },
+              awaitingProcessing: true,
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+      {
+        name: 'in-segment-flat-peer-completion',
+        badRound: [
+          ...shellRound(2).slice(0, 1),
+          {
+            id: 'in-seg-flat-peer',
+            role: 'system',
+            variant: 'info',
+            source: 'background_task_completed',
+            content: 'Peer notice',
+            data: {
+              taskId: 'peer-flat-1',
+              kind: 'peer',
+              status: 'completed',
+              awaitingProcessing: true,
+            },
+          },
+          ...shellRound(2).slice(1),
+        ],
+      },
+    ];
+
+    // 4-round fixture (round 1, bad round 2, round 3, round 4): ensures a
+    // peer or cross-session round is never swallowed into round 1 either.
+    for (const { badRound } of cases) {
+      const items = groupParallelAgents([
+        makeUserMessage('u1'),
+        ...shellRound(1),
+        ...badRound,
+        ...shellRound(3),
+        ...shellRound(4),
+      ]);
+      const collapsed = applyBackgroundRoundCollapse(items, {
+        pendingApprovalCallId: 'approve-me',
+      });
+      expect(
+        collapsed.some((item) => item.type === 'background_round_collapse'),
+      ).toBe(false);
+      const visibleIds = collapsed
+        .filter((item) => item.type === 'message')
+        .map((item) => item.message.id);
+      expect(visibleIds).toContain('bg-marker-2');
+      expect(visibleIds).toContain('asst-2');
+    }
+  });
+
+  it('folds a round with exactly 12 tools (inclusive cap) and exposes hiddenMessageIds', () => {
+    const items = groupParallelAgents([
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2, { toolCount: 12 }),
+      ...shellRound(3),
+      ...shellRound(4),
+    ]);
+    const collapsed = applyBackgroundRoundCollapse(items);
+    const foldRow = collapsed.find(
+      (item) => item.type === 'background_round_collapse',
+    );
+    expect(foldRow?.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      roundCount: 3,
+      collapsed: true,
+    });
+    expect(foldRow?.backgroundRoundCollapse.hiddenMessageIds).toContain(
+      'bg-marker-2',
+    );
+    expect(foldRow?.backgroundRoundCollapse.hiddenMessageIds).toContain(
+      'asst-2',
+    );
+  });
+
+  it('keeps an expanded group open when new trailing rounds append, the user prompt prepends, or older rounds of the same run prepend', () => {
+    const preamble = groupParallelAgents([
+      ...shellRound(4),
+      ...shellRound(5),
+      ...shellRound(6),
+    ]);
+    const preambleCollapsed = applyBackgroundRoundCollapse(preamble);
+    const preambleRow = preambleCollapsed.find(
+      (i) => i.type === 'background_round_collapse',
+    );
+    expect(preambleRow?.backgroundRoundCollapse.groupId).toBe('bg-marker-4');
+
+    const overrides = new Map([['bg-marker-4', true]]);
+    const expanded1 = applyBackgroundRoundCollapse(preamble, { overrides });
+    expect(
+      expanded1.find((i) => i.type === 'background_round_collapse')
+        ?.backgroundRoundCollapse.collapsed,
+    ).toBe(false);
+
+    // Prepending the real user message AND earlier rounds 1..3 of the same run
+    // AND appending round 7 must keep the expanded group open.
+    const withEarlierAndLater = groupParallelAgents([
+      makeUserMessage('u1'),
+      ...shellRound(1),
+      ...shellRound(2),
+      ...shellRound(3),
+      ...shellRound(4),
+      ...shellRound(5),
+      ...shellRound(6),
+      ...shellRound(7),
+    ]);
+    const expanded2 = applyBackgroundRoundCollapse(withEarlierAndLater, {
+      overrides,
+    });
+    const row = expanded2.find((i) => i.type === 'background_round_collapse');
+    expect(row?.backgroundRoundCollapse).toMatchObject({
+      groupId: 'bg-marker-1',
+      turnId: 'u1',
+      roundCount: 6,
+      collapsed: false,
+    });
+    expect(
+      expanded2.some(
+        (i) => i.type === 'message' && i.message.id === 'bg-marker-4',
+      ),
+    ).toBe(true);
+    expect(
+      expanded2.some(
+        (i) => i.type === 'message' && i.message.id === 'bg-marker-6',
+      ),
+    ).toBe(true);
   });
 });

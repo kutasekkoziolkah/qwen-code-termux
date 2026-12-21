@@ -17,12 +17,63 @@
 
 import type { DaemonTranscriptBlock } from '@qwen-code/sdk/daemon';
 
+function getUserShellStatusCopyLine(
+  block: Extract<DaemonTranscriptBlock, { kind: 'user_shell' }>,
+): string | undefined {
+  const status =
+    block.status ??
+    (block.timedOut
+      ? 'timed_out'
+      : block.aborted
+        ? 'aborted'
+        : block.exitCode === 0
+          ? 'completed'
+          : typeof block.exitCode === 'number' || block.exitCode === null
+            ? 'failed'
+            : undefined);
+  if (status === 'running' || status === undefined) return undefined;
+  if (status === 'timed_out') return 'Shell command timed out';
+  if (status === 'aborted') return 'Shell command was aborted';
+  if (status === 'completed') return 'Shell command exited with code 0';
+  if (block.signal !== undefined && block.signal !== null) {
+    return `Shell command killed by signal ${block.signal}`;
+  }
+  if (typeof block.exitCode === 'number') {
+    return `Shell command exited with code ${block.exitCode}`;
+  }
+  return block.error
+    ? `Shell command failed: ${block.error}`
+    : 'Shell command failed';
+}
+
+function getTextBlockCopyText(
+  block: Extract<
+    DaemonTranscriptBlock,
+    { kind: 'user' | 'assistant' | 'thought' }
+  >,
+): string | null {
+  const parts = [
+    block.text.trim(),
+    ...(block.images ?? []).map((image) => `![image](${image.data})`),
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join('\n\n') : null;
+}
+
+function buildFence(content: string): string {
+  const longestRun = Math.max(
+    0,
+    ...Array.from(content.matchAll(/`+/g), (match) => match[0].length),
+  );
+  return '`'.repeat(Math.max(3, longestRun + 1));
+}
+
 /** Plain-text payload of one block, or null when it carries no copyable text. */
 export function getBlockCopyText(block: DaemonTranscriptBlock): string | null {
   switch (block.kind) {
     case 'user':
     case 'assistant':
     case 'thought':
+      return getTextBlockCopyText(block);
     case 'status':
     case 'error':
     case 'debug':
@@ -31,8 +82,10 @@ export function getBlockCopyText(block: DaemonTranscriptBlock): string | null {
       return text ? text : null;
     }
     case 'user_shell': {
-      const parts = [block.command, block.text].filter(
-        (part) => typeof part === 'string' && part.trim().length > 0,
+      const statusLine = getUserShellStatusCopyLine(block);
+      const parts = [block.command, block.text, statusLine].filter(
+        (part): part is string =>
+          typeof part === 'string' && part.trim().length > 0,
       );
       const text = parts.join('\n').trim();
       return text ? text : null;
@@ -89,7 +142,10 @@ export function formatBlocksForCopyAll(
       }
       if (block.kind === 'tool') {
         const label = block.toolKind ?? block.toolName ?? 'tool';
-        parts.push(`**[Tool: ${label}]**\n\n${content}`);
+        const toolParts = getToolContentCopyParts(block, true);
+        parts.push(
+          `**[Tool: ${label}]**\n\n${toolParts.length > 0 ? toolParts.join('\n\n') : content}`,
+        );
       } else if (block.kind === 'status') {
         parts.push(`**Status:** ${content}`);
       } else if (block.kind === 'user_shell') {
@@ -110,7 +166,7 @@ export function formatBlocksForCopyAll(
     ) {
       continue;
     }
-    const content = block.text.trim();
+    const content = getTextBlockCopyText(block);
     if (!content) {
       continue;
     }
@@ -143,7 +199,10 @@ export function findLastAssistantText(
  * Mirrors the shapes `normalizeToolContent` accepts in web-shell and the
  * `---/+++` diff rendering of the pre-PR `formatToolCallForCopy`.
  */
-function getToolContentCopyParts(block: { content?: unknown }): string[] {
+function getToolContentCopyParts(
+  block: { content?: unknown },
+  wrapCodeBlock = false,
+): string[] {
   if (!Array.isArray(block.content)) {
     return [];
   }
@@ -160,7 +219,12 @@ function getToolContentCopyParts(block: { content?: unknown }): string[] {
         typeof body === 'object' &&
         typeof (body as Record<string, unknown>).text === 'string'
       ) {
-        parts.push((body as Record<string, unknown>).text as string);
+        const text = (body as Record<string, unknown>).text as string;
+        parts.push(
+          wrapCodeBlock
+            ? `${buildFence(text)}\n${text}\n${buildFence(text)}`
+            : text,
+        );
       }
       continue;
     }
@@ -176,11 +240,19 @@ function getToolContentCopyParts(block: { content?: unknown }): string[] {
           .split('\n')
           .map((line) => `+${line}`)
           .join('\n');
+        const diff = `--- ${filePath}\n+++ ${filePath}\n${oldLines}\n${newLines}`;
         parts.push(
-          `--- ${filePath}\n+++ ${filePath}\n${oldLines}\n${newLines}`,
+          wrapCodeBlock
+            ? `${buildFence(diff)}diff\n${diff}\n${buildFence(diff)}`
+            : diff,
         );
       } else {
-        parts.push(`${filePath}:\n${record.newText}`);
+        const text = record.newText;
+        parts.push(
+          wrapCodeBlock
+            ? `${filePath}:\n${buildFence(text)}\n${text}\n${buildFence(text)}`
+            : `${filePath}:\n${text}`,
+        );
       }
     }
   }

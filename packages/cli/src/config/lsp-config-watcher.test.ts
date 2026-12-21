@@ -37,8 +37,7 @@ vi.mock('chokidar', () => ({
   watch: chokidarMock.watch,
 }));
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@qwen-code/qwen-code-core')>()),
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
   createDebugLogger: vi.fn(() => debugLoggerMock),
 }));
 
@@ -99,6 +98,26 @@ describe('LspConfigWatcher', () => {
       path.join(dir, '.lsp.json'),
       JSON.stringify({ typescript: { command: 'tsserver' } }, null, 2),
     );
+    await watcher.handleChange();
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a config saved with a UTF-8 BOM', async () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, '.lsp.json');
+    const watcher = new LspConfigWatcher(dir) as unknown as TestableWatcher;
+    const listener = vi.fn();
+    watcher.listener = listener;
+
+    fs.writeFileSync(configPath, '\uFEFF{"typescript":{"command":"tsserver"}}');
+    await watcher.handleChange();
+    expect(listener).toHaveBeenCalledWith({
+      path: configPath,
+      changeType: 'created',
+    });
+
+    // Dropping the BOM leaves the same config, so nothing is reloaded.
+    fs.writeFileSync(configPath, '{"typescript":{"command":"tsserver"}}');
     await watcher.handleChange();
     expect(listener).toHaveBeenCalledTimes(1);
   });

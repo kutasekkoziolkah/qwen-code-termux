@@ -1,14 +1,27 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
+import { act, useContext } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { webcrypto } from 'node:crypto';
+import type { SessionAdapter } from './daemon/session/session-adapter';
+import {
+  TurnNotificationContext,
+  type TurnNotificationObserver,
+} from './daemon/session/turn-notification-context';
+import { useBrowserNotificationSettings } from './browser-turn-notifications';
 
 // Drive a render throw from inside DaemonWorkspaceProvider so we can prove the
 // top-level boundary sits *outside* the daemon providers (a boundary nested
 // under them couldn't catch their own throw).
 let workspaceShouldThrow = false;
+const sessionUnmounted = vi.fn();
 const sessionProviderProps: Array<Record<string, unknown>> = [];
+const workspaceProviderProps: Array<Record<string, unknown>> = [];
 const appProps: Array<Record<string, unknown>> = [];
+const notificationObservers: Array<TurnNotificationObserver | undefined> = [];
+const notificationSettings: Array<
+  ReturnType<typeof useBrowserNotificationSettings>
+> = [];
 let workspaceCapabilities: {
   workspaceCwd?: string;
   workspaces?: Array<{
@@ -23,10 +36,17 @@ let workspaceCapabilities: {
 };
 const addWorkspace = vi.fn();
 const refreshCapabilities = vi.fn();
-vi.mock('@qwen-code/webui/daemon-react-sdk', async () => {
+vi.mock('@qwen-code/web-shell/daemon-react-sdk', async () => {
   const React = await import('react');
   return {
-    DaemonWorkspaceProvider: ({ children }: { children: React.ReactNode }) => {
+    DAEMON_APPROVAL_MODES: ['default', 'plan', 'auto-edit', 'auto', 'yolo'],
+    DaemonWorkspaceProvider: ({
+      children,
+      ...props
+    }: {
+      children: React.ReactNode;
+    }) => {
+      workspaceProviderProps.push(props);
       if (workspaceShouldThrow) throw new Error('provider boom');
       return React.createElement(React.Fragment, null, children);
     },
@@ -36,7 +56,10 @@ vi.mock('@qwen-code/webui/daemon-react-sdk', async () => {
     }: {
       children: React.ReactNode;
     }) => {
+      React.useEffect(() => () => sessionUnmounted(), []);
       sessionProviderProps.push(props);
+      notificationObservers.push(useContext(TurnNotificationContext));
+      notificationSettings.push(useBrowserNotificationSettings());
       return React.createElement(React.Fragment, null, children);
     },
     useWorkspace: () => ({
@@ -66,7 +89,11 @@ vi.mock('./components/WebShellTranscript', async () => {
 // A variable specifier loads the TSX library entry without requiring
 // allowImportingTsExtensions in this test configuration.
 const indexEntry = './index.tsx';
-const { WebShellTranscript, WebShellWithProviders } = await import(indexEntry);
+const {
+  WEB_SHELL_SETTING_ITEM_IDS,
+  WebShellTranscript,
+  WebShellWithProviders,
+} = await import(indexEntry);
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -89,8 +116,12 @@ afterEach(() => {
     container.remove();
   }
   workspaceShouldThrow = false;
+  sessionUnmounted.mockClear();
   sessionProviderProps.length = 0;
+  workspaceProviderProps.length = 0;
   appProps.length = 0;
+  notificationObservers.length = 0;
+  notificationSettings.length = 0;
   workspaceCapabilities = {
     workspaceCwd: '/workspace',
     workspaces: [{ id: 'primary', cwd: '/workspace', primary: true }],
@@ -98,6 +129,99 @@ afterEach(() => {
   addWorkspace.mockReset();
   refreshCapabilities.mockReset();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it('forwards settings presentation through the public provider wrapper', async () => {
+  const settings = {
+    includeItems: ['setting:language', 'setting:fast-model'] as const,
+    excludeItems: ['setting:fast-model'] as const,
+  };
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  mounted.push({ root, container });
+  await act(async () => {
+    root.render(<WebShellWithProviders settings={settings} />);
+  });
+  expect(appProps.at(-1)?.settings).toBe(settings);
+});
+
+it('forwards initialCapabilities through the public provider wrapper', async () => {
+  const initialCapabilities = {
+    baseUrl: 'http://127.0.0.1:4170',
+    data: {
+      v: 1 as const,
+      mode: 'native' as const,
+      features: ['health', 'capabilities'],
+      modelServices: [],
+      workspaces: [
+        { id: 'ws-1', cwd: '/workspace', primary: true, trusted: true },
+      ],
+    },
+  };
+  render(
+    <WebShellWithProviders
+      baseUrl="http://127.0.0.1:4170"
+      initialCapabilities={initialCapabilities}
+    />,
+  );
+  expect(workspaceProviderProps.at(-1)?.initialCapabilities).toBe(
+    initialCapabilities,
+  );
+});
+
+function mockSessionAdapter(supportsWorkspace: boolean): SessionAdapter {
+  return {
+    supportsWorkspace,
+    createClient: vi.fn(),
+    create: vi.fn(),
+    load: vi.fn(),
+    submitPrompt: vi.fn(),
+  };
+}
+
+it.each([true, false])(
+  'keeps a locked cwd and only enables opted-in workspace adapters (%s)',
+  (supportsWorkspace) => {
+    const adapter = mockSessionAdapter(supportsWorkspace);
+    render(
+      <WebShellWithProviders
+        lockWorkspaceCwd="/workspace"
+        sessionAdapter={adapter}
+      />,
+    );
+    const expected = supportsWorkspace ? adapter : undefined;
+    expect(workspaceProviderProps.at(-1)?.sessionAdapter).toBe(expected);
+    expect(sessionProviderProps.at(-1)?.sessionAdapter).toBe(expected);
+    expect(sessionProviderProps.at(-1)?.sessionContext).toEqual({
+      kind: 'workspace',
+      cwd: '/workspace',
+    });
+  },
+);
+
+it('re-exports the published setting item ids from the public entry', async () => {
+  const { WEB_SHELL_SETTING_ITEM_IDS: direct } = await import('./settings');
+  expect(WEB_SHELL_SETTING_ITEM_IDS).toBe(direct);
+  expect(WEB_SHELL_SETTING_ITEM_IDS.length).toBeGreaterThan(0);
+});
+
+it('hides the view without detaching providers through the public wrapper', async () => {
+  const container = render(<WebShellWithProviders sessionId="session-1" />);
+  const { root } = mounted[mounted.length - 1];
+  expect(container.querySelector('[data-testid="app-ok"]')).not.toBeNull();
+  await act(async () => {
+    root.render(<WebShellWithProviders sessionId="session-1" viewHidden />);
+  });
+  expect(container.querySelector('[data-testid="app-ok"]')).toBeNull();
+  expect(sessionUnmounted).not.toHaveBeenCalled();
+  expect(sessionProviderProps.at(-1)?.sessionId).toBe('session-1');
+  await act(async () => {
+    root.render(<WebShellWithProviders sessionId="session-1" />);
+  });
+  expect(container.querySelector('[data-testid="app-ok"]')).not.toBeNull();
+  expect(sessionUnmounted).not.toHaveBeenCalled();
 });
 
 describe('WebShellWithProviders top-level boundary', () => {
@@ -112,12 +236,99 @@ describe('WebShellWithProviders top-level boundary', () => {
     const container = render(<WebShellWithProviders />);
     expect(container.querySelector('[data-testid="app-ok"]')).not.toBeNull();
     expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(notificationObservers[0]).toBeUndefined();
+    expect(notificationSettings[0]).toBeUndefined();
+  });
+
+  it('connects default notifications above the session provider without enabling them', () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockReturnValue(null);
+    render(<WebShellWithProviders browserNotifications={{}} />);
+    expect(notificationObservers[0]).toBeDefined();
+    expect(notificationSettings[0]?.enabled).toBe(false);
+    expect(appProps[0]).not.toHaveProperty('browserNotifications');
+  });
+
+  it('delivers configured branding through the public entry and preserves its observer on updates', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockReturnValue(null);
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const notification = vi.fn();
+    const onDiagnostic = vi.fn();
+    vi.stubGlobal(
+      'Notification',
+      Object.assign(notification, { permission: 'granted' }),
+    );
+    render(
+      <WebShellWithProviders
+        browserNotifications={{
+          defaultEnabled: true,
+          appName: 'DataAgent',
+          onDiagnostic,
+          iconUrl: 'https://cdn.example.com/icon.png',
+        }}
+      />,
+    );
+    const observer = notificationObservers[0]!;
+    observer.retain('public-entry');
+    await act(async () => {
+      observer.observe(
+        'public-entry',
+        'session',
+        {
+          type: 'turn_complete',
+          data: {
+            sessionId: 'session',
+            promptId: 'first',
+            stopReason: 'end_turn',
+          },
+        },
+        false,
+        { sessionTitle: 'Task', promptText: 'Request', responseText: 'Done' },
+      );
+      await vi.waitFor(() => expect(notification).toHaveBeenCalledOnce());
+    });
+    expect(notification).toHaveBeenCalledWith(
+      'DataAgent · Task',
+      expect.objectContaining({
+        icon: 'https://cdn.example.com/icon.png',
+        body: 'This turn has completed.\nPrompt: Request\nReply: Done',
+      }),
+    );
+    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: 'delivery', result: 'created' }),
+    );
+    act(() =>
+      mounted
+        .at(-1)!
+        .root.render(
+          <WebShellWithProviders
+            browserNotifications={{ appName: 'Next App' }}
+          />,
+        ),
+    );
+    expect(notificationObservers.at(-1)).toBe(observer);
+    expect(notificationSettings.at(-1)?.enabled).toBe(true);
+  });
+
+  it('toggles notification integration without remounting the session', () => {
+    render(<WebShellWithProviders browserNotifications={{}} />);
+    const observer = notificationObservers.at(-1);
+    const root = mounted.at(-1)!.root;
+    act(() => root.render(<WebShellWithProviders />));
+    expect(notificationObservers.at(-1)).toBeUndefined();
+    expect(notificationSettings.at(-1)).toBeUndefined();
+    act(() => root.render(<WebShellWithProviders browserNotifications={{}} />));
+    expect(notificationObservers.at(-1)).toBe(observer);
+    expect(sessionUnmounted).not.toHaveBeenCalled();
   });
 
   it('starts on an empty session by default', () => {
     render(<WebShellWithProviders />);
     expect(sessionProviderProps[0]).toMatchObject({
       sessionId: undefined,
+      prefetchGitBranch: false,
+      prefetchSkills: false,
     });
     expect(sessionProviderProps[0]).not.toHaveProperty('deferSessionCreation');
   });
@@ -191,6 +402,19 @@ describe('WebShellWithProviders top-level boundary', () => {
     expect(addWorkspace).not.toHaveBeenCalled();
     expect(sessionProviderProps).toHaveLength(0);
     expect(container.textContent).toContain('Workspace not found');
+  });
+
+  it('retries a missing adapter workspace without opening the primary workspace', () => {
+    refreshCapabilities.mockResolvedValue(undefined);
+    const container = render(
+      <WebShellWithProviders
+        workspaceId="missing"
+        sessionAdapter={mockSessionAdapter(true)}
+      />,
+    );
+    act(() => container.querySelector('button')!.click());
+    expect(refreshCapabilities).toHaveBeenCalledOnce();
+    expect(sessionProviderProps).toHaveLength(0);
   });
 
   it('locks directly to an already registered workspace path', () => {
@@ -346,6 +570,17 @@ describe('WebShellWithProviders top-level boundary', () => {
     expect(refreshCapabilities).toHaveBeenCalledTimes(1);
   });
 
+  it('forwards the brand prop and its resolution callback to the shell', () => {
+    const brand = { name: 'QiuQiu Code' };
+    const onBrandResolved = vi.fn();
+
+    render(
+      <WebShellWithProviders brand={brand} onBrandResolved={onBrandResolved} />,
+    );
+
+    expect(appProps.at(-1)).toMatchObject({ brand, onBrandResolved });
+  });
+
   it('catches a daemon-provider render crash instead of white-screening', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     workspaceShouldThrow = true;
@@ -357,4 +592,10 @@ describe('WebShellWithProviders top-level boundary', () => {
     );
     expect(container.querySelector('[data-testid="app-ok"]')).toBeNull();
   });
+});
+
+it('forwards model management through the public provider wrapper', async () => {
+  const modelManagement = { allowAdd: false, allowDelete: false };
+  render(<WebShellWithProviders modelManagement={modelManagement} />);
+  expect(appProps.at(-1)?.modelManagement).toBe(modelManagement);
 });

@@ -19,7 +19,11 @@ import {
 } from 'vitest';
 import type { Config } from '../config/config.js';
 import { Storage } from '../config/storage.js';
-import { clearAutoMemoryRootCache } from '../memory/paths.js';
+import { runWithTurnSkillSnapshot } from '../skills/turn-skill-snapshot.js';
+import {
+  clearAutoMemoryRootCache,
+  getAutoMemoryRoot,
+} from '../memory/paths.js';
 import { WorkspaceContext } from '../utils/workspaceContext.js';
 import { getFileReadDefaultPermission } from './file-read-permission.js';
 
@@ -39,6 +43,8 @@ interface Layout {
   userSkillsDir: string;
   userExtensionsDir: string;
   plansDir: string;
+  userWorkflowsDir: string;
+  workflowRunsDir: string;
   memoryBaseDir: string;
   /** Outside the workspace and outside every allow-listed root. */
   secretsDir: string;
@@ -57,6 +63,7 @@ function makeConfig(overrides: { plansDir?: string } = {}): Config {
     storage: {
       getProjectTempDir: () => layout.projectTempDir,
       getProjectDir: () => layout.projectDir,
+      getWorkflowRunsDir: () => layout.workflowRunsDir,
       getUserSkillsDirs: () => [layout.userSkillsDir],
     },
   } as unknown as Config;
@@ -65,6 +72,39 @@ function makeConfig(overrides: { plansDir?: string } = {}): Config {
 function permissionFor(requestedPath: string) {
   return getFileReadDefaultPermission(makeConfig(), requestedPath);
 }
+
+it('uses the original Skill file policy only inside the captured turn', () => {
+  const original = path.join(layout.workspace, 'fixture', 'SKILL.md');
+  const staged = path.join(layout.base, 'turn-skills', 'SKILL.md');
+  fs.mkdirSync(path.dirname(staged), { recursive: true });
+  fs.writeFileSync(staged, 'Fixture');
+  expect(permissionFor(staged)).toBe('ask');
+
+  runWithTurnSkillSnapshot(
+    {
+      version: 1,
+      id: 'test',
+      digest: 'test',
+      skills: [
+        {
+          name: 'fixture',
+          description: 'Fixture',
+          body: 'Fixture',
+          level: 'project',
+          filePath: staged,
+          sourceFilePath: original,
+        },
+      ],
+    },
+    () => {
+      expect(permissionFor(staged)).toBe(permissionFor(original));
+      expect(permissionFor(staged)).toBe('allow');
+      expect(permissionFor(layout.secretFile)).toBe('ask');
+    },
+  );
+
+  expect(permissionFor(staged)).toBe('ask');
+});
 
 beforeAll(() => {
   const base = fs.realpathSync(
@@ -79,6 +119,8 @@ beforeAll(() => {
     userSkillsDir: path.join(base, 'runtime', 'skills'),
     userExtensionsDir: path.join(base, 'runtime', 'extensions'),
     plansDir: path.join(base, 'runtime', 'plans'),
+    userWorkflowsDir: path.join(base, 'home', '.qwen', 'workflows'),
+    workflowRunsDir: path.join(base, 'runtime', 'workflow-runs-sentinel'),
     memoryBaseDir: path.join(base, 'runtime', 'memory-base'),
     secretsDir: path.join(base, 'secrets'),
     secretFile: path.join(base, 'secrets', 'credentials'),
@@ -92,6 +134,8 @@ beforeAll(() => {
     layout.userSkillsDir,
     layout.userExtensionsDir,
     layout.plansDir,
+    layout.userWorkflowsDir,
+    layout.workflowRunsDir,
     layout.memoryBaseDir,
     layout.secretsDir,
   ]) {
@@ -121,10 +165,14 @@ beforeEach(() => {
   vi.spyOn(Storage, 'getUserExtensionsDir').mockReturnValue(
     layout.userExtensionsDir,
   );
+  vi.spyOn(Storage, 'getUserWorkflowsDir').mockReturnValue(
+    layout.userWorkflowsDir,
+  );
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('getFileReadDefaultPermission', () => {
@@ -141,12 +189,65 @@ describe('getFileReadDefaultPermission', () => {
       expect(permissionFor(file)).toBe('allow');
     });
 
+    it('allows project memory through the bound owner after a worktree move', () => {
+      vi.stubEnv('QWEN_CODE_MEMORY_LOCAL', undefined);
+      const config = makeConfig();
+      const owner = {
+        cwd: path.join(layout.base, 'launch'),
+        memoryBaseDir: path.join(layout.base, 'launch-memory'),
+      };
+      config.getProjectMemoryOwner = () => owner;
+      const owned = path.join(
+        getAutoMemoryRoot(layout.workspace, owner),
+        'topic.md',
+      );
+      const unrelated = path.join(
+        getAutoMemoryRoot(layout.workspace),
+        'topic.md',
+      );
+
+      expect(getFileReadDefaultPermission(config, owned)).toBe('allow');
+      expect(getFileReadDefaultPermission(config, unrelated)).toBe('ask');
+    });
+
     it('allows a not-yet-created file under a real allow-listed root', () => {
       // The nearest-existing walk must not downgrade a legitimate root just
       // because the leaf is absent — write/edit pre-reads hit this constantly.
       expect(
         permissionFor(path.join(layout.projectTempDir, 'absent.txt')),
       ).toBe('allow');
+    });
+
+    // Every workflow result and completion notification names a path under
+    // the run dir — the resume journal above all — so reading one back must
+    // not stall on a confirmation prompt the model cannot answer.
+    it('allows a workflow run journal', () => {
+      const journal = path.join(
+        layout.workflowRunsDir,
+        'wf_1234abcd',
+        'journal.jsonl',
+      );
+      fs.mkdirSync(path.dirname(journal), { recursive: true });
+      fs.writeFileSync(journal, '{}\n', 'utf8');
+      expect(permissionFor(journal)).toBe('allow');
+    });
+
+    it('allows a persisted inline workflow script', () => {
+      const script = path.join(
+        layout.workflowRunsDir,
+        'generated',
+        'inline',
+        'wf_1234abcd.js',
+      );
+      fs.mkdirSync(path.dirname(script), { recursive: true });
+      fs.writeFileSync(script, 'return 1;', 'utf8');
+      expect(permissionFor(script)).toBe('allow');
+    });
+
+    it('allows a user-scope saved workflow script', () => {
+      const script = path.join(layout.userWorkflowsDir, 'triage.js');
+      fs.writeFileSync(script, 'return 1;', 'utf8');
+      expect(permissionFor(script)).toBe('allow');
     });
 
     it('asks for a plain file outside every root', () => {
@@ -172,6 +273,8 @@ describe('getFileReadDefaultPermission', () => {
         ['user-skills-dir', () => layout.userSkillsDir],
         ['user-extensions-dir', () => layout.userExtensionsDir],
         ['plans-dir', () => layout.plansDir],
+        ['user-workflows-dir', () => layout.userWorkflowsDir],
+        ['workflow-runs-dir', () => layout.workflowRunsDir],
       ];
 
       it.each(roots)('asks for a file symlink under the %s', (name, root) => {

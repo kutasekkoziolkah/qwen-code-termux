@@ -9,12 +9,13 @@
  *
  * The two execution paths are selected by whether cacheSafeParams is supplied:
  *
- *   WITH cacheSafeParams  → GeminiChat single-turn, shares parent prompt
+ *   WITH cacheSafeParams  → LlmChat single-turn, shares parent prompt
  *                            cache (systemInstruction + history). Tools are
  *                            stripped by default (NO_TOOLS) to prevent
  *                            function calls; pass preserveTools: true to
  *                            keep the parent's tools prefix for Anthropic
- *                            prompt-cache hits.
+ *                            prompt-cache hits. Structured-output requests without preserved
+ *                            tools use a synthetic schema-response tool.
  *                            Use for: /btw, suggestions, pipelined suggestions.
  *
  *   WITHOUT cacheSafeParams → AgentHeadless multi-turn, full tool access,
@@ -34,13 +35,15 @@ import type {
   GenerateContentConfig,
   GenerateContentResponseUsageMetadata,
   Part,
+  Schema,
 } from '@google/genai';
 import {
   runWithRuntimeContentGenerator,
   type RuntimeContentGeneratorView,
 } from './runtime/agent-context.js';
 import { ApprovalMode, type Config } from '../config/config.js';
-import { GeminiChat, StreamEventType } from '../core/geminiChat.js';
+import { LlmChat, StreamEventType } from '../core/llm-chat.js';
+import { FunctionCallingConfigMode } from '../core/genai-compat.js';
 import { createRuntimeContentGeneratorView } from '../models/content-generator-config.js';
 import { createApprovalModeOverride } from '../tools/agent/agent.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
@@ -61,9 +64,15 @@ import {
   resolveModelId,
   type ResolvedModelId,
 } from '../utils/modelId.js';
+import { AuthType } from '../utils/auth-type.js';
 import { ToolNames } from '../tools/tool-names.js';
 import { getFunctionResponseParts } from '../services/compactionInputSlimming.js';
+import { estimateContentTokens } from '../services/tokenEstimation.js';
+import { supportsOpenAIPrefixCaching } from '../core/openaiContentGenerator/prefix-caching.js';
+import { isDashScopeProvider } from '../core/openaiContentGenerator/provider/dashscope-detection.js';
 import { runWithChatRecordingSuppressed } from '../utils/chat-recording-suppression-context.js';
+import { createChildAbortController } from '../utils/abortController.js';
+import type { RetryInfo } from '../utils/rateLimit.js';
 
 const debugLogger = createDebugLogger('FORKED_AGENT');
 
@@ -80,9 +89,9 @@ export interface CacheSafeParams {
   /** Full generation config including systemInstruction and tools */
   generationConfig: GenerateContentConfig;
   /**
-   * Curated conversation history with copied Content, parts arrays, and Part
-   * objects. Nested functionResponse parts are copied too; leaf payloads remain
-   * shared and must not be mutated.
+   * The whole curated conversation history with copied Content, parts arrays,
+   * and Part objects. Nested functionResponse parts are copied too; leaf
+   * payloads remain shared and must not be mutated.
    */
   history: Content[];
   /** Model identifier */
@@ -124,7 +133,7 @@ function copyHistoryContainers(history: Content[]): Content[] {
 
 /**
  * Save cache-safe params after a successful main conversation turn.
- * Called from GeminiClient.sendMessageStream() on successful completion.
+ * Called from LlmClient.sendMessageStream() on successful completion.
  */
 export function saveCacheSafeParams(
   generationConfig: GenerateContentConfig,
@@ -155,12 +164,14 @@ export function saveCacheSafeParams(
 }
 
 /**
- * Get the current cache-safe params, or null if not yet captured or owned by
- * another session. Production readers must pass their session id; omitting it
- * is retained for tests and callers that inspect the raw process-global slot.
+ * Get the current cache-safe params, or null if not yet captured, owned by
+ * another session, or saved for a different model. Production readers must pass
+ * their session id; omitting it is retained for tests and callers that inspect
+ * the raw process-global slot.
  */
 export function getCacheSafeParams(
   expectedSessionId?: string,
+  expectedModel?: string,
 ): CacheSafeParams | null {
   if (!currentCacheSafeParams) return null;
   if (
@@ -170,6 +181,12 @@ export function getCacheSafeParams(
     debugLogger.debug(
       `CacheSafeParams session_mismatch: requested=${expectedSessionId}, cached=${currentCacheSafeParams.sessionId ?? '(none)'}`,
     );
+    return null;
+  }
+  if (
+    expectedModel !== undefined &&
+    currentCacheSafeParams.model !== expectedModel
+  ) {
     return null;
   }
   return {
@@ -206,8 +223,38 @@ const NO_TOOLS = Object.freeze({ tools: [] as const }) as Pick<
   'tools'
 >;
 
+const MAX_FORK_HISTORY_ENTRIES = 40;
+
 /**
- * Create an isolated GeminiChat that shares the main conversation's
+ * A capped fork starts mid-conversation, so it shares only the system prompt
+ * and tools with the parent request and writes its whole tail to the cache,
+ * where no later request reads it. A full-history fork reads the parent
+ * request's cached prefix instead. DashScope bills reads at 0.1x and writes at
+ * 1.25x the input price, so the full history is cheaper while it stays within
+ * 12.5 times the tail.
+ */
+const FULL_HISTORY_MAX_TAIL_MULTIPLE = 12.5;
+
+// Only DashScope's OpenAI-compatible route is measured. On the Anthropic route
+// the fork's thinking settings differ from the parent's, and a thinking change
+// invalidates the cached messages there.
+function fullHistoryReadsParentCacheCheaper(
+  config: Config,
+  history: Content[],
+): boolean {
+  const generatorConfig = config.getContentGeneratorConfig();
+  return (
+    supportsOpenAIPrefixCaching(generatorConfig) &&
+    generatorConfig.enableCacheControl !== false &&
+    isDashScopeProvider(generatorConfig) &&
+    estimateContentTokens(history) <=
+      FULL_HISTORY_MAX_TAIL_MULTIPLE *
+        estimateContentTokens(history.slice(-MAX_FORK_HISTORY_ENTRIES))
+  );
+}
+
+/**
+ * Create an isolated LlmChat that shares the main conversation's
  * generationConfig (including systemInstruction, tools, and history).
  *
  * Used by runForkedAgent (cache path) and directly by speculation.ts which
@@ -216,14 +263,17 @@ const NO_TOOLS = Object.freeze({ tools: [] as const }) as Pick<
 export function createForkedChat(
   config: Config,
   params: CacheSafeParams,
-): GeminiChat {
-  const maxHistoryEntries = 40;
+  options: { fullHistory?: boolean; modelSelector?: string } = {},
+): LlmChat {
   const history =
-    params.history.length > maxHistoryEntries
-      ? params.history.slice(-maxHistoryEntries)
-      : params.history;
+    options.fullHistory ||
+    params.history.length <= MAX_FORK_HISTORY_ENTRIES ||
+    (options.modelSelector === params.model &&
+      fullHistoryReadsParentCacheCheaper(config, params.history))
+      ? params.history
+      : params.history.slice(-MAX_FORK_HISTORY_ENTRIES);
 
-  const forkedChat = new GeminiChat(
+  const forkedChat = new LlmChat(
     config,
     {
       ...params.generationConfig,
@@ -238,11 +288,13 @@ export function createForkedChat(
   // The fork shares the parent's ToolRegistry; its history rewrites must
   // not touch the parent's loaded-skill tracking.
   forkedChat.isForkedChat = true;
+  forkedChat.scopeInheritedSystemInstructionToModel();
   return forkedChat;
 }
 
 interface ForkedModelRuntime {
   model: string;
+  authType?: AuthType;
   runtimeView?: RuntimeContentGeneratorView;
 }
 
@@ -251,8 +303,13 @@ async function buildForkedModelRuntime(
   contentGeneratorOwner: Config,
   modelSelector: string,
 ): Promise<ForkedModelRuntime> {
+  const endpointIndex = modelSelector.indexOf('\0');
+  const registryBaseUrl =
+    endpointIndex < 0
+      ? undefined
+      : modelSelector.slice(endpointIndex + 1) || null;
   const resolvedModel = resolveModelId(
-    modelSelector,
+    endpointIndex < 0 ? modelSelector : modelSelector.slice(0, endpointIndex),
     buildModelIdContext(base),
   );
   // When the selector cannot resolve (e.g. `fast` with no fast model
@@ -265,15 +322,22 @@ async function buildForkedModelRuntime(
     base,
     contentGeneratorOwner,
     resolvedModel,
+    registryBaseUrl,
   );
 
-  return { model, runtimeView };
+  return {
+    model,
+    authType:
+      resolvedModel?.authType ?? base.getContentGeneratorConfig?.()?.authType,
+    runtimeView,
+  };
 }
 
 async function buildForkedRuntimeContentGeneratorView(
   base: Config,
   contentGeneratorOwner: Config,
   resolvedModel: ResolvedModelId | undefined,
+  registryBaseUrl?: string | null,
 ): Promise<RuntimeContentGeneratorView | undefined> {
   if (!resolvedModel?.authType) return undefined;
 
@@ -283,7 +347,8 @@ async function buildForkedRuntimeContentGeneratorView(
     currentContentGeneratorConfig?.model ?? base.getModel?.();
   if (
     resolvedModel.authType === currentAuthType &&
-    resolvedModel.modelId === currentModel
+    resolvedModel.modelId === currentModel &&
+    registryBaseUrl === undefined
   ) {
     return undefined;
   }
@@ -292,7 +357,10 @@ async function buildForkedRuntimeContentGeneratorView(
     base,
     contentGeneratorOwner,
     resolvedModel.modelId,
-    { authType: resolvedModel.authType },
+    {
+      authType: resolvedModel.authType,
+      ...(registryBaseUrl !== undefined ? { registryBaseUrl } : {}),
+    },
   );
 }
 
@@ -326,8 +394,9 @@ export async function runWithForkedChatModel<T>(
 
 /**
  * Result from a cache-path runForkedAgent (with cacheSafeParams).
- * Single-turn, text-only. Tools stripped by default; pass preserveTools
- * to keep the parent's tools for cache-prefix matching.
+ * Single-turn. Tools are stripped by default, or replaced with a synthetic
+ * schema-response tool when structured output is requested. preserveTools
+ * retains the parent tool prefix and uses responseJsonSchema instead.
  */
 export interface ForkedQueryResult {
   /** Extracted text response, or null if no text */
@@ -342,6 +411,8 @@ export interface ForkedQueryResult {
   };
   /** Resolved model id used for the query (after selector/alias resolution). */
   model: string;
+  /** Name of the first non-schema function call the model emitted, if any. */
+  toolCallName?: string;
 }
 
 function extractQueryUsage(
@@ -352,6 +423,12 @@ function extractQueryUsage(
     outputTokens: metadata?.candidatesTokenCount ?? 0,
     cacheHitTokens: metadata?.cachedContentTokenCount ?? 0,
   };
+}
+
+function asJsonObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,11 +460,32 @@ export interface CachePathParams {
   abortSignal?: AbortSignal;
   /** Do not route the query through configured model fallbacks. */
   disableModelFallbacks?: boolean;
+  /** Receives answer text as it arrives, excluding thoughts and tool calls. */
+  onText?: (text: string) => void | Promise<void>;
+  /**
+   * Called when the stream retries. `restart` is true when the retry re-sends
+   * the request from scratch, so text already passed to `onText` is void.
+   */
+  onRetry?: (event: {
+    restart: boolean;
+    retryInfo?: RetryInfo;
+  }) => void | Promise<void>;
+  /**
+   * Keep the whole parent history even where a fork would keep only its last
+   * 40 entries.
+   */
+  fullHistory?: boolean;
+  /**
+   * With preserveTools, keep the tool declarations but ask the provider not
+   * to call them. Ignored when jsonSchema is set.
+   */
+  disableFunctionCalls?: boolean;
   /**
    * When true, keep the parent's tools in the per-request config so the
    * Anthropic prompt-cache key (system + tools) matches the main agent's.
    * Default (false/omitted): strip tools via NO_TOOLS to prevent function
-   * calls — appropriate for most forked queries.
+   * calls — appropriate for most forked queries. Structured output retains
+   * the parent tools when this is true.
    */
   preserveTools?: boolean;
 }
@@ -431,6 +529,13 @@ export interface AgentPathParams {
   abortSignal?: AbortSignal;
   /** Suppress chat-recording UI telemetry for hidden internal agents. */
   suppressChatRecording?: boolean;
+  /**
+   * Complete the run as soon as the first successful file write succeeds.
+   * Pass a predicate to restrict early completion to matching paths — the
+   * remember caller excludes MEMORY.md, whose write does not count as a
+   * memory update on its own.
+   */
+  completeAfterFirstSuccessfulWrite?: boolean | ((filePath: string) => boolean);
 }
 
 export interface ForkedAgentResult {
@@ -441,8 +546,16 @@ export interface ForkedAgentResult {
   terminateReason?: string;
   /** File paths observed in path-like tool call arguments during execution. */
   filesTouched: string[];
+  /** File paths from successful non-mutating tool results. */
+  filesRead?: string[];
   /** File paths from successful mutating tool results. */
   filesWritten?: string[];
+  /** Aggregate model usage for this isolated agent run. */
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
 }
 
 /**
@@ -516,6 +629,8 @@ export async function runForkedAgent(
       abortSignal,
       preserveTools,
       disableModelFallbacks,
+      fullHistory,
+      disableFunctionCalls,
     } = params;
     const modelSelector = params.model ?? cacheSafeParams.model;
     const modelRuntime = await buildForkedModelRuntime(
@@ -525,15 +640,49 @@ export async function runForkedAgent(
     );
 
     return runWithForkedModelRuntime(modelRuntime, async (model) => {
-      const chat = createForkedChat(config, cacheSafeParams);
+      const chat = createForkedChat(config, cacheSafeParams, {
+        fullHistory,
+        modelSelector,
+      });
 
-      const requestConfig: GenerateContentConfig = preserveTools
+      // Anthropic has no `tool_choice: none`, so preserving its tools cannot
+      // disable calls; strip them instead of leaving tool choice on `auto`.
+      const preserveParentTools =
+        preserveTools &&
+        !(
+          disableFunctionCalls &&
+          !jsonSchema &&
+          modelRuntime.authType === AuthType.USE_ANTHROPIC
+        );
+      const requestConfig: GenerateContentConfig = preserveParentTools
         ? {}
         : { ...NO_TOOLS };
       if (abortSignal) requestConfig.abortSignal = abortSignal;
-      if (jsonSchema) {
+      if (jsonSchema && preserveTools) {
         requestConfig.responseMimeType = 'application/json';
         requestConfig.responseJsonSchema = jsonSchema;
+      } else if (jsonSchema) {
+        requestConfig.tools = [
+          {
+            functionDeclarations: [
+              {
+                name: 'respond_in_schema',
+                description: 'Provide the response in the required schema',
+                parameters: jsonSchema as Schema,
+              },
+            ],
+          },
+        ];
+        requestConfig.toolConfig = {
+          functionCallingConfig: {
+            mode: FunctionCallingConfigMode.ANY,
+            allowedFunctionNames: ['respond_in_schema'],
+          },
+        };
+      } else if (preserveParentTools && disableFunctionCalls) {
+        requestConfig.toolConfig = {
+          functionCallingConfig: { mode: FunctionCallingConfigMode.NONE },
+        };
       }
 
       const sendParams = {
@@ -556,18 +705,37 @@ export async function runForkedAgent(
         outputTokens: 0,
         cacheHitTokens: 0,
       };
+      let jsonResult: Record<string, unknown> | undefined;
+      let toolCallName: string | undefined;
 
       for await (const event of stream) {
+        if (event.type === StreamEventType.RETRY) {
+          const restart = !event.isContinuation;
+          if (restart) fullText = '';
+          if (params.onRetry) {
+            await params.onRetry({ restart, retryInfo: event.retryInfo });
+          }
+          continue;
+        }
         if (event.type !== StreamEventType.CHUNK) continue;
         const response = event.value;
         const parts = response.candidates?.[0]?.content?.parts ?? [];
 
-        // Defensive: when preserveTools is true the model could produce
-        // functionCall parts instead of text. Log and discard them.
-        if (
-          preserveTools &&
-          parts.some((p) => (p as Record<string, unknown>)['functionCall'])
-        ) {
+        const schemaCall = parts.find(
+          (part) => part.functionCall?.name === 'respond_in_schema',
+        )?.functionCall;
+        if (schemaCall?.args) {
+          jsonResult ??= asJsonObject(schemaCall.args);
+        }
+
+        // Defensive: when preserveTools is true the model could produce an
+        // unexpected parent function call instead of text. Log and discard it.
+        const strayCall = parts.find(
+          (part) =>
+            part.functionCall && part.functionCall.name !== 'respond_in_schema',
+        )?.functionCall;
+        if (preserveTools && strayCall) {
+          toolCallName ??= strayCall.name;
           debugLogger.warn(
             'Cache-path forked query received functionCall with preserveTools; discarding.',
           );
@@ -578,22 +746,30 @@ export async function runForkedAgent(
           .filter((p) => !(p as Record<string, unknown>)['functionCall'])
           .map((p) => p.text ?? '')
           .join('');
-        if (text) fullText += text;
+        if (text) {
+          fullText += text;
+          if (params.onText) await params.onText(text);
+        }
         if (response.usageMetadata)
           usage = extractQueryUsage(response.usageMetadata);
       }
 
       const trimmed = fullText.trim() || null;
-      let jsonResult: Record<string, unknown> | undefined;
-      if (jsonSchema && trimmed) {
+      if (jsonSchema && !jsonResult && trimmed) {
         try {
-          jsonResult = JSON.parse(trimmed) as Record<string, unknown>;
+          jsonResult = asJsonObject(JSON.parse(trimmed) as unknown);
         } catch {
           // non-JSON response despite schema constraint — treat as text
         }
       }
 
-      return { text: trimmed, jsonResult, usage, model };
+      return {
+        text: trimmed,
+        jsonResult,
+        usage,
+        model,
+        ...(toolCallName ? { toolCallName } : {}),
+      };
     });
   }
 
@@ -618,30 +794,13 @@ export async function runForkedAgent(
   // this function ever switches away from YOLO the lifecycle stays
   // correct without further refactor.
   const filesTouched = new Set<string>();
-  const pendingMutatingPaths = new Map<string, string[]>();
+  const pendingFileCalls = new Map<
+    string,
+    { paths: string[]; mutating: boolean }
+  >();
   const filesWritten = new Set<string>();
-
-  const emitter = new AgentEventEmitter();
-  emitter.on(AgentEventType.TOOL_CALL, (event) => {
-    const filePaths = extractFilePathsFromArgs(event.args);
-    for (const filePath of filePaths) {
-      filesTouched.add(filePath);
-    }
-    if (isMutatingFileTool(event.name)) {
-      pendingMutatingPaths.set(event.callId, filePaths);
-    }
-  });
-  emitter.on(AgentEventType.TOOL_RESULT, (event) => {
-    if (!event.success) {
-      pendingMutatingPaths.delete(event.callId);
-      return;
-    }
-    const filePaths = pendingMutatingPaths.get(event.callId) ?? [];
-    pendingMutatingPaths.delete(event.callId);
-    for (const filePath of filePaths) {
-      filesWritten.add(filePath);
-    }
-  });
+  const filesRead = new Set<string>();
+  let usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
   const initialMessages =
     params.extraHistory &&
@@ -668,6 +827,65 @@ export async function runForkedAgent(
   };
   const toolConfig: ToolConfig | undefined =
     params.tools !== undefined ? { tools: params.tools } : undefined;
+  const executionController = createChildAbortController(params.abortSignal);
+  let completedAfterWrite = false;
+  // Identity marker for the run's own early-completion abort, so the
+  // execute catch below can tell it apart from an external cancel
+  // that races it — an external cancel must still reject the run.
+  const selfAbortReason = new DOMException(
+    'Early completion after successful write',
+    'AbortError',
+  );
+
+  const emitter = new AgentEventEmitter();
+  emitter.on(AgentEventType.TOOL_CALL, (event) => {
+    const filePaths = extractFilePathsFromArgs(event.args);
+    for (const filePath of filePaths) {
+      filesTouched.add(filePath);
+    }
+    pendingFileCalls.set(event.callId, {
+      paths: filePaths,
+      mutating: isMutatingFileTool(event.name),
+    });
+  });
+  emitter.on(AgentEventType.TOOL_RESULT, (event) => {
+    const pending = pendingFileCalls.get(event.callId);
+    pendingFileCalls.delete(event.callId);
+    if (!event.success) {
+      return;
+    }
+    if (pending && !pending.mutating) {
+      for (const filePath of pending.paths) filesRead.add(filePath);
+    }
+    const filePaths = pending?.mutating ? pending.paths : [];
+    for (const filePath of filePaths) {
+      filesWritten.add(filePath);
+    }
+    const completesEarly =
+      params.completeAfterFirstSuccessfulWrite === true
+        ? filePaths.length > 0
+        : typeof params.completeAfterFirstSuccessfulWrite === 'function'
+          ? filePaths.some(params.completeAfterFirstSuccessfulWrite)
+          : false;
+    if (completesEarly && !executionController.signal.aborted) {
+      completedAfterWrite = true;
+      // Defer the abort out of this emitter handler: agent-core emits a
+      // parallel batch's TOOL_RESULT events one by one, and aborting
+      // synchronously re-enters its onAbort mid-emission, which replaces
+      // the still-unemitted real successes of the same batch with
+      // synthetic cancellation failures — truncating filesWritten below
+      // the writes that actually landed on disk.
+      setImmediate(() => executionController.abort(selfAbortReason));
+    }
+  });
+
+  emitter.on(AgentEventType.FINISH, (event) => {
+    usage = {
+      inputTokens: event.inputTokens ?? 0,
+      outputTokens: event.outputTokens ?? 0,
+      totalTokens: event.totalTokens ?? 0,
+    };
+  });
 
   try {
     const headless = await AgentHeadless.create(
@@ -687,22 +905,61 @@ export async function runForkedAgent(
     context.set('hook_context', '');
     const execute = () =>
       runWithForkedModelRuntime(modelRuntime, async () => {
-        await headless.execute(context, params.abortSignal);
+        await headless.execute(context, executionController.signal);
       });
 
-    if (params.suppressChatRecording) {
-      await runWithChatRecordingSuppressed(execute);
-    } else {
-      await execute();
+    try {
+      if (params.suppressChatRecording) {
+        await runWithChatRecordingSuppressed(execute);
+      } else {
+        await execute();
+      }
+    } catch (err) {
+      // The deferred self-abort lands after the reasoning loop's
+      // post-batch abort check, inside the next model round, so the
+      // run can reject with an AbortError even though the goal write
+      // is already on disk. Fall through to the completedAfterWrite
+      // return for that self-triggered abort; every other failure
+      // (external cancels included) propagates.
+      if (
+        !completedAfterWrite ||
+        executionController.signal.reason !== selfAbortReason
+      ) {
+        throw err;
+      }
     }
 
     const terminateReason = headless.getTerminateMode();
-    const finalText =
-      toModelVisibleSubagentResult(headless.getFinalText(), terminateReason) ||
-      undefined;
+    const finalText = completedAfterWrite
+      ? undefined
+      : toModelVisibleSubagentResult(
+          headless.getFinalText(),
+          terminateReason,
+        ) || undefined;
     const touched = [...filesTouched];
     const written = [...filesWritten];
 
+    // The reject path above consults the abort identity; this one must too.
+    // When the external cancel lands on a batch boundary agent-core RESOLVES
+    // cancelled rather than throwing, so the catch never runs — and without
+    // this gate the latched early completion converted that cancellation into
+    // a successful GOAL result. The same user action then yielded opposite
+    // outcomes depending only on which event-loop boundary the cancel hit.
+    if (
+      completedAfterWrite &&
+      (!executionController.signal.aborted ||
+        executionController.signal.reason === selfAbortReason)
+    ) {
+      return {
+        status: 'completed',
+        terminateReason: AgentTerminateMode.GOAL,
+        finalText,
+        filesTouched: touched,
+        filesWritten: written,
+        filesRead: [...filesRead],
+        usage,
+      };
+    }
     if (terminateReason === AgentTerminateMode.CANCELLED) {
       return {
         status: 'cancelled',
@@ -710,6 +967,8 @@ export async function runForkedAgent(
         finalText,
         filesTouched: touched,
         filesWritten: written,
+        filesRead: [...filesRead],
+        usage,
       };
     }
     if (terminateReason !== AgentTerminateMode.GOAL) {
@@ -719,6 +978,8 @@ export async function runForkedAgent(
         finalText,
         filesTouched: touched,
         filesWritten: written,
+        filesRead: [...filesRead],
+        usage,
       };
     }
     return {
@@ -727,8 +988,11 @@ export async function runForkedAgent(
       finalText,
       filesTouched: touched,
       filesWritten: written,
+      filesRead: [...filesRead],
+      usage,
     };
   } finally {
+    executionController.abort();
     // Release the per-fork ToolRegistry so AgentTool / SkillTool
     // instances dispose their change-listeners on shared
     // SubagentManager / SkillManager. Same shape as the spawn-path

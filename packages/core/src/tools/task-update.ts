@@ -8,6 +8,7 @@
  * task_update tool — update an existing task's fields.
  */
 
+import { codeModeFields } from '../code-mode/tool-call-runtime.js';
 import type {
   ToolCallConfirmationDetails,
   ToolInfoConfirmationDetails,
@@ -36,6 +37,7 @@ import {
   getTask,
   listTasks,
   TaskOwnershipError,
+  TaskSnapshotChangedError,
   RECIPROCAL_CALLER,
 } from '../agents/team/tasks.js';
 import { LEADER_NAME, type SwarmTask } from '../agents/team/types.js';
@@ -282,7 +284,11 @@ class TaskUpdateInvocation extends BaseToolInvocation<
         };
       }
       const msg = `Task #${taskId} deleted.`;
-      return { llmContent: msg, returnDisplay: msg };
+      return {
+        ...codeModeFields(() => ({ task_id: taskId, task_status: 'deleted' })),
+        llmContent: msg,
+        returnDisplay: msg,
+      };
     }
 
     // Reject self-edges. They pass the existence check below (the
@@ -478,6 +484,15 @@ class TaskUpdateInvocation extends BaseToolInvocation<
 
     let task;
     try {
+      const updateOptions =
+        teammateCallerName !== undefined
+          ? { callerName: teammateCallerName }
+          : explicitOwner !== undefined || this.params.status !== undefined
+            ? {
+                expectedOwner: existingOwner ?? null,
+                expectedStatus: existing.status,
+              }
+            : undefined;
       task = await updateTask(
         teamName,
         taskId,
@@ -491,16 +506,23 @@ class TaskUpdateInvocation extends BaseToolInvocation<
           addBlocks: this.params.addBlocks,
           addBlockedBy: this.params.addBlockedBy,
         },
-        teammateCallerName !== undefined
-          ? { callerName: teammateCallerName }
-          : undefined,
+        updateOptions,
       );
     } catch (err) {
-      if (err instanceof TaskOwnershipError) {
+      if (
+        err instanceof TaskOwnershipError ||
+        err instanceof TaskSnapshotChangedError
+      ) {
+        const dispatchHint =
+          err instanceof TaskSnapshotChangedError && explicitOwner !== undefined
+            ? ' A content-only task_update persists changes without ' +
+              're-delivering the assignment.'
+            : '';
+        const message = err.message + dispatchHint;
         return {
-          llmContent: err.message,
-          returnDisplay: err.message,
-          error: { message: err.message },
+          llmContent: message,
+          returnDisplay: message,
+          error: { message },
         };
       }
       throw err;
@@ -547,6 +569,7 @@ class TaskUpdateInvocation extends BaseToolInvocation<
       // sees the task on its next task_list (no notification path).
       persistedOwner !== LEADER_NAME &&
       persistedOwner !== teammateCallerName &&
+      (explicitOwner !== undefined || this.params.status !== undefined) &&
       (persistedOwner !== existingOwner || statusBecameInProgress)
     ) {
       const dispatched = await teamManager.dispatchAssignedTask(task);
@@ -619,7 +642,15 @@ class TaskUpdateInvocation extends BaseToolInvocation<
       `Task #${taskId} updated (status: ${task.status}` +
       (task.owner ? `, owner: ${task.owner}` : '') +
       ').';
-    return { llmContent, returnDisplay: llmContent };
+    return {
+      ...codeModeFields(() => ({
+        task_id: taskId,
+        task_status: task.status,
+        ...(task.owner ? { owner: task.owner } : {}),
+      })),
+      llmContent,
+      returnDisplay: llmContent,
+    };
   }
 }
 
@@ -627,6 +658,8 @@ export class TaskUpdateTool extends BaseDeclarativeTool<
   TaskUpdateParams,
   ToolResult
 > {
+  override readonly codeModeResultSignature =
+    'task_id?: string; task_status?: string; owner?: string; truncated?: boolean';
   static readonly Name = ToolNames.TASK_UPDATE;
 
   constructor(private config: Config) {

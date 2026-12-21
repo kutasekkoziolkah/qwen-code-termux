@@ -8,19 +8,49 @@ import {
   useId,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import { isAgentTool } from '@qwen-code/webui/daemon-react-sdk';
+import { ChevronDown } from 'lucide-react';
+import { isAgentTool } from '../../constants/toolNames.js';
 import type { PermissionRequest, TodoItem } from '../../adapters/types';
 import { useI18n } from '../../i18n';
+import { useOptionalWorkspaceRuntime } from '../../utils/workspace-context';
+import { GoalApprovalContent } from './GoalApprovalContent';
 import { PlanExecutionView } from './PlanExecutionView';
 import { isExitPlanApprovalRequest } from '../../utils/todos';
-import { getShadowAwareActiveElement, isEditableTarget } from '../../utils/dom';
-import { localizeToolDisplayName } from './toolFormatting';
+import {
+  getShadowAwareActiveElement,
+  isEditableTarget,
+  isFocusUnclaimed,
+} from '../../utils/dom';
+import {
+  getEmptyMcpToolTitleDescription,
+  isMachineToolDescription,
+  localizeToolDisplayName,
+  sanitizeControlChars,
+} from './toolFormatting';
+import {
+  ThinkingTranslateButton,
+  type SessionContentGenerator,
+} from './AssistantMessage';
 import styles from './ToolApproval.module.css';
+import { buildUnifiedDiff } from '../../utils/unifiedDiff';
+import { DiffView } from './tools/DiffView';
+import { useWebShellCustomization } from '../../customization';
+import { BrowserNotificationControl } from './BrowserNotificationControl';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '../ui/dropdown-menu';
+import { MachineText } from '../ui/machine-text';
+import { useLocalOnlyApproval } from '../../utils/local-only-approvals';
 
 interface ToolApprovalProps {
   request: PermissionRequest;
-  onConfirm: (id: string, selectedOption: string) => void;
+  onConfirm: (id: string, selectedOption: string) => void | Promise<void>;
   variant?: 'inline' | 'floating';
+  disabled?: boolean;
+  showBrowserNotifications?: boolean;
   /**
    * Whether this approval should pull keyboard focus to its safe-default option
    * when it becomes the topmost (visible) one — on appearance, or when a panel/
@@ -32,7 +62,28 @@ interface ToolApprovalProps {
    * it — it just never grabs focus on its own.
    */
   keyboardActive?: boolean;
+  /**
+   * Escape dismisses without recording a decision (the TUI approval dialog's
+   * defer semantics). Default false keeps the tool-approval behavior where
+   * Escape rejects the pending request. A persistent trust decision must
+   * not be recordable by a habitual Escape.
+   */
+  escapeDismisses?: boolean;
+  /** Called when Escape dismisses; only meaningful with escapeDismisses. */
+  onDismiss?: () => void;
+  /**
+   * Id of an extra description the caller renders beside this panel, added to
+   * `aria-describedby`. The Managed approvals card states there that the tool
+   * arguments are unavailable, which is exactly the case where the panel's own
+   * description (tool name only) would let a screen-reader user confirm blind.
+   * Pass it only while that element is mounted, so no IDREF dangles.
+   */
+  extraDescriptionId?: string;
   planTodos?: readonly TodoItem[];
+  planExecutionMode?: string;
+  generateContent?: SessionContentGenerator;
+  /** Workspace the tool ran in, so a cwd-relative daemon title can match. */
+  workspaceCwd?: string;
 }
 
 export function parseTitle(title?: string): {
@@ -68,12 +119,15 @@ function extractContentText(request: PermissionRequest): string {
 }
 
 function isExecKind(request: PermissionRequest): boolean {
+  // `toolKind` carries the ACP frame's kind (`execute` for shell tools);
+  // `PermissionRequest.kind` is never assigned by any producer.
+  const toolKind = request.toolKind?.toLowerCase();
   const toolName = request.toolName?.toLowerCase();
   return (
-    request.kind === 'bash' ||
-    request.kind === 'exec' ||
-    request.kind === 'execute' ||
-    request.kind === 'shell' ||
+    toolKind === 'bash' ||
+    toolKind === 'exec' ||
+    toolKind === 'execute' ||
+    toolKind === 'shell' ||
     toolName === 'run_shell_command'
   );
 }
@@ -90,6 +144,14 @@ function getDescriptionText(request: PermissionRequest): string | undefined {
   const description = request.rawInput?.description;
   if (typeof description === 'string' && description.trim()) {
     return description.trim();
+  }
+  const emptyMcpDescription = getEmptyMcpToolTitleDescription(
+    request.toolName,
+    request.title,
+    request.rawInput,
+  );
+  if (emptyMcpDescription !== undefined) {
+    return emptyMcpDescription || undefined;
   }
   return request.title;
 }
@@ -163,6 +225,8 @@ function orderPermissionOptions(
 function getOptionI18nKey(
   option: PermissionRequest['options'][number],
 ): string | undefined {
+  if (option.id === 'hooks_approve') return 'hooksApproval.approve';
+  if (option.id === 'hooks_reject') return 'hooksApproval.reject';
   if (option.id === 'proceed_once_and_switch_to_default') {
     return 'approval.option.allowOnceAndSwitchToDefault';
   }
@@ -205,34 +269,99 @@ function prepareDisplayOptions(
   return deduplicateOptions(orderPermissionOptions(options));
 }
 
-function getOptionClassName(
-  option: PermissionRequest['options'][number],
-): string {
-  if (option.kind === 'allow_once') return styles.optionPrimary;
-  if (option.kind === 'allow_always') return styles.optionSecondary;
-  if (option.kind === 'reject_once' || option.kind === 'reject_always') {
-    return styles.optionPlain;
-  }
-  return styles.optionSecondary;
+function isRejectOption(option: PermissionRequest['options'][number]): boolean {
+  return option.kind === 'reject_once' || option.kind === 'reject_always';
 }
 
 export function ToolApproval({
   request,
   onConfirm,
   variant = 'inline',
+  disabled = false,
+  showBrowserNotifications = false,
   keyboardActive = true,
+  escapeDismisses = false,
+  onDismiss,
+  extraDescriptionId,
   planTodos = [],
+  planExecutionMode,
+  generateContent,
+  workspaceCwd: workspaceCwdProp,
 }: ToolApprovalProps) {
   const { t } = useI18n();
+  const localOnly = useLocalOnlyApproval(request.id);
+  // After a refusal only a cancel gets through from here; Reject sends one.
+  const onlyCancel = localOnly === 'refused';
+  const runtimeWorkspaceCwd = useOptionalWorkspaceRuntime()?.workspaceCwd;
+  const workspaceCwd = workspaceCwdProp ?? runtimeWorkspaceCwd;
   const isAgent = isAgentTool(request.toolName);
+  const isGoal = request.toolName === 'propose_goal';
+  const isProjectHooks = request.toolName === 'project_hooks';
+  const isExitPlanApproval = isExitPlanApprovalRequest(request);
+  const hasPlanExecutionMode =
+    isExitPlanApproval && planExecutionMode !== undefined;
   const displayOptions = useMemo(
-    () => prepareDisplayOptions(request.options),
-    [request.options],
+    () =>
+      prepareDisplayOptions(
+        hasPlanExecutionMode
+          ? request.options.filter(
+              (option) =>
+                option.id === 'restore_previous' ||
+                option.id === 'allow' ||
+                option.kind === 'reject_once' ||
+                option.kind === 'reject_always',
+            )
+          : request.options,
+      ),
+    [request.options, hasPlanExecutionMode],
   );
-  const safeDefaultIndex = useMemo(
-    () => getSafeDefaultIndex(displayOptions, isAgent),
-    [displayOptions, isAgent],
+  const { directOptions, menuOptions, primaryOption } = useMemo(() => {
+    const allowOptions = displayOptions.filter(
+      (option) =>
+        option.kind === 'allow_once' || option.kind === 'allow_always',
+    );
+    const rejectOptions = displayOptions.filter(isRejectOption);
+    const oneShotOptions = allowOptions.filter(
+      (option) => option.kind === 'allow_once',
+    );
+    const primary =
+      oneShotOptions.find(
+        (option) =>
+          option.id !== 'restore_previous' &&
+          option.id !== 'proceed_once_and_switch_to_default',
+      ) ?? oneShotOptions[0];
+    if (
+      rejectOptions.length > 1 ||
+      allowOptions.length + rejectOptions.length !== displayOptions.length ||
+      allowOptions.length === 0 ||
+      (allowOptions.length === 1 && primary)
+    ) {
+      return {
+        directOptions: displayOptions,
+        menuOptions: [],
+        primaryOption: undefined,
+      };
+    }
+    return {
+      directOptions: primary ? [...rejectOptions, primary] : rejectOptions,
+      menuOptions: primary
+        ? [primary, ...allowOptions.filter((option) => option !== primary)]
+        : allowOptions,
+      primaryOption: primary,
+    };
+  }, [displayOptions]);
+  const hasApprovalMenu = menuOptions.length > 0;
+  const showsPlanWorkflow = planTodos.length > 0 && isExitPlanApproval;
+  const focusableOptionIndexes = useMemo(
+    () =>
+      directOptions.flatMap((option, index) =>
+        onlyCancel && !isRejectOption(option) ? [] : [index],
+      ),
+    [directOptions, onlyCancel],
   );
+  const safeDefaultIndex = onlyCancel
+    ? (focusableOptionIndexes[0] ?? -1)
+    : getSafeDefaultIndex(directOptions, isAgent);
   // Prefer the localized label. Known producers give every option a distinct
   // i18n key (plan mode's restore_previous has its own), so this normally
   // localizes everything. The key count is a last-resort guard: if a future
@@ -247,25 +376,79 @@ export function ToolApproval({
       if (key) keyCount.set(key, (keyCount.get(key) ?? 0) + 1);
     }
     return (option: PermissionRequest['options'][number]) => {
+      if (isGoal && keyCount.get(getOptionI18nKey(option) ?? '') === 1) {
+        if (option.kind === 'allow_once') return t('approval.goal.confirm');
+        if (option.kind === 'reject_once') return t('approval.goal.reject');
+      }
+      if (
+        hasPlanExecutionMode &&
+        (option.id === 'restore_previous' || option.id === 'allow')
+      ) {
+        return t('approval.option.executePlan', {
+          mode: t(`mode.label.${planExecutionMode}`),
+        });
+      }
+      if (showsPlanWorkflow || hasPlanExecutionMode) {
+        // An exit_plan_mode approval emits two `allow_once` options, so this
+        // cannot relabel by kind alone: `restore_previous` restores the
+        // pre-plan approval mode (YOLO if the user entered plan from YOLO)
+        // while the plain confirm keeps manual approval. Sharing one label
+        // would hide that difference behind two identical buttons.
+        if (
+          option.kind === 'allow_once' &&
+          option.id !== 'restore_previous' &&
+          option.id !== 'proceed_once_and_switch_to_default'
+        ) {
+          return t('workflow.planReview.confirm');
+        }
+        if (option.kind === 'reject_once' || option.kind === 'reject_always') {
+          return t('workflow.planReview.continuePlanning');
+        }
+      }
       const key = getOptionI18nKey(option);
       if (key && keyCount.get(key) === 1) return t(key);
       return option.label || (key ? t(key) : '');
     };
-  }, [displayOptions, t]);
+  }, [
+    displayOptions,
+    isGoal,
+    showsPlanWorkflow,
+    hasPlanExecutionMode,
+    planExecutionMode,
+    t,
+  ]);
   const [selected, setSelected] = useState(safeDefaultIndex);
+  const selectedIndex =
+    onlyCancel && !focusableOptionIndexes.includes(selected)
+      ? safeDefaultIndex
+      : selected;
+  const [submissionState, setSubmissionState] = useState<{
+    requestId: string;
+    status: 'pending' | 'failed';
+  } | null>(null);
+  const submitting =
+    submissionState?.requestId === request.id &&
+    submissionState.status === 'pending';
+  const actionsDisabled = disabled || (isGoal && submitting);
+  const submissionFailed =
+    submissionState?.requestId === request.id &&
+    submissionState.status === 'failed';
   const requestRef = useRef(request);
   requestRef.current = request;
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  const selectedRef = useRef(selectedIndex);
+  selectedRef.current = selectedIndex;
   const submittedRef = useRef(false);
   const safeDefaultIndexRef = useRef(safeDefaultIndex);
   safeDefaultIndexRef.current = safeDefaultIndex;
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const focusedButtonRef = useRef<HTMLButtonElement | null>(null);
   const headingId = useId();
   const questionId = useId();
   const descId = useId();
   const commandId = useId();
+  const contentId = useId();
 
   // Reset only when a NEW request arrives. Reading the safe default through a
   // ref keeps this keyed strictly to request identity: if the same request's
@@ -274,6 +457,7 @@ export function ToolApproval({
   // request the user already answered.
   useEffect(() => {
     submittedRef.current = false;
+    setSubmissionState(null);
     selectedRef.current = safeDefaultIndexRef.current;
     setSelected(safeDefaultIndexRef.current);
   }, [request.id]);
@@ -281,21 +465,79 @@ export function ToolApproval({
   const parsedTitle = parseTitle(request.title);
   const rawToolName =
     request.toolName || parsedTitle.toolName || request.kind || 'Tool';
-  const toolName = localizeToolDisplayName(rawToolName, t);
-  const descriptionText = getDescriptionText(request);
+  const toolName = isGoal
+    ? t('approval.goal.title')
+    : isProjectHooks
+      ? t('hooksApproval.title')
+      : showsPlanWorkflow
+        ? t('workflow.planReview.title')
+        : localizeToolDisplayName(rawToolName, t);
+  const descriptionText =
+    showsPlanWorkflow || isGoal ? undefined : getDescriptionText(request);
+  // The provenance flag describes the daemon title, not `rawInput.description`
+  // prose, so it applies only when the title is the text the card shows.
+  // Without provenance, reuse the transcript's machine-text heuristic.
+  const descriptionIsMachine =
+    descriptionText !== undefined &&
+    descriptionText === request.title &&
+    (request.titleIsMachine ??
+      isMachineToolDescription(
+        {
+          callId: request.toolCallId ?? request.id,
+          toolName: request.toolName ?? '',
+          status: 'pending',
+          title: request.title,
+          args: request.rawInput,
+        },
+        descriptionText,
+        workspaceCwd,
+      ));
   const contentText = extractContentText(request);
+  const goalObjective =
+    typeof request.rawInput?.objective === 'string'
+      ? request.rawInput.objective
+      : '';
+  const showsContent = Boolean(
+    contentText && (request.contentIsInput || contentText !== request.title),
+  );
 
   const confirm = useCallback(
     (optionId: string) => {
-      if (submittedRef.current) return;
+      if (disabled || submittedRef.current) return;
+      let choice = optionId;
+      if (onlyCancel) {
+        const option = requestRef.current.options.find(
+          (entry) => entry.id === optionId,
+        );
+        if (!option || !isRejectOption(option)) return;
+        choice = '';
+      }
       submittedRef.current = true;
-      onConfirm(requestRef.current.id, optionId);
+      const requestId = requestRef.current.id;
+      if (isGoal) {
+        setSubmissionState({ requestId, status: 'pending' });
+      }
+      const onFailure = () => {
+        // A late rejection must not re-arm a newer request's submission.
+        if (requestRef.current.id === requestId) {
+          submittedRef.current = false;
+          if (isGoal) {
+            setSubmissionState({ requestId, status: 'failed' });
+          }
+        }
+      };
+      try {
+        const submission = onConfirm(requestId, choice);
+        if (submission) void submission.catch(onFailure);
+      } catch {
+        onFailure();
+      }
     },
-    [onConfirm],
+    [onConfirm, disabled, isGoal, onlyCancel],
   );
 
   const focusOption = useCallback((index: number) => {
-    const target = optionRefs.current[index];
+    const target = optionRefs.current[index] ?? menuTriggerRef.current;
     if (!target) return;
     // A bare .focus() is a no-op when the option already has focus, so a new
     // request that lands on the same index wouldn't re-announce for screen
@@ -341,18 +583,42 @@ export function ToolApproval({
     focusOption(requestChanged ? safeDefaultIndex : selectedRef.current);
   }, [keyboardActive, request.id, focusOption, safeDefaultIndex]);
 
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const focused = focusedButtonRef.current;
+    if (!onlyCancel || actionsDisabled || !panel || !focused?.disabled) return;
+    if (
+      panel.contains(focused) &&
+      (getShadowAwareActiveElement(panel) === focused ||
+        isFocusUnclaimed(panel.getRootNode()))
+    ) {
+      focusOption(selectedRef.current);
+    }
+  }, [onlyCancel, actionsDisabled, focusOption]);
+
+  const selectAndFocus = useCallback(
+    (index: number) => {
+      selectedRef.current = index;
+      setSelected(index);
+      focusOption(index);
+    },
+    [focusOption],
+  );
+
   const moveSelection = useCallback(
     (delta: number) => {
-      const count = displayOptions.length;
+      const count = focusableOptionIndexes.length;
+      if (count === 0) return;
       // Compute from the ref (kept in sync) so rapid key repeats advance
       // correctly even before React re-renders, and keep the state updater pure
       // (no focus() side effect inside it).
-      const next = (selectedRef.current + delta + count) % count;
-      selectedRef.current = next;
-      setSelected(next);
-      focusOption(next);
+      const current = onlyCancel
+        ? focusableOptionIndexes.indexOf(selectedRef.current)
+        : selectedRef.current;
+      const next = (current + delta + count) % count;
+      selectAndFocus(focusableOptionIndexes[next]);
     },
-    [displayOptions.length, focusOption],
+    [focusableOptionIndexes, onlyCancel, selectAndFocus],
   );
 
   // Keyboard handling is scoped to the panel (onKeyDown), so it only fires while
@@ -362,13 +628,27 @@ export function ToolApproval({
   const handleKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
       if (
-        e.key !== 'Escape' &&
-        e.target instanceof Element &&
-        e.target.closest('[data-plan-interactive]')
+        e.defaultPrevented ||
+        (e.target instanceof Element &&
+          ((e.key !== 'Escape' &&
+            e.target.closest('[data-plan-interactive]')) ||
+            e.target.closest('[data-approval-shortcuts-ignore]')))
       ) {
         return;
       }
-      const count = displayOptions.length;
+      if (
+        e.currentTarget.querySelector('[data-web-shell-notification-open]') &&
+        !isEditableTarget(e.target) &&
+        ((e.key >= '1' && e.key <= '9') ||
+          ((e.key === 'Enter' || e.key === ' ') &&
+            e.target instanceof Element &&
+            e.target.closest('[data-web-shell-permission-option]')))
+      ) {
+        e.preventDefault();
+        return;
+      }
+
+      const count = directOptions.length;
       if (e.key === 'ArrowDown' || e.key === 'j') {
         e.preventDefault();
         moveSelection(1);
@@ -377,56 +657,190 @@ export function ToolApproval({
         moveSelection(-1);
       } else if (e.key === 'Home') {
         e.preventDefault();
-        selectedRef.current = 0;
-        setSelected(0);
-        focusOption(0);
+        selectAndFocus(focusableOptionIndexes[0] ?? 0);
       } else if (e.key === 'End') {
+        const last = focusableOptionIndexes.at(-1);
+        if (last === undefined) return;
         e.preventDefault();
-        const last = count - 1;
-        selectedRef.current = last;
-        setSelected(last);
-        focusOption(last);
+        selectAndFocus(last);
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        const reject = requestRef.current.options.find(
-          (o) => o.kind === 'reject_once' || o.kind === 'reject_always',
-        );
+        if (escapeDismisses) {
+          onDismiss?.();
+          return;
+        }
+        const reject = requestRef.current.options.find(isRejectOption);
         if (reject) confirm(reject.id);
       } else if (e.key >= '1' && e.key <= '9') {
         const idx = parseInt(e.key, 10) - 1;
         if (idx < count) {
           e.preventDefault();
-          confirm(displayOptions[idx].id);
+          confirm(directOptions[idx].id);
         }
       }
     },
-    [displayOptions, moveSelection, confirm, focusOption],
+    [
+      directOptions,
+      focusableOptionIndexes,
+      moveSelection,
+      confirm,
+      selectAndFocus,
+      escapeDismisses,
+      onDismiss,
+    ],
   );
 
   const isExec = isExecKind(request);
-  const command = getCommandFromRawInput(request);
-  const showsCommandBlock = Boolean(
-    (isExec && command) || (contentText && contentText !== request.title),
+  const { hostOwnsEditDiffPreview } = useWebShellCustomization();
+  const diffs = useMemo(
+    () =>
+      hostOwnsEditDiffPreview
+        ? []
+        : request.content
+            .filter((block) => block.type === 'diff')
+            .map((block) => {
+              const oldText = block.oldText ?? '';
+              const newText = block.newText ?? '';
+              // Approval cards render into an [role=alertdialog] and stay
+              // synchronous — a giant edit here freezes the panel and makes
+              // the deletion/addition rows unreadable at a glance. Gate on
+              // the raw payload before running the LCS; the transcript
+              // completed-edit view calls buildUnifiedDiff directly and
+              // keeps its previous coarse rendering.
+              const OMITTED =
+                ' Diff omitted because it is too large to display safely.';
+              const tooManyChars = oldText.length + newText.length > 100_000;
+              const oldLines = oldText ? oldText.split('\n').length : 0;
+              const newLines = newText ? newText.split('\n').length : 0;
+              const tooManyLines = oldLines + newLines > 1_000;
+              return {
+                path: block.path,
+                diff:
+                  tooManyChars || tooManyLines
+                    ? OMITTED
+                    : buildUnifiedDiff(oldText, newText),
+              };
+            }),
+    [request.content, hostOwnsEditDiffPreview],
   );
-  const isExitPlanApproval = isExitPlanApprovalRequest(request);
-  const showsPlanWorkflow = planTodos.length > 0 && isExitPlanApproval;
-  const questionText = isAgent
-    ? t('approval.launchAgentQuestion')
-    : isExec
-      ? t('approval.execQuestion', { tool: toolName })
-      : t('approval.changeQuestion');
+  const filePath = diffs.length === 1 ? diffs[0].path : undefined;
+  const separator = filePath?.startsWith('/') ? '/' : '\\';
+  const fileName = filePath?.split(separator).at(-1) ?? '';
+  // Compare the original strings, not display paths: different directories
+  // can share a basename. The full path stays visible in the diff header.
+  const duplicateWriteTitle = Boolean(
+    fileName &&
+      filePath &&
+      /^(?:\/|[A-Za-z]:\\)/.test(filePath) &&
+      request.toolName === 'write_file' &&
+      descriptionIsMachine &&
+      !request.rawInput?.description &&
+      request.rawInput?.file_path === filePath &&
+      (descriptionText === `Writing to ${filePath}` ||
+        (workspaceCwd &&
+          filePath.startsWith(`${workspaceCwd}${separator}`) &&
+          descriptionText ===
+            `Writing to ${filePath.slice(workspaceCwd.length + 1)}`)),
+  );
+  const command = getCommandFromRawInput(request);
+  // `rawInput.command` is model-supplied and reaches this block verbatim, so
+  // neutralise the invisible controls `sanitizeControlChars` covers — C0/ANSI,
+  // C1, and the bidi embedding/isolate controls — before an approver reads it.
+  // That is the whole of its coverage: zero-width and line/paragraph separator
+  // code points are not in its character class and still pass through here.
+  // The raw `command` is kept for execution and for the explain button below.
+  const commandDisplay = sanitizeControlChars(command ?? '');
+  // The description is model-supplied too (`rawInput.description`, or a title
+  // built from the tool's own `getDescription()`), and renders one element
+  // above the command block, in its tooltip and in the `aria-describedby`
+  // target. Sanitise the text only: the element gate below must stay on the
+  // raw value or the IDREF dangles.
+  const descriptionDisplay = descriptionText
+    ? sanitizeControlChars(descriptionText)
+    : undefined;
+  const showsCommandBlock =
+    !isGoal && Boolean((isExec && command) || showsContent);
+  // Exec warnings (e.g. command-substitution notices) arrive as real content
+  // blocks, not the input fallback — render them next to the command instead
+  // of letting the command block swallow them.
+  const execWarningsText =
+    isExec && command && showsContent && !request.contentIsInput
+      ? contentText
+      : null;
+  // The warnings text interpolates the model's raw `directory` argument
+  // (see `buildOutsideWorkspaceWarning`), so treat it like the command.
+  const execWarningsDisplay = execWarningsText
+    ? sanitizeControlChars(execWarningsText)
+    : undefined;
+  // The content text is model- or peer-supplied as well, and this block renders
+  // it in the body, in the `title` tooltip and as the `aria-describedby`
+  // target. Neutralise the text only: `showsContent` above stays on the raw
+  // value so the IDREF is still gated by whether the element renders.
+  const contentDisplay = sanitizeControlChars(contentText);
+  const questionText = isGoal
+    ? t('approval.goal.hint')
+    : isProjectHooks
+      ? t('hooksApproval.description')
+      : showsPlanWorkflow
+        ? t('workflow.planReview.question')
+        : isAgent
+          ? t('approval.launchAgentQuestion')
+          : isExec
+            ? t('approval.execQuestion', { tool: toolName })
+            : t('approval.changeQuestion');
+
+  const approvalMenuLabel = t('approval.option.approvalScopes');
+  function renderOption(
+    option: PermissionRequest['options'][number],
+    index: number,
+  ) {
+    const isSelected = index === selectedIndex;
+    return (
+      <button
+        key={option.id}
+        type="button"
+        ref={(el) => {
+          optionRefs.current[index] = el;
+        }}
+        className={`${styles.option} ${
+          option.kind === 'allow_once'
+            ? styles.optionPrimary
+            : styles.optionSecondary
+        }`}
+        data-web-shell-permission-option
+        disabled={actionsDisabled || (onlyCancel && !isRejectOption(option))}
+        data-option-id={option.id}
+        tabIndex={isSelected ? 0 : -1}
+        role={hasApprovalMenu ? undefined : 'radio'}
+        aria-checked={hasApprovalMenu ? undefined : isSelected}
+        aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
+        onClick={() => confirm(option.id)}
+        onFocus={() => {
+          selectedRef.current = index;
+          setSelected(index);
+        }}
+      >
+        <span className={styles.label} data-web-shell-option-label>
+          {labelForOption(option)}
+        </span>
+      </button>
+    );
+  }
 
   return (
     <div
       ref={panelRef}
-      className={
-        variant === 'floating'
-          ? `${styles.approval} ${styles.floating}${
-              showsPlanWorkflow ? ` ${styles.floatingWorkflow}` : ''
-            }`
-          : styles.approval
-      }
+      className={[
+        styles.approval,
+        variant === 'floating' && styles.floating,
+        variant === 'floating' && isExitPlanApproval && styles.floatingWorkflow,
+        isGoal && styles.goalApproval,
+      ]
+        .filter(Boolean)
+        .join(' ')}
       data-web-shell-permission-panel
+      data-web-shell-goal-approval={isGoal || undefined}
+      aria-busy={isGoal ? submitting : undefined}
       role="alertdialog"
       aria-labelledby={headingId}
       // Expose the question, the tool description, and the command/content to
@@ -437,10 +851,25 @@ export function ToolApproval({
       aria-describedby={[
         questionId,
         descriptionText ? descId : null,
-        showsCommandBlock ? commandId : null,
+        extraDescriptionId ?? null,
+        showsCommandBlock || isGoal ? commandId : null,
+        execWarningsText ? contentId : null,
       ]
         .filter(Boolean)
         .join(' ')}
+      onFocus={(event) => {
+        focusedButtonRef.current =
+          event.target instanceof HTMLButtonElement ? event.target : null;
+      }}
+      onBlur={(event) => {
+        // Keep the reference when disabling the button itself dropped focus.
+        if (
+          event.relatedTarget !== null ||
+          !focusedButtonRef.current?.disabled
+        ) {
+          focusedButtonRef.current = null;
+        }
+      }}
       onKeyDown={handleKeyDown}
     >
       <div className={styles.header}>
@@ -449,32 +878,88 @@ export function ToolApproval({
         </span>
         <span className={styles.name} id={headingId}>
           {toolName}
+          {duplicateWriteTitle && (
+            <strong>
+              {' '}
+              <MachineText>{sanitizeControlChars(fileName)}</MachineText>
+            </strong>
+          )}
         </span>
+        {showBrowserNotifications && <BrowserNotificationControl />}
       </div>
 
-      {descriptionText && (
-        <div className={styles.desc} id={descId} title={descriptionText}>
-          {descriptionText}
+      {descriptionText && !duplicateWriteTitle && (
+        <div className={styles.desc} id={descId} title={descriptionDisplay}>
+          {descriptionIsMachine ? (
+            <MachineText>{descriptionDisplay}</MachineText>
+          ) : (
+            descriptionDisplay
+          )}
         </div>
       )}
 
-      {isExec && command ? (
-        <div className={styles.code}>
-          <pre className={styles.codeBlock} id={commandId} title={command}>
-            {command}
-          </pre>
-        </div>
-      ) : contentText && contentText !== request.title ? (
+      {isGoal ? (
+        <GoalApprovalContent
+          key={request.id}
+          id={commandId}
+          objective={goalObjective}
+          content={contentText || (goalObjective ? '' : request.title || '')}
+        />
+      ) : isExec && command ? (
+        <>
+          <div className={styles.code}>
+            <pre
+              className={styles.codeBlock}
+              id={commandId}
+              title={commandDisplay}
+            >
+              {commandDisplay}
+            </pre>
+          </div>
+          {execWarningsText && (
+            <pre
+              className={styles.content}
+              dir="ltr"
+              id={contentId}
+              title={execWarningsDisplay}
+            >
+              {execWarningsDisplay}
+            </pre>
+          )}
+        </>
+      ) : showsContent ? (
         <pre
           className={`${styles.content}${
             isExitPlanApproval ? ` ${styles.planContent}` : ''
           }`}
           id={commandId}
-          title={contentText}
+          title={contentDisplay}
         >
-          {contentText}
+          {contentDisplay}
         </pre>
       ) : null}
+
+      {diffs.length > 0 && (
+        // `data-plan-interactive` is the existing Escape-exempt opt-out the
+        // panel's handleKeyDown already recognises: it lets Arrow/j/k/Home/End
+        // reach the focused diff row for native scroll instead of moving the
+        // approval selection, while Escape still bubbles up and rejects.
+        <div className={styles.content} data-plan-interactive>
+          {diffs.map((block, index) => (
+            <div key={index}>
+              <div id={duplicateWriteTitle ? descId : undefined}>
+                <MachineText>
+                  {sanitizeControlChars(block.path ?? '')}
+                </MachineText>
+              </div>
+              <DiffView
+                diff={block.diff}
+                fillScrollRegion={variant === 'floating'}
+              />
+            </div>
+          ))}
+        </div>
+      )}
 
       {showsPlanWorkflow && (
         <div className={styles.workflow}>
@@ -482,52 +967,104 @@ export function ToolApproval({
         </div>
       )}
 
-      <div className={styles.question} id={questionId}>
+      <div
+        className={isGoal ? styles.goalHint : styles.question}
+        id={questionId}
+      >
         {questionText}
       </div>
 
-      {/* radiogroup semantics — the approval choice is single-select. No label
-          on the group: the alertdialog already exposes the question via
-          aria-describedby, so labelling the container with the same text would
-          make screen readers speak the question twice. */}
-      <div className={styles.options} role="radiogroup">
-        {displayOptions.map((option, i) => {
-          const isSelected = i === selected;
-          const label = labelForOption(option);
-          return (
-            <button
-              key={option.id}
-              type="button"
-              ref={(el) => {
-                optionRefs.current[i] = el;
-              }}
-              className={`${styles.option} ${getOptionClassName(option)} ${
-                isSelected ? styles.optionActive : ''
-              }`}
-              data-web-shell-permission-option
-              data-option-id={option.id}
-              tabIndex={isSelected ? 0 : -1}
-              role="radio"
-              aria-checked={isSelected}
-              aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
-              onClick={() => confirm(option.id)}
-              onFocus={() => {
-                selectedRef.current = i;
-                setSelected(i);
-              }}
-            >
-              <span className={styles.pointer} aria-hidden="true">
-                {isSelected ? '›' : ' '}
-              </span>
-              <span className={styles.num} aria-hidden="true">
-                {i + 1}.
-              </span>
-              <span className={styles.label} data-web-shell-option-label>
-                {label}
-              </span>
-            </button>
-          );
-        })}
+      {localOnly && (
+        <div
+          className={styles.localOnly}
+          role={localOnly === 'refused' ? 'alert' : undefined}
+        >
+          {t(
+            localOnly === 'refused'
+              ? 'approval.localOnly.refused'
+              : 'approval.localOnly.hint',
+          )}
+        </div>
+      )}
+
+      {isGoal && (
+        <div className={styles.goalFeedback}>
+          {submissionFailed ? (
+            <span role="alert">{t('approval.goal.failed')}</span>
+          ) : (
+            <span role="status">
+              {submitting ? t('approval.goal.pending') : ''}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div
+        className={[
+          styles.footer,
+          isExec && command && generateContent && styles.footerWithExplanation,
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      >
+        {isExec && command && generateContent && (
+          <div className={styles.explainRow}>
+            <ThinkingTranslateButton
+              key={request.id}
+              content={command}
+              generateContent={generateContent}
+              className={styles.explainButton}
+              mode="explain-shell"
+            />
+          </div>
+        )}
+
+        <div
+          className={styles.options}
+          role={hasApprovalMenu ? 'group' : 'radiogroup'}
+        >
+          {directOptions.map((option, index) =>
+            option === primaryOption ? null : renderOption(option, index),
+          )}
+          {hasApprovalMenu && (
+            <div className={primaryOption ? styles.splitAction : undefined}>
+              {primaryOption &&
+                renderOption(primaryOption, directOptions.length - 1)}
+              <DropdownMenu key={request.id} modal={false}>
+                <DropdownMenuTrigger
+                  ref={directOptions.length === 0 ? menuTriggerRef : undefined}
+                  className={`${styles.option} ${styles.optionPrimary} ${styles.menuTrigger}`}
+                  disabled={actionsDisabled || onlyCancel}
+                  aria-label={approvalMenuLabel}
+                >
+                  {!primaryOption && approvalMenuLabel}
+                  <ChevronDown size={16} aria-hidden="true" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  side="top"
+                  className={`w-max ${styles.approvalMenu}`}
+                  data-approval-shortcuts-ignore
+                >
+                  {menuOptions.map((option) => (
+                    <DropdownMenuItem
+                      key={option.id}
+                      className={`px-2 py-1.5 text-xs font-medium ${styles.approvalMenuItem}`}
+                      data-web-shell-permission-option
+                      data-option-id={option.id}
+                      disabled={actionsDisabled}
+                      onSelect={() => confirm(option.id)}
+                    >
+                      <span data-web-shell-option-label>
+                        {labelForOption(option)}
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

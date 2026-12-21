@@ -5,19 +5,20 @@
  */
 
 import type React from 'react';
-import { Box, Text } from 'ink';
+import { Box, Text, useIsScreenReaderEnabled } from 'ink';
 import stringWidth from 'string-width';
 import {
   MarkdownDisplay,
   type MarkdownSourceCopyIndexOffsets,
 } from '../../utils/MarkdownDisplay.js';
 import { theme } from '../../semantic-colors.js';
+import { themeManager } from '../../themes/theme-manager.js';
 import {
   SCREEN_READER_MODEL_PREFIX,
   SCREEN_READER_USER_PREFIX,
 } from '../../textConstants.js';
 import { t } from '../../../i18n/index.js';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import { ErrorBoundary } from '../shared/ErrorBoundary.js';
 import { ICON } from '../../constants.js';
 import { sanitizeTerminalText } from '../../utils/textUtils.js';
@@ -49,6 +50,7 @@ interface AssistantMessageProps {
   availableTerminalHeight?: number;
   contentWidth: number;
   sourceCopyIndexOffsets?: MarkdownSourceCopyIndexOffsets;
+  sourceCopyText?: string;
 }
 
 interface AssistantMessageContentProps {
@@ -59,6 +61,7 @@ interface AssistantMessageContentProps {
   availableTerminalHeight?: number;
   contentWidth: number;
   sourceCopyIndexOffsets?: MarkdownSourceCopyIndexOffsets;
+  sourceCopyText?: string;
 }
 
 interface ThinkMessageProps {
@@ -106,6 +109,7 @@ interface PrefixedMarkdownMessageProps {
   ariaLabel?: string;
   textColor?: string;
   sourceCopyIndexOffsets?: MarkdownSourceCopyIndexOffsets;
+  sourceCopyText?: string;
 }
 
 interface ContinuationMarkdownMessageProps {
@@ -118,6 +122,7 @@ interface ContinuationMarkdownMessageProps {
   basePrefix: string;
   textColor?: string;
   sourceCopyIndexOffsets?: MarkdownSourceCopyIndexOffsets;
+  sourceCopyText?: string;
 }
 
 function getPrefixWidth(prefix: string): number {
@@ -169,11 +174,18 @@ const PrefixedMarkdownMessage: React.FC<PrefixedMarkdownMessageProps> = ({
   ariaLabel,
   textColor,
   sourceCopyIndexOffsets,
+  sourceCopyText,
 }) => {
   const prefixWidth = getPrefixWidth(prefix);
   const imageHeightBudget =
     availableTerminalHeight !== undefined && images?.length
-      ? Math.max(1, Math.floor(availableTerminalHeight / (images.length + 1)))
+      ? Math.max(
+          1,
+          Math.floor(
+            availableTerminalHeight /
+              (images.length + (text.length > 0 ? 1 : 0)),
+          ),
+        )
       : availableTerminalHeight;
 
   return (
@@ -192,6 +204,7 @@ const PrefixedMarkdownMessage: React.FC<PrefixedMarkdownMessageProps> = ({
             contentWidth={contentWidth - prefixWidth}
             textColor={textColor}
             sourceCopyIndexOffsets={sourceCopyIndexOffsets}
+            sourceCopyText={sourceCopyText}
           />
         )}
         {images?.map((image, index) => (
@@ -222,11 +235,18 @@ const ContinuationMarkdownMessage: React.FC<
   basePrefix,
   textColor,
   sourceCopyIndexOffsets,
+  sourceCopyText,
 }) => {
   const prefixWidth = getPrefixWidth(basePrefix);
   const imageHeightBudget =
     availableTerminalHeight !== undefined && images?.length
-      ? Math.max(1, Math.floor(availableTerminalHeight / (images.length + 1)))
+      ? Math.max(
+          1,
+          Math.floor(
+            availableTerminalHeight /
+              (images.length + (text.length > 0 ? 1 : 0)),
+          ),
+        )
       : availableTerminalHeight;
 
   return (
@@ -239,6 +259,7 @@ const ContinuationMarkdownMessage: React.FC<
           contentWidth={contentWidth - prefixWidth}
           textColor={textColor}
           sourceCopyIndexOffsets={sourceCopyIndexOffsets}
+          sourceCopyText={sourceCopyText}
         />
       )}
       {images?.map((image, index) => (
@@ -256,19 +277,25 @@ const ContinuationMarkdownMessage: React.FC<
   );
 };
 
-export const UserMessage: React.FC<UserMessageProps> = ({ text }) => (
-  // The TUI paints no background of its own; user messages render directly on
-  // the terminal background so they blend in across terminals and themes.
-  <PrefixedTextMessage
-    text={text}
-    prefix=">"
-    prefixColor={theme.text.accent}
-    textColor={theme.text.accent}
-    ariaLabel={SCREEN_READER_USER_PREFIX}
-    alignSelf="flex-start"
-    marginTop={1}
-  />
-);
+export const UserMessage: React.FC<UserMessageProps> = ({ text }) => {
+  const screenReader = useIsScreenReaderEnabled();
+  const surface = screenReader ? undefined : theme.background.surface;
+  return (
+    <Box marginTop={1} backgroundColor={surface}>
+      <PrefixedTextMessage
+        text={text}
+        prefix=">"
+        prefixColor={theme.text.accent}
+        textColor={
+          surface
+            ? themeManager.getActiveTheme().defaultColor
+            : theme.text.primary
+        }
+        ariaLabel={SCREEN_READER_USER_PREFIX}
+      />
+    </Box>
+  );
+};
 
 export const UserShellMessage: React.FC<UserShellMessageProps> = ({ text }) => {
   const commandToDisplay = text.startsWith('!') ? text.substring(1) : text;
@@ -291,6 +318,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
   availableTerminalHeight,
   contentWidth,
   sourceCopyIndexOffsets,
+  sourceCopyText,
 }) => (
   <PrefixedMarkdownMessage
     text={text}
@@ -303,6 +331,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
     availableTerminalHeight={availableTerminalHeight}
     contentWidth={contentWidth}
     sourceCopyIndexOffsets={sourceCopyIndexOffsets}
+    sourceCopyText={sourceCopyText}
   />
 );
 
@@ -316,6 +345,7 @@ export const AssistantMessageContent: React.FC<
   availableTerminalHeight,
   contentWidth,
   sourceCopyIndexOffsets,
+  sourceCopyText,
 }) => (
   <ContinuationMarkdownMessage
     text={text}
@@ -326,6 +356,7 @@ export const AssistantMessageContent: React.FC<
     contentWidth={contentWidth}
     basePrefix={ICON.DIAMOND}
     sourceCopyIndexOffsets={sourceCopyIndexOffsets}
+    sourceCopyText={sourceCopyText}
   />
 );
 
@@ -360,6 +391,7 @@ const ThinkBody: React.FC<{
           availableTerminalHeight={availableTerminalHeight}
           contentWidth={contentWidth - 2}
           textColor={theme.text.secondary}
+          showSourceCopyHints={false}
         />
       </ErrorBoundary>
     </Box>

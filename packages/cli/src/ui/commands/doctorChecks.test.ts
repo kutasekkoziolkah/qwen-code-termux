@@ -10,25 +10,34 @@ import { type CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import * as systemInfoUtils from '../systemInfo.js';
 import * as authModule from '../../config/auth.js';
-import * as allProviders from '@qwen-code/qwen-code-core';
+import * as allProviders from '@qwen-code/qwen-code-core/providers/all-providers.js';
 
 vi.mock('../systemInfo.js');
 vi.mock('../../config/auth.js');
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    (await importOriginal()) as typeof import('@qwen-code/qwen-code-core');
-  return {
-    ...actual,
-    findProviderByCredentials: vi.fn(actual.findProviderByCredentials),
-    canUseRipgrep: vi.fn().mockResolvedValue(true),
-    getMCPServerStatus: vi.fn().mockReturnValue('connected'),
-    MCPServerStatus: {
-      CONNECTED: 'connected',
-      CONNECTING: 'connecting',
-      DISCONNECTED: 'disconnected',
-    },
-  };
-});
+vi.mock(
+  '@qwen-code/qwen-code-core/providers/all-providers.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/providers/all-providers.js')
+      >();
+    return {
+      ...actual,
+      findProviderByCredentials: vi.fn(actual.findProviderByCredentials),
+    };
+  },
+);
+vi.mock('@qwen-code/qwen-code-core/utils/ripgrepUtils.js', () => ({
+  canUseRipgrep: vi.fn().mockResolvedValue(true),
+}));
+vi.mock('@qwen-code/qwen-code-core/tools/mcp-status.js', () => ({
+  getMCPServerStatus: vi.fn().mockReturnValue('connected'),
+  MCPServerStatus: {
+    CONNECTED: 'connected',
+    CONNECTING: 'connecting',
+    DISCONNECTED: 'disconnected',
+  },
+}));
 
 describe('runDoctorChecks', () => {
   let mockContext: CommandContext;
@@ -38,7 +47,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue('openai'),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(true),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),
@@ -110,7 +119,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue(undefined),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(false),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),
@@ -227,7 +236,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue('openai'),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(true),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),
@@ -253,7 +262,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue('openai'),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(true),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),
@@ -282,7 +291,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue('openai'),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(true),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),
@@ -313,7 +322,7 @@ describe('runDoctorChecks', () => {
       services: {
         config: {
           getAuthType: vi.fn().mockReturnValue('openai'),
-          getGeminiClient: vi.fn().mockReturnValue({
+          getLlmClient: vi.fn().mockReturnValue({
             isInitialized: vi.fn().mockReturnValue(true),
           }),
           getModel: vi.fn().mockReturnValue('gpt-4'),

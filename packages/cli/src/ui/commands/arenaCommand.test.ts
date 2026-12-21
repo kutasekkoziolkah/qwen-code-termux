@@ -5,11 +5,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
-import {
-  type ArenaManager,
-  AgentStatus,
-  ArenaSessionStatus,
-} from '@qwen-code/qwen-code-core';
+import type { ArenaManager } from '@qwen-code/qwen-code-core';
+import { ArenaSessionStatus } from '@qwen-code/qwen-code-core/agents/arena/types.js';
+import { AgentStatus } from '@qwen-code/qwen-code-core/agents/runtime/agent-types.js';
 import { arenaCommand } from './arenaCommand.js';
 import type {
   CommandContext,
@@ -84,6 +82,35 @@ describe('arenaCommand localization', () => {
       content: 'Arena 会话仍在运行中。请等待其完成，或先使用 /arena stop。',
     });
   });
+});
+
+describe('arenaCommand tool sandbox', () => {
+  it.each(['start', 'stop', 'status', 'select'] as const)(
+    'rejects %s before accessing an Arena runtime',
+    async (name) => {
+      const getArenaManager = vi.fn();
+      const cleanupArenaRuntime = vi.fn();
+      const context = createMockCommandContext({
+        executionMode: 'interactive',
+        services: {
+          config: {
+            getShellExecutionSandbox: () => ({ backend: 'bwrap' }),
+            getArenaManager,
+            cleanupArenaRuntime,
+          } as never,
+        },
+      });
+      expect(
+        await getArenaSubCommand(name).action!(context, '--discard'),
+      ).toEqual({
+        type: 'message',
+        messageType: 'error',
+        content: 'Arena is unavailable in tool sandbox.',
+      });
+      expect(getArenaManager).not.toHaveBeenCalled();
+      expect(cleanupArenaRuntime).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('arenaCommand start subcommand', () => {

@@ -4,16 +4,35 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import fs from 'node:fs';
+import type { RecordFileEdit } from '../services/file-rewind.js';
+import { codeModeFields } from '../code-mode/tool-call-runtime.js';
+import fs, { type Stats } from 'node:fs';
 import path from 'node:path';
 import type { Config } from '../config/config.js';
 import { ApprovalMode } from '../config/config.js';
-import { isAnyAutoMemPath, isTeamAutoMemPath } from '../memory/paths.js';
-import { checkTeamMemorySecrets } from '../memory/team-memory-secret-guard.js';
+import {
+  captureRuntimeFileVersion,
+  writeRuntimeFile,
+} from '../sandbox/runtime-file.js';
+import { getSandboxFileVersion } from '../sandbox/file-version.js';
+import {
+  getAutoMemoryRoot,
+  isAnyAutoMemPath,
+  isTeamAutoMemPath,
+} from '../memory/paths.js';
+import {
+  commitProjectMemoryWrite,
+  getProjectMemoryWriteRoot,
+  isManagedMemoryTopicPath,
+  managedMemoryIndexWriteError,
+  managedMemoryTopicWriteError,
+} from '../memory/project-write.js';
+import {
+  checkTeamMemorySecrets,
+  checkWorkspaceTeamMemorySecrets,
+} from '../memory/team-memory-secret-guard.js';
 import type {
   FileDiff,
-  ToolArtifact,
-  ToolArtifactKind,
   ToolCallConfirmationDetails,
   ToolEditConfirmationDetails,
   ToolInvocation,
@@ -32,11 +51,16 @@ import {
   FileEncoding,
   needsUtf8Bom,
   detectLineEnding,
+  encodeTextFileContentAsync,
 } from '../services/fileSystemService.js';
-import type { LineEnding } from '../services/fileSystemService.js';
+import type {
+  LineEnding,
+  TextFileMutation,
+  TextFileObservation,
+} from '../services/fileSystemService.js';
 import { makeRelative, shortenPath, unescapePath } from '../utils/paths.js';
 import { getErrorMessage, isNodeError } from '../utils/errors.js';
-import { createPatchSmart, getDiffStat } from './diffOptions.js';
+import { createPatchSmart, createPatchAndDiffStat } from './diffOptions.js';
 import { checkPriorRead, StructuredToolError } from './priorReadEnforcement.js';
 import { ToolNames, ToolDisplayNames } from './tool-names.js';
 import type {
@@ -51,38 +75,17 @@ import {
   fileExists as isFilefileExists,
 } from '../utils/fileUtils.js';
 import { getLanguageFromFilePath } from '../utils/language-detection.js';
-import { CommitAttributionService } from '../services/commitAttribution.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import {
-  ARTIFACT_TITLE_MAX_LENGTH,
-  ARTIFACT_WORKSPACE_PATH_MAX_LENGTH,
-  hasControlCharacter,
-  hasUnsafeDisplayPayload,
-} from './record-artifact.js';
-import { OFFICE_DOCUMENT_EXTENSIONS } from '../utils/workspace-artifact-directory.js';
-import { toCanonicalWorkspaceArtifactPath } from '../utils/workspace-artifact-path.js';
+  buildWorkspaceArtifactCandidate,
+  formatRecordArtifactReminder,
+  RECORD_AS_ARTIFACT_DESCRIPTION,
+  WRITE_FILE_ARTIFACT_DESCRIPTION,
+} from './artifact/workspace-auto-record.js';
+import { backgroundFixHolding } from './autofix-pr-grants.js';
+import { getCurrentAgentId } from '../agents/runtime/agent-context.js';
 
 const debugLogger = createDebugLogger('WRITE_FILE');
-const ARTIFACT_KIND_BY_EXTENSION = new Map<string, ToolArtifactKind>([
-  ['.csv', 'file'],
-  ['.htm', 'html'],
-  ['.html', 'html'],
-  ['.ipynb', 'notebook'],
-  ['.jpeg', 'image'],
-  ['.jpg', 'image'],
-  ['.pdf', 'pdf'],
-  ['.png', 'image'],
-  ['.svg', 'image'],
-  ['.webp', 'image'],
-]);
-for (const ext of OFFICE_DOCUMENT_EXTENSIONS) {
-  ARTIFACT_KIND_BY_EXTENSION.set(ext, 'document');
-}
-
-type WorkspaceToolArtifact = ToolArtifact & {
-  storage: 'workspace';
-  workspacePath: string;
-};
 
 /**
  * Parameters for the WriteFile tool
@@ -107,6 +110,9 @@ export interface WriteFileToolParams {
    * Initially proposed content.
    */
   ai_proposed_content?: string;
+
+  /** Override extension-based artifact creation. Existing entries still refresh. */
+  record_as_artifact?: boolean;
 }
 
 class WriteFileToolInvocation extends BaseToolInvocation<
@@ -133,6 +139,19 @@ class WriteFileToolInvocation extends BaseToolInvocation<
   }
 
   /**
+   * A write into the worktree of a fix of /autofix-pr running in the
+   * background, by anyone but its own agent, is the user's to approve: that
+   * agent builds and runs what is there without asking.
+   */
+  override requiresUserInteraction(): boolean {
+    return (
+      // As written: resolved as the kernel will.
+      backgroundFixHolding(this.params.file_path, getCurrentAgentId()) !==
+      undefined
+    );
+  }
+
+  /**
    * Write operations always need user confirmation, except for the private
    * managed auto-memory files (user/project) which are written autonomously.
    * Team memory is shared and committed to the repo, so it is NOT auto-allowed
@@ -141,12 +160,19 @@ class WriteFileToolInvocation extends BaseToolInvocation<
    * git diff for review before commit.)
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
+    if (this.config.getFileSystemService().textFileIo) return 'ask';
     const projectRoot = this.config.getProjectRoot();
     const filePath = path.resolve(this.params.file_path);
     if (isTeamAutoMemPath(filePath, projectRoot)) {
       return 'ask';
     }
-    if (isAnyAutoMemPath(filePath, projectRoot)) {
+    if (
+      isAnyAutoMemPath(
+        filePath,
+        projectRoot,
+        this.config.getProjectMemoryOwner?.(),
+      )
+    ) {
       return 'allow';
     }
     return 'ask';
@@ -159,7 +185,22 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     _abortSignal: AbortSignal,
   ): Promise<ToolCallConfirmationDetails> {
     let originalContent = '';
-    let fileExists = await isFilefileExists(this.params.file_path);
+    let observation: TextFileObservation | undefined;
+    try {
+      observation = await this.config
+        .getFileSystemService()
+        .textFileIo?.inspect(this.params.file_path, _abortSignal);
+    } catch (error) {
+      if (isNodeError(error) && error.code === 'EISDIR')
+        throw new StructuredToolError(
+          `Path is a directory, not a file: ${this.params.file_path}`,
+          ToolErrorType.TARGET_IS_DIRECTORY,
+        );
+      throw error;
+    }
+    let fileExists = observation
+      ? observation.kind === 'file'
+      : await isFilefileExists(this.params.file_path);
     // Run prior-read enforcement *before* we read the file to render
     // a confirmation diff. Otherwise the user could approve a diff
     // computed from current bytes that the model has never received,
@@ -204,9 +245,12 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     }
     if (fileExists) {
       try {
-        const { content } = await this.config
-          .getFileSystemService()
-          .readTextFile({ path: this.params.file_path });
+        const { content } =
+          observation?.kind === 'file'
+            ? observation.response
+            : await this.config
+                .getFileSystemService()
+                .readTextFile({ path: this.params.file_path });
         originalContent = content;
       } catch (err) {
         // ENOENT here means the file disappeared between
@@ -281,22 +325,70 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     return confirmationDetails;
   }
 
-  async execute(_abortSignal: AbortSignal): Promise<ToolResult> {
+  async execute(abortSignal: AbortSignal): Promise<ToolResult> {
+    const io = this.config.getFileSystemService().textFileIo;
+    if (!io) return this.executeObserved(abortSignal);
+    try {
+      return await io.withMutation(
+        this.params.file_path,
+        abortSignal,
+        (mutation) => this.executeObserved(abortSignal, mutation),
+      );
+    } catch (error) {
+      if (abortSignal.aborted) throw error;
+      return this.writeFailure(error);
+    }
+  }
+
+  private async executeObserved(
+    abortSignal: AbortSignal,
+    mutation?: TextFileMutation,
+  ): Promise<ToolResult> {
     const { file_path, content, ai_proposed_content, modified_by_user } =
       this.params;
 
-    let fileExists = await isFilefileExists(file_path);
+    let sandboxFileVersion: ReturnType<typeof captureRuntimeFileVersion>;
+    const owner = this.config.getProjectMemoryOwner?.();
+    const projectMemoryRoot =
+      mutation || this.config.getShellExecutionSandbox?.()
+        ? undefined
+        : getProjectMemoryWriteRoot(
+            getAutoMemoryRoot(this.config.getProjectRoot(), owner),
+            file_path,
+          );
+    try {
+      sandboxFileVersion = projectMemoryRoot
+        ? getSandboxFileVersion(file_path)
+        : captureRuntimeFileVersion(this.config, file_path);
+    } catch (error) {
+      const message = `${file_path}: ${getErrorMessage(error)}`;
+      return {
+        llmContent: message,
+        returnDisplay: message,
+        error: {
+          message,
+          type:
+            isNodeError(error) && error.code === 'EISDIR'
+              ? ToolErrorType.TARGET_IS_DIRECTORY
+              : ToolErrorType.FILE_WRITE_FAILURE,
+        },
+      };
+    }
+
+    let fileExists = mutation
+      ? mutation.original.kind === 'file'
+      : await isFilefileExists(file_path);
     let originalContent = '';
     let useBOM = false;
     let detectedEncoding: string | undefined;
     let detectedLineEnding: LineEnding | undefined;
     const dirName = path.dirname(file_path);
 
-    const teamMemoryError = checkTeamMemorySecrets(
-      file_path,
-      content,
-      this.config.getProjectRoot(),
-    );
+    const teamMemoryError = (
+      this.config.getFileSystemService().textFileIo
+        ? checkWorkspaceTeamMemorySecrets
+        : checkTeamMemorySecrets
+    )(file_path, content, this.config.getProjectRoot());
     if (teamMemoryError) {
       // Must carry `error` so the framework treats the blocked write as a
       // failure (retry/telemetry), not a silent success. Mirrors edit.ts.
@@ -305,6 +397,26 @@ class WriteFileToolInvocation extends BaseToolInvocation<
         returnDisplay: teamMemoryError,
         error: {
           message: teamMemoryError,
+          type: ToolErrorType.INVALID_TOOL_PARAMS,
+        },
+      };
+    }
+
+    const topicMemoryError = managedMemoryTopicWriteError(
+      file_path,
+      content,
+      this.config.getProjectRoot(),
+      {
+        owner,
+        followAliases: !this.config.getFileSystemService().textFileIo,
+      },
+    );
+    if (topicMemoryError) {
+      return {
+        llmContent: `[ERROR: ${topicMemoryError}]`,
+        returnDisplay: topicMemoryError,
+        error: {
+          message: topicMemoryError,
           type: ToolErrorType.INVALID_TOOL_PARAMS,
         },
       };
@@ -342,9 +454,12 @@ class WriteFileToolInvocation extends BaseToolInvocation<
 
     if (fileExists) {
       try {
-        const fileInfo = await this.config
-          .getFileSystemService()
-          .readTextFile({ path: file_path });
+        const fileInfo =
+          mutation?.original.kind === 'file'
+            ? mutation.original.response
+            : await this.config
+                .getFileSystemService()
+                .readTextFile({ path: file_path });
         if (fileInfo._meta?.bom !== undefined) {
           useBOM = fileInfo._meta.bom;
         } else {
@@ -423,6 +538,19 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       detectedEncoding = undefined;
     }
 
+    // A managed topic must be stored without a BOM: the scanner reads raw
+    // bytes and rejects a BOM-prefixed frontmatter, so persisting a BOM would
+    // make a write this guard accepted permanently unindexable.
+    if (
+      useBOM &&
+      isManagedMemoryTopicPath(file_path, this.config.getProjectRoot(), {
+        owner,
+        followAliases: !this.config.getFileSystemService().textFileIo,
+      })
+    ) {
+      useBOM = false;
+    }
+
     // Backup the pre-edit content BEFORE the final freshness check.
     // Mirrors the upstream `claude-code/src/tools/FileEditTool` ordering,
     // which has an explicit comment on the equivalent block:
@@ -443,8 +571,11 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     // `{hash}@v{version}` filename) and per-snapshot. If the freshness
     // check below then rejects the write, we keep an unused-but-correct
     // backup of the pre-overwrite state — not corrupt state.
+    let recordFileEdit: RecordFileEdit | undefined;
     try {
-      await this.config.getFileHistoryService().trackEdit(file_path);
+      recordFileEdit = await this.config
+        .getFileHistoryService()
+        .trackEdit(file_path);
     } catch {
       // File history is best-effort; never block core tool operations.
     }
@@ -456,14 +587,9 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     //
     // It does NOT eliminate the race. A concurrent writer that
     // lands between this stat and the writeTextFile call below
-    // can still be clobbered — that residual is an OS-level
-    // limitation of the stat-then-write pattern, and the only way
-    // to close it is an atomic write (write-to-temp + rename) or
-    // a content-hash post-check that re-reads the bytes after the
-    // write. Both are deferred to a follow-up; operators who care
-    // about strict overwrite-protection should set
-    // `fileReadCacheDisabled: true` and rely on application-level
-    // locking.
+    // can still be clobbered. Atomic replacement is not compare-and-swap;
+    // the sandbox worker rechecks the prepared version before commit,
+    // but strict protection against concurrent writers requires locking.
     //
     // Run unconditionally (not gated on `fileExists`): if the path
     // was absent during the earlier checkPriorRead but a different
@@ -507,31 +633,59 @@ class WriteFileToolInvocation extends BaseToolInvocation<
     // directories on the failure path (rejected new-file writes
     // would otherwise litter the filesystem with empty mkdir'd
     // ancestors).
-    if (!fileExists) {
+    const createParent =
+      !mutation && !fileExists && !this.config.getShellExecutionSandbox?.();
+    if (createParent && !projectMemoryRoot) {
       fs.mkdirSync(dirName, { recursive: true });
     }
-
     try {
-      await this.config.getFileSystemService().writeTextFile({
+      const writeParams = {
         path: file_path,
         content,
-        toolWriteOrigin: 'write_file',
+        toolWriteOrigin: 'write_file' as const,
         _meta: {
           bom: useBOM,
           encoding: detectedEncoding,
           lineEnding: detectedLineEnding,
         },
-      });
+      };
+      let committedStats: Stats | undefined;
+      if (mutation) {
+        committedStats = await mutation.write(writeParams);
+      } else if (projectMemoryRoot) {
+        await commitProjectMemoryWrite(
+          projectMemoryRoot,
+          file_path,
+          sandboxFileVersion,
+          await encodeTextFileContentAsync(
+            file_path,
+            content,
+            writeParams._meta,
+          ),
+          owner,
+        );
+      } else {
+        await writeRuntimeFile(
+          this.config,
+          writeParams,
+          sandboxFileVersion,
+          abortSignal,
+        );
+      }
+
+      await recordFileEdit?.(
+        fileExists ? originalContent : null,
+        content,
+        writeParams._meta,
+      );
 
       // Track AI contribution for commit attribution.
       // Pass null only when the file truly did not exist before this write;
       // an empty string means the file existed but was empty.
-      if (!modified_by_user) {
-        CommitAttributionService.getInstance().recordEdit(
-          file_path,
-          fileExists ? originalContent : null,
-          content,
-        );
+      if (!mutation && !modified_by_user) {
+        this.config
+          .getCommitAttributionService?.()
+          .recordEdit(file_path, fileExists ? originalContent : null, content);
       }
 
       // Mark the cache entry written, capturing the post-write stats
@@ -542,10 +696,15 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       // and either see fresh content or treat the entry as stale.
       let postWriteSizeBytes: number | undefined;
       try {
-        const postWriteStats = fs.statSync(file_path);
+        if (mutation && !committedStats)
+          throw new Error('Scoped file write returned no committed stats.');
+        const postWriteStats = mutation
+          ? committedStats!
+          : fs.statSync(file_path);
         postWriteSizeBytes = postWriteStats.size;
         this.config.getFileReadCache().recordWrite(file_path, postWriteStats);
-      } catch {
+      } catch (error) {
+        if (mutation) throw error;
         // Non-fatal: leaving a stale entry is preferable to failing
         // the user-visible Write on a transient stat failure.
       }
@@ -557,20 +716,14 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       // However, if it was unreadable, currentContentForDiff will be empty.
       const currentContentForDiff = originalContent;
 
-      const fileDiff = createPatchSmart(
-        fileName,
-        currentContentForDiff,
-        content,
-        'Original',
-        'Written',
-      );
-
       const originallyProposedContent = ai_proposed_content || content;
-      const diffStat = getDiffStat(
+      const { fileDiff, diffStat } = createPatchAndDiffStat(
         fileName,
         currentContentForDiff,
         originallyProposedContent,
         content,
+        'Original',
+        'Written',
       );
 
       const llmSuccessMessageParts = [
@@ -583,12 +736,16 @@ class WriteFileToolInvocation extends BaseToolInvocation<
           `User modified the \`content\` to be: ${content}`,
         );
       }
-      const artifact = buildWorkspaceArtifactMetadata(
-        this.config,
-        file_path,
-        postWriteSizeBytes,
-      );
-      if (artifact) {
+      const artifact = buildWorkspaceArtifactCandidate(this.config, file_path, {
+        recordAsArtifact: this.params.record_as_artifact,
+        onOutsideWorkspace: () => {
+          llmSuccessMessageParts.push(
+            'This file was not registered as a session artifact because it is outside the current workspace. If a session artifact is needed, write the intended output inside the current workspace.',
+          );
+        },
+        sizeBytes: postWriteSizeBytes,
+      });
+      if (artifact && !artifact.updateOnly) {
         llmSuccessMessageParts.push(
           formatRecordArtifactReminder(artifact.workspacePath),
         );
@@ -618,153 +775,63 @@ class WriteFileToolInvocation extends BaseToolInvocation<
       const displayResult: FileDiff = {
         fileDiff,
         fileName,
+        filePath: file_path,
         originalContent,
         newContent: content,
         diffStat,
       };
 
       return {
+        ...codeModeFields(() => ({ created: !fileExists })),
         llmContent: llmSuccessMessageParts.join(' '),
         returnDisplay: displayResult,
         ...(artifact ? { artifacts: [artifact] } : {}),
       };
     } catch (error) {
-      // Capture detailed error information for debugging
-      let errorMsg: string;
-      let errorType = ToolErrorType.FILE_WRITE_FAILURE;
-
-      if (isNodeError(error)) {
-        // Handle specific Node.js errors with their error codes
-        errorMsg = `Error writing to file '${file_path}': ${error.message} (${error.code})`;
-
-        // Log specific error types for better debugging
-        if (error.code === 'EACCES') {
-          errorMsg = `Permission denied writing to file: ${file_path} (${error.code})`;
-          errorType = ToolErrorType.PERMISSION_DENIED;
-        } else if (error.code === 'ENOSPC') {
-          errorMsg = `No space left on device: ${file_path} (${error.code})`;
-          errorType = ToolErrorType.NO_SPACE_LEFT;
-        } else if (error.code === 'EISDIR') {
-          errorMsg = `Target is a directory, not a file: ${file_path} (${error.code})`;
-          errorType = ToolErrorType.TARGET_IS_DIRECTORY;
-        }
-
-        // Include stack trace in debug mode for better troubleshooting
-        if (this.config.getDebugMode() && error.stack) {
-          debugLogger.debug('Write file error stack:', error.stack);
-        }
-      } else {
-        errorMsg = `Error writing to file: ${getErrorMessage(error)}`;
-      }
-
-      return {
-        llmContent: errorMsg,
-        returnDisplay: errorMsg,
-        error: {
-          message: errorMsg,
-          type: errorType,
-        },
-      };
+      return this.writeFailure(error);
     }
   }
-}
+  private writeFailure(error: unknown): ToolResult {
+    const file_path = this.params.file_path;
+    // Capture detailed error information for debugging
+    let errorMsg: string;
+    let errorType = ToolErrorType.FILE_WRITE_FAILURE;
 
-/**
- * Kept for the cross-package contract test in `workspace-file-read.test.ts`:
- * the daemon's `GET /file` route resolves the `workspacePath` this produces.
- * Delegates to `buildWorkspaceArtifactMetadata` so the two agree by construction.
- */
-export function buildRecordArtifactReminder(
-  config: Config,
-  filePath: string,
-): string | null {
-  const artifact = buildWorkspaceArtifactMetadata(config, filePath);
-  return artifact ? formatRecordArtifactReminder(artifact.workspacePath) : null;
-}
+    if (isNodeError(error)) {
+      // Handle specific Node.js errors with their error codes
+      errorMsg = `Error writing to file '${file_path}': ${error.message} (${error.code})`;
 
-function formatRecordArtifactReminder(workspacePath: string): string {
-  return (
-    `This file was automatically recorded as a workspace artifact with ` +
-    `workspacePath "${workspacePath}". No extra artifact registration step ` +
-    `is needed.`
-  );
-}
+      // Log specific error types for better debugging
+      if (error.code === 'ESTALE' && this.config.getShellExecutionSandbox?.()) {
+        errorType = ToolErrorType.FILE_CHANGED_SINCE_READ;
+      } else if (error.code === 'EACCES') {
+        errorMsg = `Permission denied writing to file: ${file_path} (${error.code})`;
+        errorType = ToolErrorType.PERMISSION_DENIED;
+      } else if (error.code === 'ENOSPC') {
+        errorMsg = `No space left on device: ${file_path} (${error.code})`;
+        errorType = ToolErrorType.NO_SPACE_LEFT;
+      } else if (error.code === 'EISDIR') {
+        errorMsg = `Target is a directory, not a file: ${file_path} (${error.code})`;
+        errorType = ToolErrorType.TARGET_IS_DIRECTORY;
+      }
 
-export function buildWorkspaceArtifactMetadata(
-  config: Config,
-  filePath: string,
-  sizeBytes?: number,
-): WorkspaceToolArtifact | null {
-  const recorded = resolveRecordedWorkspaceFile(config, filePath);
-  if (!recorded) {
-    return null;
-  }
-  const title = path.basename(recorded.filePath);
-  // The daemon store rejects titles and paths that are too long, carry control
-  // characters, or contain markup; skip the artifact rather than tell the model
-  // it was recorded when it will be dropped.
-  if (
-    title.length > ARTIFACT_TITLE_MAX_LENGTH ||
-    hasControlCharacter(title) ||
-    hasUnsafeDisplayPayload(title) ||
-    recorded.workspacePath.length > ARTIFACT_WORKSPACE_PATH_MAX_LENGTH ||
-    hasControlCharacter(recorded.workspacePath) ||
-    hasUnsafeDisplayPayload(recorded.workspacePath)
-  ) {
-    debugLogger.debug('workspace artifact skipped (safety checks)', {
-      path: filePath,
-    });
-    return null;
-  }
-  return {
-    title,
-    kind: inferWorkspaceArtifactKind(recorded.filePath),
-    storage: 'workspace',
-    workspacePath: recorded.workspacePath,
-    mimeType:
-      getSpecificMimeType(recorded.filePath) ??
-      (recorded.filePath.toLowerCase().endsWith('.ipynb')
-        ? 'application/x-ipynb+json'
-        : undefined),
-    sizeBytes,
-  };
-}
+      // Include stack trace in debug mode for better troubleshooting
+      if (this.config.getDebugMode() && error.stack) {
+        debugLogger.debug('Write file error stack:', error.stack);
+      }
+    } else {
+      errorMsg = `Error writing to file: ${getErrorMessage(error)}`;
+    }
 
-function resolveRecordedWorkspaceFile(
-  config: Config,
-  filePath: string,
-): { filePath: string; workspacePath: string } | null {
-  if (!config.isRecordArtifactEnabled()) {
-    return null;
+    return {
+      llmContent: errorMsg,
+      returnDisplay: errorMsg,
+      error: {
+        message: errorMsg,
+        type: errorType,
+      },
+    };
   }
-  let resolvedFile = filePath;
-  let resolvedRoot = config.getTargetDir();
-  try {
-    resolvedFile = fs.realpathSync(filePath);
-    resolvedRoot = fs.realpathSync(resolvedRoot);
-  } catch {
-    // Keep the lexical path when the file or root cannot be realpath'd yet.
-  }
-  if (
-    !ARTIFACT_KIND_BY_EXTENSION.has(path.extname(resolvedFile).toLowerCase())
-  ) {
-    return null;
-  }
-  const workspacePath = toCanonicalWorkspaceArtifactPath(
-    resolvedFile,
-    resolvedRoot,
-  );
-  if (!workspacePath) {
-    return null;
-  }
-  return { filePath: resolvedFile, workspacePath };
-}
-
-function inferWorkspaceArtifactKind(filePath: string): ToolArtifactKind {
-  return (
-    ARTIFACT_KIND_BY_EXTENSION.get(path.extname(filePath).toLowerCase()) ??
-    'file'
-  );
 }
 
 /**
@@ -775,12 +842,15 @@ export class WriteFileTool
   implements ModifiableDeclarativeTool<WriteFileToolParams>
 {
   static readonly Name: string = ToolNames.WRITE_FILE;
+  override readonly codeModeResultSignature = 'created?: boolean';
 
   constructor(private readonly config: Config) {
     super(
       WriteFileTool.Name,
       ToolDisplayNames.WRITE_FILE,
-      `Writes content to a specified file in the local filesystem. A request to create or generate a file does not establish that the target path is new. Unless the target's absence or current text contents have already been established in this session, you MUST use the ${ToolNames.READ_FILE} tool first; if the file does not exist, then create it. With prior-read enforcement enabled, blind overwrites are rejected. The file_path argument MUST be an absolute path. Always construct it by combining the project root with the file's relative path (e.g. project root '/path/to/project/' + relative 'foo/bar.txt' = '/path/to/project/foo/bar.txt'). If the user provides a relative path, resolve it against the project root first.
+      `Writes content to a specified file in the local filesystem. A request to create or generate a file does not establish that the target path is new. Unless the target's absence or current text contents have already been established in this session, you MUST use the ${ToolNames.READ_FILE} tool first; if the file does not exist, then create it. With prior-read enforcement enabled, blind overwrites are rejected. The file_path argument MUST be an absolute path. Resolve relative user paths against the applicable project root first.
+
+${WRITE_FILE_ARTIFACT_DESCRIPTION}
 
 The user has the ability to modify \`content\`. If modified, this will be stated in the response.`,
       Kind.Edit,
@@ -794,6 +864,10 @@ The user has the ability to modify \`content\`. If modified, this will be stated
           content: {
             description: 'The content to write to the file.',
             type: 'string',
+          },
+          record_as_artifact: {
+            description: RECORD_AS_ARTIFACT_DESCRIPTION,
+            type: 'boolean',
           },
         },
         required: ['file_path', 'content'],
@@ -817,9 +891,20 @@ The user has the ability to modify \`content\`. If modified, this will be stated
     if (!path.isAbsolute(filePath)) {
       return `File path must be absolute: ${filePath}`;
     }
+    const owner = this.config.getProjectMemoryOwner?.();
+    const followAliases = !this.config.getFileSystemService().textFileIo;
+    const indexError = managedMemoryIndexWriteError(
+      filePath,
+      this.config.getProjectRoot(),
+      { owner, followAliases },
+    );
+    if (indexError) return indexError;
 
     try {
-      if (fs.existsSync(filePath)) {
+      if (
+        !this.config.getFileSystemService().textFileIo &&
+        fs.existsSync(filePath)
+      ) {
         const stats = fs.lstatSync(filePath);
         if (stats.isDirectory()) {
           return `Path is a directory, not a file: ${filePath}`;
@@ -831,13 +916,23 @@ The user has the ability to modify \`content\`. If modified, this will be stated
       )}`;
     }
 
-    const teamMemoryError = checkTeamMemorySecrets(
+    const teamMemoryError = (
+      this.config.getFileSystemService().textFileIo
+        ? checkWorkspaceTeamMemorySecrets
+        : checkTeamMemorySecrets
+    )(filePath, params.content ?? '', this.config.getProjectRoot());
+    if (teamMemoryError) {
+      return teamMemoryError;
+    }
+
+    const topicMemoryError = managedMemoryTopicWriteError(
       filePath,
       params.content ?? '',
       this.config.getProjectRoot(),
+      { owner, followAliases },
     );
-    if (teamMemoryError) {
-      return teamMemoryError;
+    if (topicMemoryError) {
+      return topicMemoryError;
     }
 
     return null;
@@ -871,6 +966,13 @@ The user has the ability to modify \`content\`. If modified, this will be stated
     return {
       getFilePath: (params: WriteFileToolParams) => params.file_path,
       getCurrentContent: async (params: WriteFileToolParams) => {
+        const observation = await this.config
+          .getFileSystemService()
+          .textFileIo?.inspect(params.file_path, _abortSignal);
+        if (observation)
+          return observation.kind === 'file'
+            ? observation.response.content
+            : '';
         const fileExists = await isFilefileExists(params.file_path);
         if (fileExists) {
           try {

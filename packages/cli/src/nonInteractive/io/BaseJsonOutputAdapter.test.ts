@@ -6,13 +6,14 @@
 
 import { Buffer } from 'node:buffer';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import {
-  GeminiEventType,
-  type Config,
-  type ServerGeminiStreamEvent,
-  type ToolCallRequestInfo,
-  type AgentResultDisplay,
+import type {
+  Config,
+  ServerLlmStreamEvent,
+  ToolCallRequestInfo,
+  AgentResultDisplay,
 } from '@qwen-code/qwen-code-core';
+import { CompressionStatus } from '@qwen-code/qwen-code-core/core/compression-status.js';
+import { LlmEventType } from '@qwen-code/qwen-code-core/core/turn.js';
 import type { Part, GenerateContentResponseUsageMetadata } from '@google/genai';
 import type {
   CLIMessage,
@@ -293,7 +294,7 @@ describe('BaseJsonOutputAdapter', () => {
     it('should build message with text blocks', () => {
       adapter.startAssistantMessage();
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'Hello world',
       });
 
@@ -316,7 +317,7 @@ describe('BaseJsonOutputAdapter', () => {
     it('should set stop_reason to tool_use when message contains only tool_use blocks', () => {
       adapter.startAssistantMessage();
       adapter.processEvent({
-        type: GeminiEventType.ToolCallRequest,
+        type: LlmEventType.ToolCallRequest,
         value: {
           callId: 'tool-1',
           name: 'test_tool',
@@ -443,7 +444,7 @@ describe('BaseJsonOutputAdapter', () => {
       adapter.startAssistantMessage();
       const state = adapter['mainAgentMessageState'];
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'text',
       });
 
@@ -483,7 +484,7 @@ describe('BaseJsonOutputAdapter', () => {
       adapter.startAssistantMessage();
       const state = adapter['mainAgentMessageState'];
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'test',
       });
 
@@ -504,7 +505,7 @@ describe('BaseJsonOutputAdapter', () => {
       adapter.startAssistantMessage();
       const state = adapter['mainAgentMessageState'];
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'test',
       });
 
@@ -522,7 +523,7 @@ describe('BaseJsonOutputAdapter', () => {
       adapter.startAssistantMessage();
       const state = adapter['mainAgentMessageState'];
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'test',
       });
       state.openBlocks.add(0);
@@ -768,7 +769,7 @@ describe('BaseJsonOutputAdapter', () => {
     it('should reset main agent message state', () => {
       adapter.startAssistantMessage();
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'test',
       });
 
@@ -787,7 +788,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should process Content events', () => {
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'Hello',
       });
 
@@ -801,7 +802,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should process Citation events', () => {
       adapter.processEvent({
-        type: GeminiEventType.Citation,
+        type: LlmEventType.Citation,
         value: 'Citation text',
       });
 
@@ -813,9 +814,9 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should ignore non-string Citation values', () => {
       adapter.processEvent({
-        type: GeminiEventType.Citation,
+        type: LlmEventType.Citation,
         value: 123,
-      } as unknown as ServerGeminiStreamEvent);
+      } as unknown as ServerLlmStreamEvent);
 
       const state = adapter['mainAgentMessageState'];
       expect(state.blocks).toHaveLength(0);
@@ -823,7 +824,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should process Thought events', () => {
       adapter.processEvent({
-        type: GeminiEventType.Thought,
+        type: LlmEventType.Thought,
         value: {
           subject: 'Planning',
           description: 'Thinking',
@@ -841,7 +842,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should process ToolCallRequest events', () => {
       adapter.processEvent({
-        type: GeminiEventType.ToolCallRequest,
+        type: LlmEventType.ToolCallRequest,
         value: {
           callId: 'tool-1',
           name: 'test_tool',
@@ -863,7 +864,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should process Finished events with usage metadata', () => {
       adapter.processEvent({
-        type: GeminiEventType.Finished,
+        type: LlmEventType.Finished,
         value: {
           reason: undefined,
           usageMetadata: {
@@ -882,13 +883,13 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should ignore events after finalization', () => {
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'First',
       });
       adapter.finalizeAssistantMessage();
 
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'Second',
       });
 
@@ -907,7 +908,7 @@ describe('BaseJsonOutputAdapter', () => {
 
     it('should build and return assistant message', () => {
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'Test response',
       });
 
@@ -1247,6 +1248,31 @@ describe('BaseJsonOutputAdapter', () => {
         expect(message.subtype).toBe('test_subtype');
       }
     });
+
+    it('emits chat_compressed system message for repetitive_tool_calls recovery (#20673)', () => {
+      adapter.processEvent({
+        type: LlmEventType.ChatCompressed,
+        value: {
+          originalTokenCount: 500,
+          newTokenCount: 220,
+          originalTokenCountIsEstimated: true,
+          newTokenCountIsEstimated: true,
+          compressionStatus: CompressionStatus.COMPRESSED,
+          triggerReason: 'repetitive_tool_calls',
+        },
+      });
+
+      expect(adapter.emittedMessages).toHaveLength(1);
+      expect(adapter.emittedMessages[0]).toMatchObject({
+        type: 'system',
+        subtype: 'chat_compressed',
+        data: {
+          triggerReason: 'repetitive_tool_calls',
+          originalTokenCount: 500,
+          newTokenCount: 220,
+        },
+      });
+    });
   });
 
   describe('emitToolProgress', () => {
@@ -1273,7 +1299,7 @@ describe('BaseJsonOutputAdapter', () => {
     beforeEach(() => {
       adapter.startAssistantMessage();
       adapter.processEvent({
-        type: GeminiEventType.Content,
+        type: LlmEventType.Content,
         value: 'Response text',
       });
       const message = adapter.finalizeAssistantMessage();

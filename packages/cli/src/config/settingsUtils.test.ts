@@ -15,32 +15,42 @@ import {
   getAllSettingKeys,
   getDialogSettingKeys,
   WORKSPACE_RESTRICTED_SETTING_KEYS,
+  WORKSPACE_RESTRICTED_ROOT_SETTINGS,
+  WORKSPACE_TIGHTEN_ONLY_SETTINGS,
   // Business logic utilities
   TEST_ONLY,
   settingExistsInScope,
   setPendingSettingValue,
   getRestartRequiredFromModified,
-  getDisplayValue,
+  nextBooleanSettingValue,
+  saveModifiedSettings,
   isDefaultValue,
+  deleteNestedPropertySafe,
   setNestedPropertySafe,
   setNestedPropertyForce,
   validateSettingValue,
 } from './settingsUtils.js';
 import {
   getSettingsSchema,
-  type SettingDefinition,
   type Settings,
   type SettingsSchema,
   type SettingsSchemaType,
-} from './settingsSchema.js';
+} from '@qwen-code/settings/config/settingsSchema.js';
+import { SettingScope, type LoadedSettings } from './settings.js';
 
-vi.mock('./settingsSchema.js', async (importOriginal) => {
-  const original = await importOriginal<typeof import('./settingsSchema.js')>();
-  return {
-    ...original,
-    getSettingsSchema: vi.fn(),
-  };
-});
+vi.mock(
+  '@qwen-code/settings/config/settingsSchema.js',
+  async (importOriginal) => {
+    const original =
+      await importOriginal<
+        typeof import('@qwen-code/settings/config/settingsSchema.js')
+      >();
+    return {
+      ...original,
+      getSettingsSchema: vi.fn(),
+    };
+  },
+);
 
 function makeMockSettings(settings: unknown): Settings {
   return settings as Settings;
@@ -253,6 +263,52 @@ describe('SettingsUtils', () => {
           'Value must be <= 10',
         );
       });
+
+      it('refuses out-of-range model.goalCheckpointTimeoutSeconds values', async () => {
+        // This file mocks getSettingsSchema, so read the production
+        // definition straight from the module. The setting is deprecated and
+        // ignored, but its declared bounds stay so the /config write path
+        // keeps refusing a value that was never valid.
+        const { getSettingsSchema: getRealSettingsSchema } =
+          await vi.importActual<
+            typeof import('@qwen-code/settings/config/settingsSchema.js')
+          >('@qwen-code/settings/config/settingsSchema.js');
+        const definition =
+          getRealSettingsSchema().model.properties.goalCheckpointTimeoutSeconds;
+
+        expect(validateSettingValue(definition, 0)).toBe('Value must be >= 1');
+        expect(validateSettingValue(definition, 901)).toBe(
+          'Value must be <= 900',
+        );
+        expect(validateSettingValue(definition, 1)).toBeUndefined();
+        expect(validateSettingValue(definition, 900)).toBeUndefined();
+      });
+
+      it('refuses zero for Goal cadence settings while accepting -1', async () => {
+        const { getSettingsSchema: getRealSettingsSchema } =
+          await vi.importActual<
+            typeof import('@qwen-code/settings/config/settingsSchema.js')
+          >('@qwen-code/settings/config/settingsSchema.js');
+        const model = getRealSettingsSchema().model.properties;
+
+        for (const definition of [
+          model.goalMaxTurns,
+          model.goalMaxActiveMinutes,
+        ]) {
+          expect(validateSettingValue(definition, 0)).toBe(
+            'Value must not be 0',
+          );
+          // `-0` is what `Number()` returns for `-0`, `-0.0`, `-.0` and
+          // `-0e0`, and `JSON.stringify` writes it as `0`. Letting it through
+          // persists the excluded value and aborts every later startup in that
+          // scope, with `/config` unreachable to repair it.
+          expect(validateSettingValue(definition, -0)).toBe(
+            'Value must not be 0',
+          );
+          expect(validateSettingValue(definition, -1)).toBeUndefined();
+          expect(validateSettingValue(definition, 1)).toBeUndefined();
+        }
+      });
     });
 
     describe('requiresRestart', () => {
@@ -427,6 +483,41 @@ describe('SettingsUtils', () => {
           ).toEqual(allKeys);
           expect(allKeys).toContain(restrictedKey);
         });
+
+        it.each(WORKSPACE_RESTRICTED_ROOT_SETTINGS)(
+          'hides the root-level %s only in Workspace scope',
+          (key) => {
+            vi.mocked(getSettingsSchema).mockReturnValue({
+              [key]: {
+                type: 'number',
+                label: key,
+                category: 'General',
+                requiresRestart: false,
+                default: 5,
+                showInDialog: true,
+              },
+              visionModel: {
+                type: 'string',
+                label: 'Vision Model',
+                category: 'General',
+                requiresRestart: false,
+                default: '',
+                showInDialog: true,
+              },
+            } as unknown as ReturnType<typeof getSettingsSchema>);
+
+            expect(getDialogSettingKeys()).toContain(key);
+            expect(
+              getDialogSettingKeys({ excludeWorkspaceRestricted: false }),
+            ).toContain(key);
+            expect(
+              getDialogSettingKeys({ excludeWorkspaceRestricted: true }),
+            ).not.toContain(key);
+            expect(
+              getDialogSettingKeys({ excludeWorkspaceRestricted: true }),
+            ).toContain('visionModel');
+          },
+        );
       });
 
       it('should return only settings marked for dialog display', () => {
@@ -448,90 +539,6 @@ describe('SettingsUtils', () => {
 
         expect(dialogKeys.length).toBeLessThan(allKeys.length);
         expect(dialogKeys.length).toBeGreaterThan(0);
-      });
-
-      it('should handle nested settings display correctly', () => {
-        vi.mocked(getSettingsSchema).mockReturnValue({
-          context: {
-            type: 'object',
-            label: 'Context',
-            category: 'Context',
-            requiresRestart: false,
-            default: {},
-            description: 'Settings for managing context provided to the model.',
-            showInDialog: false,
-            properties: {
-              fileFiltering: {
-                type: 'object',
-                label: 'File Filtering',
-                category: 'Context',
-                requiresRestart: true,
-                default: {},
-                description: 'Settings for git-aware file filtering.',
-                showInDialog: false,
-                properties: {
-                  respectGitIgnore: {
-                    type: 'boolean',
-                    label: 'Respect .gitignore',
-                    category: 'Context',
-                    requiresRestart: true,
-                    default: true,
-                    description: 'Respect .gitignore files when searching',
-                    showInDialog: true,
-                  },
-                },
-              },
-            },
-          },
-        } as unknown as SettingsSchemaType);
-
-        // Test the specific issue with fileFiltering.respectGitIgnore
-        const key = 'context.fileFiltering.respectGitIgnore';
-        const initialSettings = makeMockSettings({});
-        const pendingSettings = makeMockSettings({});
-
-        // Set the nested setting to true
-        const updatedPendingSettings = setPendingSettingValue(
-          key,
-          true,
-          pendingSettings,
-        );
-
-        // Check if the setting exists in pending settings
-        const existsInPending = settingExistsInScope(
-          key,
-          updatedPendingSettings,
-        );
-        expect(existsInPending).toBe(true);
-
-        // Get the value from pending settings
-        const valueFromPending = getEffectiveValue(
-          key,
-          updatedPendingSettings,
-          {},
-        );
-        expect(valueFromPending).toBe(true);
-
-        // Test getDisplayValue should show the pending change
-        const displayValue = getDisplayValue(
-          key,
-          initialSettings,
-          {},
-          new Set(),
-          updatedPendingSettings,
-        );
-        expect(displayValue).toBe('true'); // Should show true (no * since value matches default)
-
-        // Test that modified settings also show the * indicator
-        const modifiedSettings = new Set([key]);
-        const displayValueWithModified = getDisplayValue(
-          key,
-          initialSettings,
-          {},
-          modifiedSettings,
-          {},
-        );
-        expect(displayValueWithModified).toBe('true*'); // Should show true* because it's in modified settings and default is true
       });
     });
   });
@@ -650,301 +657,43 @@ describe('SettingsUtils', () => {
       });
     });
 
-    describe('getDisplayValue', () => {
-      describe('enum behavior', () => {
-        enum StringEnum {
-          FOO = 'foo',
-          BAR = 'bar',
-          BAZ = 'baz',
-        }
-
-        enum NumberEnum {
-          ONE = 1,
-          TWO = 2,
-          THREE = 3,
-        }
-
-        const SETTING: SettingDefinition = {
-          type: 'enum',
-          label: 'Theme',
-          options: [
-            {
-              value: StringEnum.FOO,
-              label: 'Foo',
-            },
-            {
-              value: StringEnum.BAR,
-              label: 'Bar',
-            },
-            {
-              value: StringEnum.BAZ,
-              label: 'Baz',
-            },
-          ],
-          category: 'UI',
-          requiresRestart: false,
-          default: StringEnum.BAR,
-          description: 'The color theme for the UI.',
-          showInDialog: false,
-        };
-
-        it('handles display of number-based enums', () => {
-          vi.mocked(getSettingsSchema).mockReturnValue({
-            ui: {
-              properties: {
-                theme: {
-                  ...SETTING,
-                  options: [
-                    {
-                      value: NumberEnum.ONE,
-                      label: 'One',
-                    },
-                    {
-                      value: NumberEnum.TWO,
-                      label: 'Two',
-                    },
-                    {
-                      value: NumberEnum.THREE,
-                      label: 'Three',
-                    },
-                  ],
-                },
-              },
-            },
-          } as unknown as SettingsSchemaType);
-
-          const settings = makeMockSettings({
-            ui: { theme: NumberEnum.THREE },
-          });
-          const mergedSettings = makeMockSettings({
-            ui: { theme: NumberEnum.THREE },
-          });
-          const modifiedSettings = new Set<string>();
-
-          const result = getDisplayValue(
-            'ui.theme',
-            settings,
-            mergedSettings,
-            modifiedSettings,
-          );
-
-          expect(result).toBe('Three*');
-        });
-
-        it('handles default values for number-based enums', () => {
-          vi.mocked(getSettingsSchema).mockReturnValue({
-            ui: {
-              properties: {
-                theme: {
-                  ...SETTING,
-                  default: NumberEnum.THREE,
-                  options: [
-                    {
-                      value: NumberEnum.ONE,
-                      label: 'One',
-                    },
-                    {
-                      value: NumberEnum.TWO,
-                      label: 'Two',
-                    },
-                    {
-                      value: NumberEnum.THREE,
-                      label: 'Three',
-                    },
-                  ],
-                },
-              },
-            },
-          } as unknown as SettingsSchemaType);
-          const modifiedSettings = new Set<string>();
-
-          const result = getDisplayValue(
-            'ui.theme',
-            makeMockSettings({}),
-            makeMockSettings({}),
-            modifiedSettings,
-          );
-          expect(result).toBe('Three');
-        });
-
-        it('shows the enum display value', () => {
-          vi.mocked(getSettingsSchema).mockReturnValue({
-            ui: { properties: { theme: { ...SETTING } } },
-          } as unknown as SettingsSchemaType);
-          const settings = makeMockSettings({ ui: { theme: StringEnum.BAR } });
-          const mergedSettings = makeMockSettings({
-            ui: { theme: StringEnum.BAR },
-          });
-          const modifiedSettings = new Set<string>();
-
-          const result = getDisplayValue(
-            'ui.theme',
-            settings,
-            mergedSettings,
-            modifiedSettings,
-          );
-          expect(result).toBe('Bar*');
-        });
-
-        it('passes through unknown values verbatim', () => {
-          vi.mocked(getSettingsSchema).mockReturnValue({
-            ui: {
-              properties: {
-                theme: { ...SETTING },
-              },
-            },
-          } as unknown as SettingsSchemaType);
-          const settings = makeMockSettings({ ui: { theme: 'xyz' } });
-          const mergedSettings = makeMockSettings({ ui: { theme: 'xyz' } });
-          const modifiedSettings = new Set<string>();
-
-          const result = getDisplayValue(
-            'ui.theme',
-            settings,
-            mergedSettings,
-            modifiedSettings,
-          );
-          expect(result).toBe('xyz*');
-        });
-
-        it('shows the default value for string enums', () => {
-          vi.mocked(getSettingsSchema).mockReturnValue({
-            ui: {
-              properties: {
-                theme: { ...SETTING, default: StringEnum.BAR },
-              },
-            },
-          } as unknown as SettingsSchemaType);
-          const modifiedSettings = new Set<string>();
-
-          const result = getDisplayValue(
-            'ui.theme',
-            makeMockSettings({}),
-            makeMockSettings({}),
-            modifiedSettings,
-          );
-          expect(result).toBe('Bar');
-        });
+    describe('nextBooleanSettingValue', () => {
+      it('moves an unset tri-state boolean directly to false', () => {
+        expect(nextBooleanSettingValue(undefined)).toBe(false);
+        expect(nextBooleanSettingValue(undefined, false)).toBe(true);
+        expect(nextBooleanSettingValue(false)).toBe(true);
+        expect(nextBooleanSettingValue(true)).toBe(false);
       });
 
-      it('should show value without * when setting matches default', () => {
-        const settings = makeMockSettings({
-          ui: { requiresRestart: false },
-        }); // false matches default, so no *
-        const mergedSettings = makeMockSettings({
-          ui: { requiresRestart: false },
-        });
-        const modifiedSettings = new Set<string>();
-
-        const result = getDisplayValue(
-          'ui.requiresRestart',
-          settings,
-          mergedSettings,
-          modifiedSettings,
-        );
-        expect(result).toBe('false*');
+      it('moves an unset boolean to the value its definition asks for', () => {
+        expect(nextBooleanSettingValue(undefined, undefined, true)).toBe(true);
+        expect(nextBooleanSettingValue(false, undefined, true)).toBe(true);
+        expect(nextBooleanSettingValue(true, undefined, true)).toBe(false);
       });
+    });
 
-      it('should show default value when setting is not in scope', () => {
-        const settings = makeMockSettings({}); // no setting in scope
-        const mergedSettings = makeMockSettings({
-          ui: { requiresRestart: false },
-        });
-        const modifiedSettings = new Set<string>();
+    describe('saveModifiedSettings', () => {
+      it('unsets an existing tri-state boolean when reset to default', () => {
+        const setValue = vi.fn();
+        const loadedSettings = {
+          forScope: () => ({
+            settings: { tools: { webSearch: { enabled: true } } },
+          }),
+          setValue,
+        } as unknown as LoadedSettings;
 
-        const result = getDisplayValue(
-          'ui.requiresRestart',
-          settings,
-          mergedSettings,
-          modifiedSettings,
-        );
-        expect(result).toBe('false'); // shows default value
-      });
-
-      it('should show value with * when changed from default', () => {
-        const settings = makeMockSettings({ ui: { requiresRestart: true } }); // true is different from default (false)
-        const mergedSettings = makeMockSettings({
-          ui: { requiresRestart: true },
-        });
-        const modifiedSettings = new Set<string>();
-
-        const result = getDisplayValue(
-          'ui.requiresRestart',
-          settings,
-          mergedSettings,
-          modifiedSettings,
-        );
-        expect(result).toBe('true*');
-      });
-
-      it('should show default value without * when setting does not exist in scope', () => {
-        const settings = makeMockSettings({}); // setting doesn't exist in scope, show default
-        const mergedSettings = makeMockSettings({
-          ui: { requiresRestart: false },
-        });
-        const modifiedSettings = new Set<string>();
-
-        const result = getDisplayValue(
-          'ui.requiresRestart',
-          settings,
-          mergedSettings,
-          modifiedSettings,
-        );
-        expect(result).toBe('false'); // default value (false) without *
-      });
-
-      it('should show value with * when user changes from default', () => {
-        const settings = makeMockSettings({}); // setting doesn't exist in scope originally
-        const mergedSettings = makeMockSettings({
-          ui: { requiresRestart: false },
-        });
-        const modifiedSettings = new Set<string>(['ui.requiresRestart']);
-        const pendingSettings = makeMockSettings({
-          ui: { requiresRestart: true },
-        }); // user changed to true
-
-        const result = getDisplayValue(
-          'ui.requiresRestart',
-          settings,
-          mergedSettings,
-          modifiedSettings,
-          pendingSettings,
-        );
-        expect(result).toBe('true*'); // changed from default (false) to true
-      });
-
-      it('should display auto output language as following user input', () => {
-        vi.mocked(getSettingsSchema).mockReturnValue({
-          general: {
-            type: 'object',
-            label: 'General',
-            category: 'General',
-            requiresRestart: false,
-            default: {},
-            description: 'General settings.',
-            showInDialog: false,
-            properties: {
-              outputLanguage: {
-                type: 'string',
-                label: 'Output Language',
-                category: 'General',
-                requiresRestart: false,
-                default: 'auto',
-                description: 'LLM output language.',
-                showInDialog: true,
-              },
-            },
-          },
-        } as unknown as SettingsSchemaType);
-
-        const result = getDisplayValue(
-          'general.outputLanguage',
-          makeMockSettings({ general: { outputLanguage: 'auto' } }),
-          makeMockSettings({ general: { outputLanguage: 'auto' } }),
-          new Set<string>(),
+        saveModifiedSettings(
+          new Set(['tools.webSearch.enabled']),
+          { tools: { webSearch: { enabled: undefined } } },
+          loadedSettings,
+          SettingScope.User,
         );
 
-        expect(result).toBe('Auto (follow user input)*');
+        expect(setValue).toHaveBeenCalledWith(
+          SettingScope.User,
+          'tools.webSearch.enabled',
+          undefined,
+        );
       });
     });
 
@@ -1033,5 +782,103 @@ describe('setNestedProperty prototype-pollution guards', () => {
       assertNoPollution();
       expect(Object.keys(obj)).toEqual([]);
     });
+  });
+
+  describe('deleteNestedPropertySafe', () => {
+    it('leaves empty parents by default and prunes them when pruneEmptyParents is true', () => {
+      const defaultObj: Record<string, unknown> = {
+        general: { checkpointing: { enabled: true } },
+      };
+      deleteNestedPropertySafe(defaultObj, 'general.checkpointing.enabled');
+      expect(defaultObj).toEqual({ general: { checkpointing: {} } });
+
+      const prunedObj: Record<string, unknown> = {
+        general: { checkpointing: { enabled: true } },
+        ui: { theme: 'dark', hideTips: true },
+      };
+      deleteNestedPropertySafe(prunedObj, 'general.checkpointing.enabled', {
+        pruneEmptyParents: true,
+      });
+      deleteNestedPropertySafe(prunedObj, 'ui.hideTips', {
+        pruneEmptyParents: true,
+      });
+      expect(prunedObj).toEqual({ ui: { theme: 'dark' } });
+    });
+
+    it('preserves an explicitly empty parent object when the target leaf did not exist', () => {
+      const obj: Record<string, unknown> = { ui: {}, nested: { inner: {} } };
+      deleteNestedPropertySafe(obj, 'ui.theme', { pruneEmptyParents: true });
+      deleteNestedPropertySafe(obj, 'nested.inner.flag', {
+        pruneEmptyParents: true,
+      });
+      expect(obj).toEqual({ ui: {}, nested: { inner: {} } });
+    });
+  });
+});
+
+describe('WORKSPACE_TIGHTEN_ONLY_SETTINGS', () => {
+  it('lists the name-only lock and the cross-session keys, and the restricted list does not', () => {
+    const keys = WORKSPACE_TIGHTEN_ONLY_SETTINGS.map(
+      ({ section, key }) => `${section}.${key}`,
+    );
+    expect(keys).toEqual([
+      'tools.workflowNameOnly',
+      'agents.crossSessionMessaging',
+      'agents.crossSessionInbound',
+    ]);
+    for (const key of keys) {
+      expect(WORKSPACE_RESTRICTED_SETTING_KEYS).not.toContain(key);
+    }
+  });
+
+  it('ranks the policy values in order, with parity between accept and hold', () => {
+    const inbound = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
+      ({ key }) => key === 'crossSessionInbound',
+    )!;
+    const ranks = ['accept', undefined, 'hold', 'refuse'].map(
+      inbound.strictness,
+    );
+    expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
+    expect(new Set(ranks).size).toBe(ranks.length);
+  });
+
+  it('ranks unrecognized values by their fail-closed behavior', () => {
+    const inbound = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
+      ({ key }) => key === 'crossSessionInbound',
+    )!;
+    const messaging = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
+      ({ key }) => key === 'crossSessionMessaging',
+    )!;
+    expect(inbound.strictness('definitely-not-a-value')).toBe(
+      inbound.strictness('hold'),
+    );
+    expect(inbound.strictness({})).toBe(inbound.strictness('hold'));
+    expect(messaging.strictness('definitely-not-a-value')).toBe(
+      messaging.strictness(false),
+    );
+    expect(messaging.strictness({})).toBe(messaging.strictness(false));
+  });
+
+  // A repository may turn the name-only lock on for itself, never off: only
+  // `true` locks, so anything else ranks with the unlocked default.
+  it('ranks the name-only lock on as stricter than off, unset or garbage', () => {
+    const lock = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
+      ({ key }) => key === 'workflowNameOnly',
+    )!;
+    expect(lock.strictness(true)).toBeGreaterThan(lock.strictness(false));
+    expect(lock.strictness(undefined)).toBe(lock.strictness(false));
+    expect(lock.strictness('true')).toBe(lock.strictness(false));
+  });
+
+  it('ranks the switch off as stricter than on, and unset as on', () => {
+    // The switch defaults to on, so a workspace `false` must outrank an
+    // unset user scope or a repository could never turn messaging off.
+    const messaging = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
+      ({ key }) => key === 'crossSessionMessaging',
+    )!;
+    expect(messaging.strictness(true)).toBeLessThan(
+      messaging.strictness(false),
+    );
+    expect(messaging.strictness(undefined)).toBe(messaging.strictness(true));
   });
 });

@@ -18,48 +18,53 @@ import {
   toHtml,
   toJson,
   toJsonl,
-  generateExportFilename,
-} from '../utils/export/index.js';
+} from '@qwen-code/serve/support/ui/utils/export/index.js';
+import { generateExportFilename } from '@qwen-code/serve/support/ui/utils/export/utils.js';
 
 const mockSessionServiceMocks = vi.hoisted(() => ({
   loadSession: vi.fn(),
 }));
 
-vi.mock('@qwen-code/qwen-code-core', () => {
-  class SessionService {
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
+  createDebugLogger: () => ({
+    debug: () => {},
+    error: () => {},
+    info: () => {},
+    warn: () => {},
+  }),
+}));
+
+vi.mock('@qwen-code/qwen-code-core/utils/paths.js', () => ({
+  isSubpath: (parentPath: string, childPath: string) => {
+    const relativePath = path.relative(parentPath, childPath);
+    return (
+      relativePath === '' ||
+      (relativePath !== '..' &&
+        !relativePath.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relativePath))
+    );
+  },
+}));
+
+vi.mock('@qwen-code/qwen-code-core/services/sessionService.js', () => ({
+  SessionService: class {
     constructor(_cwd: string) {}
     async loadSession(_sessionId: string) {
       return mockSessionServiceMocks.loadSession();
     }
-  }
+  },
+}));
 
-  return {
-    createDebugLogger: () => ({
-      debug: () => {},
-      error: () => {},
-      info: () => {},
-      warn: () => {},
-    }),
-    isSubpath: (parentPath: string, childPath: string) => {
-      const relativePath = path.relative(parentPath, childPath);
-      return (
-        relativePath === '' ||
-        (relativePath !== '..' &&
-          !relativePath.startsWith(`..${path.sep}`) &&
-          !path.isAbsolute(relativePath))
-      );
-    },
-    SessionService,
-  };
-});
-
-vi.mock('../utils/export/index.js', () => ({
+vi.mock('@qwen-code/serve/support/ui/utils/export/index.js', () => ({
   collectSessionData: vi.fn(),
   normalizeSessionData: vi.fn(),
   toMarkdown: vi.fn(),
   toHtml: vi.fn(),
   toJson: vi.fn(),
   toJsonl: vi.fn(),
+}));
+
+vi.mock('@qwen-code/serve/support/ui/utils/export/utils.js', () => ({
   generateExportFilename: vi.fn(),
 }));
 
@@ -100,6 +105,7 @@ describe('exportCommand', () => {
       services: {
         config: {
           getWorkingDir: vi.fn().mockReturnValue(mockWorkingDir),
+          getTargetDir: vi.fn().mockReturnValue(mockWorkingDir),
           getProjectRoot: vi.fn().mockReturnValue(mockProjectRoot),
           getSessionId: vi.fn().mockReturnValue('test-session-id'),
         },
@@ -127,6 +133,99 @@ describe('exportCommand', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  describe('ACP artifacts', () => {
+    it.each([
+      ['md', 'text/markdown; charset=utf-8', 'file'],
+      ['html', 'text/html; charset=utf-8', 'html'],
+      ['json', 'application/json; charset=utf-8', 'file'],
+      ['jsonl', 'application/jsonl; charset=utf-8', 'file'],
+    ])(
+      'reports the written %s file in the workspace namespace',
+      async (format, mimeType, kind) => {
+        mockContext.executionMode = 'acp';
+        const filename = `export-2025-01-01T00-00-00-000Z.${format}`;
+        const result = await exportCommand.subCommands!.find(
+          (command) => command.name === format,
+        )!.action!(mockContext, './logs');
+        const [writtenPath, content, options] = vi.mocked(fs.writeFile).mock
+          .calls[0];
+        expect(writtenPath).toBe(path.join(mockWorkingDir, 'logs', filename));
+        expect(options).toEqual({ encoding: 'utf-8', mode: 0o600 });
+        expect(result).toMatchObject({
+          type: 'message',
+          messageType: 'info',
+          artifacts: [
+            {
+              title: filename,
+              workspacePath: `logs/${filename}`,
+              kind,
+              storage: 'workspace',
+              mimeType,
+              sizeBytes: Buffer.byteLength(String(content), 'utf-8'),
+            },
+          ],
+        });
+      },
+    );
+
+    it.each(['interactive', 'non_interactive'] as const)(
+      'keeps %s CLI results unchanged',
+      async (executionMode) => {
+        mockContext.executionMode = executionMode;
+        const result = await exportCommand.subCommands!.find(
+          (command) => command.name === 'md',
+        )!.action!(mockContext, '');
+        expect(result).toEqual({
+          type: 'message',
+          messageType: 'info',
+          content:
+            'Session exported to markdown: export-2025-01-01T00-00-00-000Z.md',
+        });
+        expect(
+          mockContext.services.config!.getTargetDir,
+        ).not.toHaveBeenCalled();
+      },
+    );
+
+    it('maps worktree files to the bound workspace root', async () => {
+      mockContext.executionMode = 'acp';
+      const worktree = path.join(
+        mockProjectRoot,
+        '.qwen/worktrees/export-check',
+      );
+      vi.mocked(mockContext.services.config!.getWorkingDir).mockReturnValue(
+        worktree,
+      );
+      vi.mocked(mockContext.services.config!.getTargetDir).mockReturnValue(
+        worktree,
+      );
+      const result = await exportCommand.subCommands!.find(
+        (command) => command.name === 'md',
+      )!.action!(mockContext, '');
+      expect(result).toMatchObject({
+        artifacts: [
+          expect.objectContaining({
+            workspacePath:
+              '.qwen/worktrees/export-check/export-2025-01-01T00-00-00-000Z.md',
+          }),
+        ],
+      });
+    });
+
+    it('does not advertise files outside the bound workspace', async () => {
+      mockContext.executionMode = 'acp';
+      vi.mocked(mockContext.services.config!.getTargetDir).mockReturnValue(
+        mockProjectRoot,
+      );
+      const result = await exportCommand.subCommands!.find(
+        (command) => command.name === 'md',
+      )!.action!(mockContext, '');
+      expect(result).toMatchObject({ type: 'message', messageType: 'info' });
+      expect(result).not.toHaveProperty('artifacts');
+      expect(fs.writeFile).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('command structure', () => {
@@ -834,7 +933,10 @@ describe('exportCommand', () => {
         expect.anything(),
       );
       expect(normalizeSessionData).toHaveBeenCalled();
-      expect(toHtml).toHaveBeenCalled();
+      expect(toHtml).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'test-session-id' }),
+        mockSessionData.conversation.messages,
+      );
       expect(generateExportFilename).toHaveBeenCalledWith('html');
       expect(fs.writeFile).toHaveBeenCalledWith(
         expect.stringContaining('export-2025-01-01T00-00-00-000Z.html'),

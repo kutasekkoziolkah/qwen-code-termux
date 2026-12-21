@@ -9,7 +9,11 @@ import { Buffer } from 'node:buffer';
 import { isIP, type LookupFunction } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { WSClient, decryptFile } from '@wecom/aibot-node-sdk';
-import { ChannelBase, sanitizeLogText } from '@qwen-code/channel-base';
+import {
+  ChannelBase,
+  sanitizeLogText,
+  singleScopeRoutingKey,
+} from '@qwen-code/channel-base';
 import type {
   Attachment,
   ChannelAgentBridge,
@@ -17,6 +21,15 @@ import type {
   ChannelConfig,
   Envelope,
 } from '@qwen-code/channel-base';
+import {
+  WECOM_AUTHENTICATION_TIMEOUT_MS,
+  createWeComSdkLogger,
+  extractWeComInboundIdentity,
+  isSecureWeComWsUrl,
+  sendWeComMarkdownChunks,
+  splitWeComMarkdown,
+  type WeComSdkLogger,
+} from './wecom-protocol.js';
 
 type WeComMediaType = 'image' | 'file' | 'voice' | 'video';
 
@@ -30,7 +43,7 @@ interface WeComClientOptions {
   botId: string;
   secret: string;
   wsUrl?: string;
-  logger?: WeComLogger;
+  logger?: WeComSdkLogger;
 }
 
 interface WeComClient {
@@ -48,13 +61,6 @@ interface WeComClient {
     mediaType: WeComMediaType,
     mediaId: string,
   ): Promise<unknown>;
-}
-
-interface WeComLogger {
-  debug(message: string, ...args: unknown[]): void;
-  info(message: string, ...args: unknown[]): void;
-  warn(message: string, ...args: unknown[]): void;
-  error(message: string, ...args: unknown[]): void;
 }
 
 const ClientCtor = WSClient as unknown as new (
@@ -79,8 +85,7 @@ const SENSITIVE_ERROR_FIELDS = new Set([
 ]);
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
-const MARKDOWN_CHUNK_BYTES = 3800;
-const AUTHENTICATION_TIMEOUT_MS = 30_000;
+const AUTHENTICATION_TIMEOUT_MS = WECOM_AUTHENTICATION_TIMEOUT_MS;
 const KICK_RECONNECT_MAX_ATTEMPTS = 3;
 const KICK_RECONNECT_MAX_RETRY_CYCLES = 3;
 const KICK_RECONNECT_BASE_DELAY_MS = 1_000;
@@ -299,6 +304,23 @@ export class WeComChannel extends ChannelBase {
   }
 
   async sendMessage(chatId: string, text: string): Promise<void> {
+    await this.sendAttributedMessage(chatId, text);
+  }
+
+  protected override async sendThreadMessage(
+    chatId: string,
+    _threadId: string | undefined,
+    text: string,
+    sourceLabel?: string,
+  ): Promise<void> {
+    await this.sendAttributedMessage(chatId, text, sourceLabel);
+  }
+
+  private async sendAttributedMessage(
+    chatId: string,
+    text: string,
+    sourceLabel?: string,
+  ): Promise<void> {
     const client = this.client;
     if (!client) {
       throw new Error(
@@ -307,7 +329,14 @@ export class WeComChannel extends ChannelBase {
     }
 
     const { cleanedText, media } = parseOutboundMediaMarkers(text);
-    const chunks = splitMarkdownChunks(cleanedText);
+    const prefix =
+      sourceLabel && (cleanedText.trim().length > 0 || media.length > 0)
+        ? `${escapeWeComMarkdown(sourceLabel)}\n`
+        : undefined;
+    const chunks = splitWeComMarkdown(cleanedText, prefix);
+    if (chunks.length === 0 && media.length > 0 && prefix) {
+      chunks.push(prefix.trimEnd());
+    }
     if (chunks.length === 0 && media.length === 0) {
       process.stderr.write(
         `[WeCom:${this.name}] sendMessage produced empty payload for chatId=${sanitizeLogText(
@@ -318,12 +347,7 @@ export class WeComChannel extends ChannelBase {
       return;
     }
 
-    for (const chunk of chunks) {
-      await client.sendMessage(chatId, {
-        msgtype: 'markdown',
-        markdown: { content: chunk },
-      });
-    }
+    await sendWeComMarkdownChunks(client, chatId, chunks);
 
     const mediaErrors: string[] = [];
     for (const item of media) {
@@ -379,12 +403,8 @@ export class WeComChannel extends ChannelBase {
     const messageId = rawMessageId ?? `synthetic-${randomUUID()}`;
     const logMessageId = sanitizeLogText(rawMessageId || '(no id)', 100);
 
-    const from = getRecord(body, 'from');
-    const senderId = getString(from, 'userid') || '';
-    const senderName = getString(from, 'name') || senderId || 'Unknown';
-    const isGroup = getString(body, 'chattype') === 'group';
-    const rawChatId = getString(body, 'chatid');
-    const chatId = isGroup ? rawChatId : rawChatId || senderId;
+    const { senderId, senderName, isGroup, chatId } =
+      extractWeComInboundIdentity(body, { trim: false });
     if (!chatId || !senderId) {
       process.stderr.write(
         `[WeCom:${this.name}] dropping message ${logMessageId}: missing ${
@@ -417,6 +437,9 @@ export class WeComChannel extends ChannelBase {
       senderName,
       chatId,
       text,
+      ...(isSyntheticMediaText(body, text)
+        ? { syntheticText: true as const }
+        : {}),
       messageId: rawMessageId ?? messageId,
       isGroup,
       // WeCom only delivers group callbacks when the intelligent robot is
@@ -427,6 +450,7 @@ export class WeComChannel extends ChannelBase {
       referencedText: extractQuoteText(quote),
     };
     let attachments: Attachment[] = [];
+    const hasInboundMedia = collectInboundMediaRefs(body).length > 0;
     const attachmentRouteKey = this.attachmentRouteKey(
       senderId,
       chatId,
@@ -440,30 +464,39 @@ export class WeComChannel extends ChannelBase {
         );
         return;
       }
-      attachments = await this.downloadAttachments(
-        body,
-        attachments,
-        messageId,
-        attachmentRouteKey,
-        connectionGeneration,
-      );
-      if (this.disconnectGeneration !== connectionGeneration) {
-        process.stderr.write(
-          `[WeCom:${this.name}] dropping message ${logMessageId}: connection changed during attachment download.\n`,
+      await this.processPreflightedInbound(envelope, async () => {
+        attachments = await this.downloadAttachments(
+          body,
+          attachments,
+          messageId,
+          attachmentRouteKey,
+          connectionGeneration,
         );
-        return;
-      }
-      if (attachments.length) {
-        envelope.attachments = attachments;
-      }
-      if (!envelope.text && attachments.length) {
-        envelope.text = attachments.some((a) => a.type === 'image')
-          ? '(image)'
-          : `(file: ${attachments[0]?.fileName ?? 'file'})`;
-      }
-      if (rawMessageId) this.seenMessages.set(rawMessageId, Date.now());
-      processStarted = true;
-      await this.processInbound(envelope);
+        if (this.disconnectGeneration !== connectionGeneration) {
+          process.stderr.write(
+            `[WeCom:${this.name}] dropping message ${logMessageId}: connection changed during attachment download.\n`,
+          );
+          return;
+        }
+        if (attachments.length) {
+          envelope.attachments = attachments;
+        }
+        if (
+          envelope.syntheticText &&
+          attachments.length === 0 &&
+          hasInboundMedia
+        ) {
+          envelope.text = '(User sent media but download failed)';
+        }
+        if (!envelope.text && attachments.length) {
+          envelope.text = attachments.some((a) => a.type === 'image')
+            ? '(image)'
+            : `(file: ${attachments[0]?.fileName ?? 'file'})`;
+        }
+        if (rawMessageId) this.seenMessages.set(rawMessageId, Date.now());
+        processStarted = true;
+        await this.processInbound(envelope);
+      });
     } catch (err) {
       if (rawMessageId && !processStarted) {
         this.seenMessages.delete(rawMessageId);
@@ -767,6 +800,12 @@ export class WeComChannel extends ChannelBase {
     chatId: string,
     threadId?: string,
   ): string {
+    // This switch mirrors SessionRouter.routingKey so an attachment directory
+    // is keyed like the route that owns it. Only `single` consumes the shared
+    // template (singleScopeRoutingKey); `thread`, `chat_thread` and `user`
+    // still hand-duplicate SessionRouter's key shapes there, so a change to
+    // those shapes must be applied here too or an attachment lookup silently
+    // misses the route that stored it.
     switch (this.config.sessionScope) {
       case 'thread':
         return `${this.name}:${threadId || chatId}`;
@@ -775,7 +814,7 @@ export class WeComChannel extends ChannelBase {
           ? `${this.name}:${chatId}:${threadId}`
           : `${this.name}:${chatId}`;
       case 'single':
-        return `${this.name}:__single__`;
+        return singleScopeRoutingKey(this.name);
       case 'user':
       default:
         return `${this.name}:${senderId}:${chatId}`;
@@ -1218,7 +1257,7 @@ function parseWeComConfig(
     throw new Error(`Channel "${name}" requires botId and secret for WeCom.`);
   }
   const wsUrl = readOptionalString(config, 'wsUrl');
-  if (wsUrl && !isSecureWebSocketUrl(wsUrl)) {
+  if (wsUrl && !isSecureWeComWsUrl(wsUrl)) {
     throw new Error(`Channel "${name}" requires wsUrl to use wss://.`);
   }
   return wsUrl ? { botId, secret, wsUrl } : { botId, secret };
@@ -1240,26 +1279,8 @@ function readOptionalString(
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-function isSecureWebSocketUrl(value: string): boolean {
-  try {
-    return new URL(value).protocol === 'wss:';
-  } catch {
-    return false;
-  }
-}
-
-function createWeComLogger(name: string): WeComLogger {
-  const write = (level: 'warn' | 'error', message: string): void => {
-    process.stderr.write(
-      `[WeCom:${name}] SDK ${level}: ${sanitizeLogText(message, 200)}\n`,
-    );
-  };
-  return {
-    debug: () => {},
-    info: () => {},
-    warn: (message: string) => write('warn', message),
-    error: (message: string) => write('error', message),
-  };
+function createWeComLogger(name: string): WeComSdkLogger {
+  return createWeComSdkLogger(`[WeCom:${name}]`);
 }
 
 function extractBody(payload: unknown): Record<string, unknown> | undefined {
@@ -1317,6 +1338,23 @@ function extractQuoteText(
 ): string | undefined {
   if (!quote) return undefined;
   return extractText(quote) || undefined;
+}
+
+function isSyntheticMediaText(
+  body: Record<string, unknown>,
+  text: string,
+): boolean {
+  const msgType = getString(body, 'msgtype');
+  if (msgType === 'image' || msgType === 'video' || msgType === 'file') {
+    return true;
+  }
+  if (msgType === 'voice') {
+    // A transcript is the user's own words, so it stays gated on the
+    // configured prefix; a voice note without one carries only the
+    // `(voice)` placeholder.
+    return !getString(getRecord(body, 'voice'), 'content');
+  }
+  return msgType === 'mixed' && text.length === 0;
 }
 
 interface InboundMediaRef {
@@ -1452,94 +1490,8 @@ function isWeComMediaType(value: string | undefined): value is WeComMediaType {
   );
 }
 
-function splitMarkdownChunks(text: string): string[] {
-  if (!text) return [];
-
-  const chunks: string[] = [];
-  let current = '';
-  let codeFence: FenceToken | undefined;
-  const fits = (value: string, nextCodeFence = codeFence): boolean =>
-    Buffer.byteLength(
-      nextCodeFence ? `${value}\n${nextCodeFence}` : value,
-      'utf8',
-    ) <= MARKDOWN_CHUNK_BYTES;
-  const flush = (closeCode = true): void => {
-    if (!current) return;
-    chunks.push(closeCode && codeFence ? `${current}\n${codeFence}` : current);
-    current = closeCode && codeFence ? codeFence : '';
-  };
-
-  for (const line of text.split('\n')) {
-    const candidate = current ? `${current}\n${line}` : line;
-    const candidateCodeFence = toggleCodeFenceState(line, codeFence);
-    if (fits(candidate, candidateCodeFence)) {
-      current = candidate;
-      codeFence = candidateCodeFence;
-      continue;
-    }
-
-    flush();
-    const retried = current ? `${current}\n${line}` : line;
-    const retriedCodeFence = toggleCodeFenceState(line, codeFence);
-    if (fits(retried, retriedCodeFence)) {
-      current = retried;
-      codeFence = retriedCodeFence;
-      continue;
-    }
-
-    let needsLineBreak = Boolean(current);
-    for (let index = 0; index < line.length; ) {
-      const codePoint = line.codePointAt(index);
-      const token = line.startsWith('```', index)
-        ? '```'
-        : line.startsWith('~~~', index)
-          ? '~~~'
-          : codePoint === undefined
-            ? ''
-            : String.fromCodePoint(codePoint);
-      if (!token) break;
-      const nextCodeFence =
-        token === codeFence
-          ? undefined
-          : !codeFence && isFenceToken(token)
-            ? token
-            : codeFence;
-      const addition = needsLineBreak && current ? `\n${token}` : token;
-      const candidate = `${current}${addition}`;
-      if (!fits(candidate, nextCodeFence)) {
-        flush();
-        current = current ? `${current}\n${token}` : token;
-      } else {
-        current = candidate;
-      }
-      codeFence = nextCodeFence;
-      needsLineBreak = false;
-      index += token.length;
-    }
-  }
-
-  flush();
-  return chunks;
-}
-
-function toggleCodeFenceState(
-  line: string,
-  codeFence: FenceToken | undefined,
-): FenceToken | undefined {
-  let nextCodeFence = codeFence;
-  for (const match of line.matchAll(/```|~~~/g)) {
-    const token = match[0] as FenceToken;
-    if (nextCodeFence === token) {
-      nextCodeFence = undefined;
-    } else if (!nextCodeFence) {
-      nextCodeFence = token;
-    }
-  }
-  return nextCodeFence;
-}
-
-function isFenceToken(token: string): token is FenceToken {
-  return token === '```' || token === '~~~';
+function escapeWeComMarkdown(value: string): string {
+  return value.replace(/([\\`*_{}[\]()#+\-.!|>])/gu, '\\$1');
 }
 
 async function readOutboundMedia(

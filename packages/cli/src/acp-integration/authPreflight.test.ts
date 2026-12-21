@@ -24,7 +24,7 @@
  * `acpAgent.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
-import { AuthType } from '@qwen-code/qwen-code-core';
+import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
 import {
   AUTH_PREFLIGHT_ENV_KEYS,
   AUTH_PREFLIGHT_WAIVED_AUTH_TYPES,
@@ -47,6 +47,12 @@ describe('AUTH_PREFLIGHT_ENV_KEYS drift detection', () => {
     //   - add it to AUTH_PREFLIGHT_WAIVED_AUTH_TYPES (oauth / file-based)
     // in packages/cli/src/acp-integration/acpAgent.ts.
     expect(uncovered).toEqual([]);
+  });
+
+  it('checks OPENAI_API_KEY for OpenAI Responses auth', () => {
+    expect(AUTH_PREFLIGHT_ENV_KEYS[AuthType.USE_OPENAI_RESPONSES]).toContain(
+      'OPENAI_API_KEY',
+    );
   });
 
   it('does not list waived auth types as keyed', () => {

@@ -149,6 +149,43 @@ describe('assign-issue-owner: owner map', () => {
     broken.areas[0].owners = [42];
     assert.throws(() => loadPolicy(JSON.stringify(broken)), /invalid login/);
   });
+
+  it('rejects paths entries that could never route the area', () => {
+    // startsWith matching can never honour these spellings; accepting them
+    // would silently unroute the area from PR assignment forever.
+    for (const paths of [
+      ['./packages/core/'],
+      ['packages//core/'],
+      ['.github/../packages/core/'],
+      ['/packages/core/'],
+      ['packages/core'],
+      ['packages\\core/'],
+      [''],
+      [42],
+    ]) {
+      const broken = JSON.parse(ownersRaw);
+      broken.areas[0].paths = paths;
+      assert.throws(
+        () => loadPolicy(JSON.stringify(broken)),
+        /invalid paths entry/,
+      );
+    }
+
+    const notArray = JSON.parse(ownersRaw);
+    notArray.areas[0].paths = 'packages/core/';
+    assert.throws(
+      () => loadPolicy(JSON.stringify(notArray)),
+      /paths must be an array/,
+    );
+
+    // An explicitly empty list can never route the area either.
+    const emptyPaths = JSON.parse(ownersRaw);
+    emptyPaths.areas[0].paths = [];
+    assert.throws(
+      () => loadPolicy(JSON.stringify(emptyPaths)),
+      /paths must not be empty/,
+    );
+  });
 });
 
 describe('assign-issue-owner: skip policy', () => {
@@ -240,7 +277,11 @@ describe('assign-issue-owner: owner selection', () => {
 
 // The stub reports wenshao as the least loaded owner so the pick is
 // unambiguous regardless of the rotation offset for issue 42.
-function runAssign(dryRun, secondIssueJson = '') {
+function runAssign(
+  dryRun,
+  secondIssueJson = '',
+  { pat = '', error = '', exit = 0, onRetry = '' } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), 'assign-issue-owner-'));
   tempDirs.push(dir);
   const log = join(dir, 'gh.log');
@@ -250,11 +291,21 @@ function runAssign(dryRun, secondIssueJson = '') {
     `#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_STUB_LOG"
 case "$*" in
+  *"/issues/42/assignees"*)
+    echo "write $GH_TOKEN" >> "$GH_STUB_LOG"
+    if [ "$GH_TOKEN" = dev ] && [ -n "$GH_STUB_ERROR" ]; then
+      echo "$GH_STUB_ERROR" >&2
+      exit 1
+    fi
+    echo wenshao
+    ;;
   "issue view 42 "*)
     count=$(cat "$GH_STUB_VIEW_COUNT" 2>/dev/null || echo 0)
     count=$((count + 1))
     printf '%s' "$count" > "$GH_STUB_VIEW_COUNT"
-    if [ "$count" = 2 ] && [ -n "$GH_STUB_SECOND_ISSUE" ]; then
+    if [ "$count" = 3 ] && [ -n "$GH_STUB_RETRY" ]; then
+      printf '%s' "$GH_STUB_RETRY"
+    elif [ "$count" = 2 ] && [ -n "$GH_STUB_SECOND_ISSUE" ]; then
       printf '%s' "$GH_STUB_SECOND_ISSUE"
     else
       printf '%s' '{"state":"OPEN","labels":[{"name":"category/core"},{"name":"need-discussion"}],"assignees":[]}'
@@ -273,6 +324,10 @@ esac
     env: {
       ...process.env,
       PATH: `${dir}:${process.env.PATH}`,
+      GH_TOKEN: 'actions',
+      CI_DEV_BOT_PAT: pat,
+      GH_STUB_ERROR: error,
+      GH_STUB_RETRY: onRetry,
       GH_STUB_LOG: log,
       GH_STUB_VIEW_COUNT: join(dir, 'view-count'),
       GH_STUB_SECOND_ISSUE: secondIssueJson,
@@ -282,7 +337,7 @@ esac
       DRY_RUN: String(dryRun),
     },
   });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, exit, result.stderr);
   return { log: readFileSync(log, 'utf8'), stdout: result.stdout };
 }
 
@@ -294,14 +349,42 @@ describe('assign-issue-owner: apply boundary', () => {
 
   it('performs no mutation in dry-run mode', () => {
     const { log, stdout } = runAssign(true);
-    assert.doesNotMatch(log, /issue edit/);
+    assert.doesNotMatch(log, /\/assignees/);
     assert.match(stdout, /dry-run — would assign @wenshao/);
   });
 
   it('assigns the least loaded eligible owner', () => {
     const { log, stdout } = runAssign(false);
-    assert.match(log, /issue edit 42 .*--add-assignee wenshao/);
+    assert.match(log, /issues\/42\/assignees -f assignees\[\]=wenshao/);
+    assert.match(log, /write actions/);
     assert.match(stdout, /assigned @wenshao/);
+  });
+
+  it('prefers the dev bot and retries only explicit credential failures', () => {
+    const pat = 'dev';
+    const writes = (options) =>
+      runAssign(false, '', { pat, ...options }).log.match(/write \w+/g);
+    assert.deepEqual(writes({}), ['write dev']);
+    for (const error of [
+      'Bad credentials (HTTP 401)',
+      'Resource not accessible by personal access token (HTTP 403)',
+    ]) {
+      assert.deepEqual(writes({ error }), ['write dev', 'write actions']);
+    }
+    assert.deepEqual(
+      writes({ error: 'rate limit exceeded (HTTP 403)', exit: 1 }),
+      ['write dev'],
+    );
+    assert.deepEqual(
+      writes({
+        error: 'HTTP 401',
+        onRetry: JSON.stringify({
+          ...coreIssue,
+          assignees: [{ login: 'someone' }],
+        }),
+      }),
+      ['write dev'],
+    );
   });
 
   it('re-checks issue state immediately before assigning', () => {
@@ -309,7 +392,7 @@ describe('assign-issue-owner: apply boundary', () => {
       false,
       '{"state":"OPEN","labels":[{"name":"category/core"},{"name":"need-discussion"}],"assignees":[{"login":"someone"}]}',
     );
-    assert.doesNotMatch(log, /issue edit/);
+    assert.doesNotMatch(log, /\/assignees/);
     assert.match(stdout, /skipped — issue already has an assignee/);
   });
 
@@ -318,7 +401,7 @@ describe('assign-issue-owner: apply boundary', () => {
       false,
       '{"state":"OPEN","labels":[{"name":"category/ui"},{"name":"need-discussion"}],"assignees":[]}',
     );
-    assert.doesNotMatch(log, /issue edit/);
+    assert.doesNotMatch(log, /\/assignees/);
     assert.match(stdout, /skipped — issue labels changed/);
   });
 });
@@ -357,6 +440,10 @@ describe('assign-issue-owner: workflow invariants', () => {
       undefined,
       'job-level env exposes GH_TOKEN to every step',
     );
+    assert.equal(
+      assignStep.env.CI_DEV_BOT_PAT,
+      "${{ !inputs.dry_run && secrets.CI_DEV_BOT_PAT || '' }}",
+    );
     assert.equal(assignStep.env.GH_TOKEN, '${{ github.token }}');
     assert.equal(assignStep.env.DRY_RUN, "${{ inputs.dry_run || 'false' }}");
     assert.equal(
@@ -364,6 +451,16 @@ describe('assign-issue-owner: workflow invariants', () => {
       '${{ github.event.issue.number || inputs.number }}',
     );
     assert.equal(checkoutStep.with['persist-credentials'], false);
+  });
+
+  it('sparse-checks out a cone directory, not individual files', () => {
+    // All of .github/, not a narrower subdirectory: git sparse-checkout set
+    // reuses the mode stored in a reused workspace, and non-cone residue
+    // would drop issue-owners.json from a narrower pattern. File entries
+    // fail cone mode on a reused self-hosted workspace; see the matching
+    // pin in assign-pr-owner.test.mjs.
+    assert.equal(checkoutStep.with['sparse-checkout'], '.github');
+    assert.equal(checkoutStep.with['sparse-checkout-cone-mode'], undefined);
   });
 
   it('never runs a model or reads issue text', () => {

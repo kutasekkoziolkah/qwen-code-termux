@@ -7,13 +7,15 @@
 import type { SlashCommand } from './types.js';
 import { CommandKind } from './types.js';
 import { t } from '../../i18n/index.js';
+import { getInteractiveModSession } from '../../services/interactive-mod-session.js';
+import { SessionEndReason } from '@qwen-code/qwen-code-core/hooks/types.js';
+import { uiTelemetryService } from '@qwen-code/qwen-code-core/telemetry/uiTelemetry.js';
+import { ToolNames } from '@qwen-code/qwen-code-core/tools/tool-names.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import {
-  uiTelemetryService,
-  SessionEndReason,
-  ToolNames,
-  persistSessionUsage,
-  createDebugLogger,
-} from '@qwen-code/qwen-code-core';
+  flushRunUsageOnSessionSwap,
+  persistSessionUsageOnClose,
+} from '../../utils/usage-persistence.js';
 import {
   hasBlockingBackgroundWork,
   buildBackgroundWorkBlockedMessage,
@@ -30,6 +32,8 @@ export const clearCommand: SlashCommand = {
     return t('Clear conversation history and free up context');
   },
   kind: CommandKind.BUILT_IN,
+  // Session rotation must finish before the UI admits another turn.
+  canCancel: false,
   supportedModes: ['interactive', 'non_interactive', 'acp'] as const,
   action: async (context, _args) => {
     const { config } = context.services;
@@ -76,29 +80,39 @@ export const clearCommand: SlashCommand = {
       config.getBackgroundShellRegistry().abortAll();
       resetBackgroundStateForSessionSwitch(config);
 
-      // Persist current session's usage before resetting metrics
-      const metrics = uiTelemetryService.getMetrics();
-      const hasActivity = Object.values(metrics.models).some(
-        (m) => m.api.totalRequests > 0,
-      );
-      if (hasActivity) {
-        try {
-          persistSessionUsage({
-            sessionId: config.getSessionId(),
-            startTime: context.session.stats.sessionStartTime ?? new Date(),
-            endTime: new Date(),
-            project: config.getProjectRoot(),
-            metrics,
-          });
-        } catch {
-          // Best-effort — don't block /clear
-        }
+      const previousSessionId = config.getSessionId();
+      const isAcp = context.executionMode === 'acp';
+      if (isAcp) {
+        // ACP hosts multiple sessions in one process: persist and immediately
+        // clear only this session's bucket before any await so a later error
+        // cannot double-write and sibling sessions remain untouched.
+        persistSessionUsageOnClose(config, previousSessionId);
+        uiTelemetryService.resetSession(previousSessionId);
+      } else {
+        flushRunUsageOnSessionSwap(config, previousSessionId);
       }
 
+      const interactiveMods = getInteractiveModSession(config);
+      interactiveMods?.invalidateTools();
+      // This conversation is abandoned for good, so its session-only watch
+      // tasks go with it — unlike a `/resume` or `/branch` rotation, which may
+      // return to the session that owns them.
+      config.dropSessionWatchTasks(previousSessionId);
       const newSessionId = config.startNewSession();
+      // In ACP, notify the session of the switch before yielding to old work.
+      if (interactiveMods) await interactiveMods.syncSession('clear');
 
       // Reset UI telemetry metrics for the new session
-      uiTelemetryService.reset();
+      if (isAcp) {
+        if (previousSessionId && previousSessionId !== newSessionId) {
+          uiTelemetryService.removeSession(previousSessionId);
+        }
+        if (newSessionId) {
+          uiTelemetryService.resetSession(newSessionId);
+        }
+      } else {
+        uiTelemetryService.reset();
+      }
 
       // Clear loaded-skills tracking so /context doesn't show stale data
       const skillTool = config
@@ -114,16 +128,16 @@ export const clearCommand: SlashCommand = {
       }
 
       // Clear UI first for immediate responsiveness
-      context.ui.clear();
+      context.ui.clear(newSessionId);
 
-      const geminiClient = config.getGeminiClient();
-      if (geminiClient) {
+      const llmClient = config.getLlmClient();
+      if (llmClient) {
         context.ui.setDebugMessage(
           t('Starting a new session, resetting chat, and clearing terminal.'),
         );
         // If resetChat fails, the exception will propagate and halt the command,
         // which is the correct behavior to signal a failure to the user.
-        await geminiClient.resetChat();
+        await llmClient.resetChat();
       } else {
         context.ui.setDebugMessage(t('Starting a new session and clearing.'));
       }

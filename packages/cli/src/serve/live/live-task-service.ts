@@ -5,12 +5,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import {
-  partToString,
-  stripTerminalControlSequences,
-  type ChatRecord,
-  type SessionService,
-} from '@qwen-code/qwen-code-core';
+import { partToString } from '@qwen-code/qwen-code-core/utils/partUtils.js';
+import { stripTerminalControlSequences } from '@qwen-code/qwen-code-core/utils/terminalSafe.js';
+import type { ChatRecord, SessionService } from '@qwen-code/qwen-code-core';
 import {
   SessionArchivedError,
   SessionNotFoundError,
@@ -36,17 +33,22 @@ import {
   runWithWorkspaceRuntimeStorage,
 } from '../workspace-runtime-storage.js';
 import { listWorkspaceSessionsForResponse } from '../server/session-list.js';
+import { resolveRuntimeWorktreeRootSetting } from '../server/worktree-root.js';
 import { laterActivityTimestamp } from '../server/activity-timestamp.js';
+import {
+  prefetchBridgeTranscriptTailUuid,
+  withPrimedTranscriptTailUuid,
+} from '../prompt-terminal-ledger.js';
 import {
   isCompatibleLiveSessionSource,
   readLoadableLiveConversationMetadata,
-} from '../../runtime/live-session-source.js';
+} from '@qwen-code/serve/support/runtime/live-session-source.js';
 import {
   ConversationRuntimeOwnershipError,
   conversationRuntimeUnavailableError,
 } from '../conversations/conversation-runtime-errors.js';
 import { DaemonDrainingError } from '../server/session-archive.js';
-import { normalizeSessionIdForLookup } from '../../config/session-id.js';
+import { normalizeSessionIdForLookup } from '@qwen-code/serve/support/config/session-id.js';
 import {
   StandaloneSessionServiceError,
   type StandaloneSessionService,
@@ -108,7 +110,10 @@ export interface LiveTaskServiceOptions {
   ensureConversationRuntime: () => Promise<WorkspaceRuntime>;
   standaloneSessionService?: Pick<
     StandaloneSessionService,
-    'createWithInitialPrompt' | 'get' | 'list' | 'resume'
+    | 'createWithInitialPrompt'
+    | 'getForInternalTask'
+    | 'list'
+    | 'resumeForInternalTask'
   > & {
     dispatchPrompt(
       sessionId: string,
@@ -593,7 +598,13 @@ export class LiveTaskService {
                 group: 'all',
                 ...(cursor ? { cursor } : {}),
               },
-              { runtimeBaseDir: runtime.sessionRuntimeBaseDir },
+              {
+                runtimeBaseDir: runtime.sessionRuntimeBaseDir,
+                worktreeRoot: resolveRuntimeWorktreeRootSetting(runtime),
+                ...(runtime.trusted === false
+                  ? { allowSidecarWrite: false }
+                  : {}),
+              },
             );
       for (const session of result.sessions) {
         const pinned = session.isPinned === true;
@@ -849,6 +860,23 @@ export class LiveTaskService {
     )) {
       const reason = eventWakeReason(event);
       if (!reason) continue;
+      if (
+        event.type === 'turn_complete' &&
+        (event.data as { backgroundTurn?: unknown } | null)?.backgroundTurn
+      ) {
+        // getSessionSummary throws when the session left the bridge between
+        // the publish and this read; fail open so a delivered wake is not
+        // swallowed as a silent neither-woke-nor-timed-out result.
+        let stillActive = false;
+        try {
+          stillActive = task.runtime.bridge.getSessionSummary(
+            task.bridgeSessionId,
+          ).hasActivePrompt;
+        } catch {
+          stillActive = false;
+        }
+        if (stillActive) continue;
+      }
       return {
         reason,
         threadId: target.threadId,
@@ -1074,18 +1102,32 @@ export class LiveTaskService {
     prompt: string,
     onAdmitted?: () => void,
   ): Promise<void> {
-    let admitted = false;
-    const turn = bridge.sendPrompt(
+    const primedTailUuid = await prefetchBridgeTranscriptTailUuid(
+      bridge,
       sessionId,
-      { sessionId, prompt: [{ type: 'text', text: prompt }] },
-      undefined,
-      {
-        promptId: randomUUID(),
-        onPromptAdmitted: () => {
-          admitted = true;
-          onAdmitted?.();
-        },
-      },
+    );
+    let admitted = false;
+    const turn = withPrimedTranscriptTailUuid(
+      bridge,
+      sessionId,
+      primedTailUuid,
+      () =>
+        bridge.sendPrompt(
+          sessionId,
+          {
+            sessionId,
+            _meta: { 'qwen.daemon.followupSuggestionCount': 0 },
+            prompt: [{ type: 'text', text: prompt }],
+          },
+          undefined,
+          {
+            promptId: randomUUID(),
+            onPromptAdmitted: () => {
+              admitted = true;
+              onAdmitted?.();
+            },
+          },
+        ),
     );
     void turn.catch(() => undefined);
     if (!admitted) await turn.then(() => undefined);
@@ -1099,7 +1141,9 @@ export class LiveTaskService {
       if (!(error instanceof SessionNotFoundError)) throw error;
     }
     if (isReservedStandaloneSessionSourceType(task.summary.sourceType)) {
-      await this.getStandaloneSessionService().resume(task.summary.sessionId);
+      await this.getStandaloneSessionService().resumeForInternalTask(
+        task.summary.sessionId,
+      );
       return;
     }
     const service = createWorkspaceRuntimeSessionService(task.runtime);
@@ -1206,7 +1250,8 @@ export class LiveTaskService {
     const service = createWorkspaceRuntimeSessionService(runtime);
     let summary: BridgeSessionSummary;
     if (runtime.provenance === 'live-conversation') {
-      const standalone = await this.getStandaloneSessionService().get(threadId);
+      const standalone =
+        await this.getStandaloneSessionService().getForInternalTask(threadId);
       if ('state' in standalone) {
         throw new Error(`Task is still being created: ${threadId}`);
       }
@@ -1244,7 +1289,11 @@ export class LiveTaskService {
             size: 100,
             ...(cursor ? { cursor } : {}),
           },
-          { runtimeBaseDir: runtime.sessionRuntimeBaseDir },
+          {
+            runtimeBaseDir: runtime.sessionRuntimeBaseDir,
+            worktreeRoot: resolveRuntimeWorktreeRootSetting(runtime),
+            ...(runtime.trusted === false ? { allowSidecarWrite: false } : {}),
+          },
         );
         found = listed.sessions.find((item) => item.sessionId === threadId);
         cursor = listed.nextCursor;
@@ -1267,7 +1316,7 @@ export class LiveTaskService {
         exists:
           runtime.provenance === 'live-conversation'
             ? await this.getStandaloneSessionService()
-                .get(threadId)
+                .getForInternalTask(threadId)
                 .then((summary) => !('state' in summary))
                 .catch((error) => {
                   if (

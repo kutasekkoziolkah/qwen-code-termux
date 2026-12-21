@@ -1,6 +1,6 @@
 # Latest Test Suite (Termux / Android ARM64)
 
-Target release: `0.21.8-termux`
+Target release: `0.30.9-termux`
 
 Purpose: validate the published Termux package directly on Android/Termux.
 
@@ -8,11 +8,11 @@ Purpose: validate the published Termux package directly on Android/Termux.
 
 ```bash
 npm install -g \
-  --allow-scripts=@mmmbuto/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp \
-  @mmmbuto/qwen-code-termux@0.21.8-termux
+  --allow-scripts=@kutasekkoziolkah/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp \
+  @kutasekkoziolkah/qwen-code-termux@0.30.9-termux
 hash -r
-QWEN_ROOT="$(npm root -g)/@mmmbuto/qwen-code-termux"
-npm ls -g --depth=0 @mmmbuto/qwen-code-termux
+QWEN_ROOT="$(npm root -g)/@kutasekkoziolkah/qwen-code-termux"
+npm ls -g --depth=0 @kutasekkoziolkah/qwen-code-termux
 qwen --version
 type -a qwen
 ```
@@ -21,7 +21,7 @@ Expected:
 
 - package is installed globally
 - npm reports no blocked install scripts
-- version reports `0.21.8-termux`
+- version reports `0.30.9-termux`
 - `qwen` resolves from npm global bin
 - if an exact orphaned upstream standalone wrapper existed, it is retained as
   `qwen.qwen-code-termux-orphan`; any nonmatching wrapper is untouched
@@ -90,7 +90,7 @@ node -e 'const p=require(process.argv[1]); console.log(p.name,p.version,p.bin.qw
 
 Expected:
 
-- package is `@mmmbuto/qwen-code-termux@0.21.8-termux`
+- package is `@kutasekkoziolkah/qwen-code-termux@0.30.9-termux`
 - launcher is `cli-entry.js`
 - managed npm updates remain pinned to the fork package
 
@@ -98,4 +98,4 @@ Expected:
 
 Write results into:
 
-- [latest/v0.21.8-termux/QWEN_TEST_REPORT_v0.21.8-termux.md](../../latest/v0.21.8-termux/QWEN_TEST_REPORT_v0.21.8-termux.md)
+- [latest/v0.30.9-termux/QWEN_TEST_REPORT_v0.30.9-termux.md](../../latest/v0.30.9-termux/QWEN_TEST_REPORT_v0.30.9-termux.md)

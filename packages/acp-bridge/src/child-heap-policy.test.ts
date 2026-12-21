@@ -4,12 +4,43 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createChildHeapPolicy } from './child-heap-policy.js';
 import {
   MIN_CHILD_HEAP_MB,
   resolveDaemonMemoryBudget,
 } from './daemon-memory-budget.js';
+
+vi.mock('./channel-control-timeouts.js', () => ({
+  MAX_DAEMON_WORKSPACES: 256,
+}));
+
+describe.each(['admit', 'enforce'] as const)(
+  'child count admission: %s',
+  (mode) => {
+    it('uses the unchanged six-slot model on a 7265 MiB host', () => {
+      const budget = resolveDaemonMemoryBudget({ availableMemoryMb: 7265 });
+      const policy = createChildHeapPolicy({ budget, mode });
+      expect(policy.snapshot()).toMatchObject({
+        maxConcurrentChildren: 6,
+        perChildCeilingMb: 544,
+      });
+      expect(policy.decide(6)).toEqual({ refuse: false });
+      expect(policy.decide(7)).toEqual({ refuse: true });
+      expect(policy.snapshot().refusals).toBe(1);
+    });
+    it('rejects an admitting configuration that cannot model a child', () => {
+      const budget = resolveDaemonMemoryBudget({ availableMemoryMb: 512 });
+      expect(() => createChildHeapPolicy({ budget, mode })).toThrow(
+        'at least one child',
+      );
+      expect(
+        createChildHeapPolicy({ budget, mode: 'observe' }).snapshot()
+          .maxConcurrentChildren,
+      ).toBe(0);
+    });
+  },
+);
 
 describe('createChildHeapPolicy', () => {
   it.each([2_048, 8_192, 32_768, 262_144])(
@@ -66,7 +97,7 @@ describe('createChildHeapPolicy', () => {
   // before the legacy ceiling can drop under the floor. An explicit budget
   // separates the two: `--memory-budget-mb` has a floor of 1024 while the
   // legacy ceiling is `floor(available / 2)`, so on a host under 1024 MB the
-  // pool clears 512 and the cap does not. `docs/users/qwen-serve.md` tells
+  // pool clears 512 and the cap does not. `docs/users/qwen-serve-config.md` tells
   // operators on exactly these hosts to pass that flag, so this band is the
   // documented remedy rather than a contrived input.
   it.each([768, 900, 1_000, 1_023])(
@@ -107,9 +138,9 @@ describe('createChildHeapPolicy', () => {
     ).toMatchObject({ maxConcurrentChildren: 1, perChildCeilingMb: 512 });
   });
 
-  it('sizes an 8 GB host for seven children, and a large host by the workspace cap', () => {
+  it('sizes an 8 GB host for seven children, and a large host independently of the legacy workspace cap', () => {
     // Pinned: these are the numbers an operator plans against. The large host
-    // divides by MAX_DAEMON_WORKSPACES rather than pool/512, so the ceiling is
+    // divides by the modeled child cap rather than pool/512, so the ceiling is
     // 614 MB and not the floor.
     expect(
       createChildHeapPolicy({

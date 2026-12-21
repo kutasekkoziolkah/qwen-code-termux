@@ -108,6 +108,7 @@ describe('IDEServer', () => {
       environmentVariableCollection: {
         replace: vi.fn(),
         clear: vi.fn(),
+        get: vi.fn(),
       },
     } as unknown as vscode.ExtensionContext;
   });
@@ -161,9 +162,26 @@ describe('IDEServer', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expectedLockFile,
       expectedContent,
+      { mode: 0o600 },
     );
+    expect(fs.mkdir).toHaveBeenCalledWith(path.dirname(expectedLockFile), {
+      recursive: true,
+      mode: 0o700,
+    });
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'normalizes the lock directory mode to 0o700 for a pre-existing dir',
+    async () => {
+      await ideServer.start(mockContext);
+
+      const replaceMock = mockContext.environmentVariableCollection.replace;
+      getPortFromMock(replaceMock);
+      const ideDir = path.join('/home/test', '.qwen', 'ide');
+      expect(fs.chmod).toHaveBeenCalledWith(ideDir, 0o700);
+    },
+  );
 
   it('should set a single folder path', async () => {
     vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: '/foo/bar' } }];
@@ -193,16 +211,33 @@ describe('IDEServer', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expectedLockFile,
       expectedContent,
+      { mode: 0o600 },
     );
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
   });
 
-  it('should set an empty string if no folders are open', async () => {
+  it('should still record an empty workspace path when nothing was persisted', async () => {
     vscodeMock.workspace.workspaceFolders = [];
+    vi.mocked(mockContext.environmentVariableCollection.get).mockImplementation(
+      (name) =>
+        name === 'QWEN_CODE_IDE_SERVER_PORT'
+          ? ({
+              value: '12345',
+              type: 1,
+              options: {},
+            } as unknown as vscode.EnvironmentVariableMutator)
+          : undefined,
+    );
 
     await ideServer.start(mockContext);
     const replaceMock = mockContext.environmentVariableCollection.replace;
 
+    expect(replaceMock).toHaveBeenCalledWith(
+      'QWEN_CODE_IDE_SERVER_PORT',
+      expect.any(String),
+    );
+    // The empty value is a real signal: it tells the CLI a window is open with
+    // no folder, which is a different diagnosis from an absent variable.
     expect(replaceMock).toHaveBeenCalledWith(
       'QWEN_CODE_IDE_WORKSPACE_PATH',
       '',
@@ -225,8 +260,104 @@ describe('IDEServer', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expectedLockFile,
       expectedContent,
+      { mode: 0o600 },
     );
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
+    expect(
+      mockContext.environmentVariableCollection.clear,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('should restore the persisted path when folders appear after activation', async () => {
+    vscodeMock.workspace.workspaceFolders = [];
+    vi.mocked(mockContext.environmentVariableCollection.get).mockImplementation(
+      (name) =>
+        name === 'QWEN_CODE_IDE_WORKSPACE_PATH'
+          ? ({
+              value: '/remote/workspace',
+              type: 1,
+              options: {},
+            } as unknown as vscode.EnvironmentVariableMutator)
+          : undefined,
+    );
+
+    await ideServer.start(mockContext);
+
+    vscodeMock.workspace.workspaceFolders = [
+      { uri: { fsPath: '/remote/workspace' } },
+    ];
+    await ideServer.syncEnvVars();
+
+    const replaceMock = mockContext.environmentVariableCollection.replace;
+    expect(replaceMock).toHaveBeenCalledWith(
+      'QWEN_CODE_IDE_WORKSPACE_PATH',
+      '/remote/workspace',
+    );
+
+    const port = getPortFromMock(replaceMock);
+    const lockFile = path.join('/home/test', '.qwen', 'ide', `${port}.lock`);
+    expect(fs.writeFile).toHaveBeenLastCalledWith(
+      lockFile,
+      JSON.stringify({
+        port: parseInt(port, 10),
+        workspacePath: '/remote/workspace',
+        ppid: process.ppid,
+        authToken: 'test-auth-token',
+        ideName: 'VS Code',
+      }),
+      { mode: 0o600 },
+    );
+  });
+
+  it('should keep a persisted workspace path when no folders are open', async () => {
+    vscodeMock.workspace.workspaceFolders = [];
+    vi.mocked(mockContext.environmentVariableCollection.get).mockImplementation(
+      (name) =>
+        name === 'QWEN_CODE_IDE_WORKSPACE_PATH'
+          ? ({
+              value: '/remote/workspace',
+              type: 1,
+              options: {},
+            } as unknown as vscode.EnvironmentVariableMutator)
+          : undefined,
+    );
+
+    await ideServer.start(mockContext);
+    const replaceMock = mockContext.environmentVariableCollection.replace;
+
+    expect(replaceMock).toHaveBeenCalledWith(
+      'QWEN_CODE_IDE_SERVER_PORT',
+      expect.any(String),
+    );
+
+    const wsCall = vi
+      .mocked(replaceMock)
+      .mock.calls.find((call) => call[0] === 'QWEN_CODE_IDE_WORKSPACE_PATH');
+    expect(wsCall).toBeUndefined();
+
+    const port = getPortFromMock(replaceMock);
+    const expectedLockFile = path.join(
+      '/home/test',
+      '.qwen',
+      'ide',
+      `${port}.lock`,
+    );
+    const expectedContent = JSON.stringify({
+      port: parseInt(port, 10),
+      workspacePath: '/remote/workspace',
+      ppid: process.ppid,
+      authToken: 'test-auth-token',
+      ideName: 'VS Code',
+    });
+    expect(fs.writeFile).toHaveBeenCalledWith(
+      expectedLockFile,
+      expectedContent,
+      { mode: 0o600 },
+    );
+    expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
+    expect(
+      mockContext.environmentVariableCollection.clear,
+    ).not.toHaveBeenCalled();
   });
 
   it('should update the path when workspace folders change', async () => {
@@ -271,6 +402,7 @@ describe('IDEServer', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expectedLockFile,
       expectedContent,
+      { mode: 0o600 },
     );
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
 
@@ -292,6 +424,7 @@ describe('IDEServer', () => {
     expect(fs.writeFile).toHaveBeenCalledWith(
       expectedLockFile,
       expectedContent2,
+      { mode: 0o600 },
     );
     expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
   });
@@ -301,7 +434,9 @@ describe('IDEServer', () => {
     const replaceMock = mockContext.environmentVariableCollection.replace;
     const port = getPortFromMock(replaceMock);
     const lockFile = path.join('/home/test', '.qwen', 'ide', `${port}.lock`);
-    expect(fs.writeFile).toHaveBeenCalledWith(lockFile, expect.any(String));
+    expect(fs.writeFile).toHaveBeenCalledWith(lockFile, expect.any(String), {
+      mode: 0o600,
+    });
 
     await ideServer.stop();
 
@@ -343,6 +478,7 @@ describe('IDEServer', () => {
       expect(fs.writeFile).toHaveBeenCalledWith(
         expectedLockFile,
         expectedContent,
+        { mode: 0o600 },
       );
       expect(fs.chmod).toHaveBeenCalledWith(expectedLockFile, 0o600);
     },
@@ -475,6 +611,7 @@ describe('IDEServer HTTP endpoints', () => {
       environmentVariableCollection: {
         replace: vi.fn(),
         clear: vi.fn(),
+        get: vi.fn(),
       },
     } as unknown as vscode.ExtensionContext;
     await ideServer.start(mockContext);

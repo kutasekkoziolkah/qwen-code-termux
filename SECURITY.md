@@ -2,13 +2,11 @@
 
 ## Reporting a Vulnerability
 
-For issues specific to this Termux distribution fork, email
-`security@mmmbuto.com`.
+Please report security vulnerabilities privately through one of the following channels:
 
-For upstream Qwen Code vulnerabilities, use the upstream reporting process:
+1. **Email (preferred):** send your report to [security@service.alibaba.com](mailto:security@service.alibaba.com). Include affected versions, reproduction steps, and potential impact so our security team can triage and coordinate disclosure promptly.
+2. **Alibaba Cloud portal:** [Report Security Issue](https://yundun.console.aliyun.com/?p=xznew#/taskmanagement/tasks/detail/151) (requires an Alibaba Cloud account).
 
-If you believe you have discovered a security vulnerability, please report it to us through the following portal: [Report Security Issue](https://yundun.console.aliyun.com/?p=xznew#/taskmanagement/tasks/detail/151)
+> **Note:** These channels are strictly for reporting security-related issues. Non-security vulnerabilities or general bug reports will not be addressed here.
 
-> **Note:** This channel is strictly for reporting security-related issues. Non-security vulnerabilities or general bug reports will not be addressed here.
-
-We sincerely appreciate your responsible disclosure and your contribution to helping us keep our project secure.
+Please **do not** disclose vulnerability details in public issues, pull requests, or discussions. We sincerely appreciate your responsible disclosure and your contribution to helping us keep our project secure.

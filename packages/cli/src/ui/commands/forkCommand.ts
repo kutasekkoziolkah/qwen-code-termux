@@ -4,11 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  createDebugLogger,
-  ToolNames,
-  FORK_SUBAGENT_TYPE,
-} from '@qwen-code/qwen-code-core';
+import { FORK_SUBAGENT_TYPE } from '@qwen-code/qwen-code-core/tools/agent/fork-subagent.js';
+import { ToolNames } from '@qwen-code/qwen-code-core/tools/tool-names.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import type { AgentParams } from '@qwen-code/qwen-code-core';
 import type {
   CommandContext,
@@ -92,8 +90,7 @@ export const forkCommand: SlashCommand = {
     // Guard: a fork inherits the conversation history; there must be one.
     let hasHistory = false;
     try {
-      hasHistory =
-        (config.getGeminiClient().getHistoryShallow() ?? []).length > 0;
+      hasHistory = (config.getLlmClient().getHistoryShallow() ?? []).length > 0;
     } catch (error) {
       debugLogger.debug('Failed to read history before /fork:', error);
       hasHistory = false;
@@ -130,16 +127,14 @@ export const forkCommand: SlashCommand = {
       run_in_background: true,
     };
 
+    const signal = context.abortSignal ?? new AbortController().signal;
+    if (signal.aborted) return;
+
     let result;
     try {
-      // The background path registers the agent and starts it detached, then
-      // resolves promptly — it does not block on the fork finishing. The
-      // background run owns its own AbortController; this signal only covers
-      // the synchronous launch/registration, so a fresh one is sufficient.
-      result = await agentTool
-        .build(params)
-        .execute(new AbortController().signal);
+      result = await agentTool.build(params).execute(signal);
     } catch (error) {
+      if (signal.aborted) return;
       return {
         type: 'message',
         messageType: 'error',
@@ -148,6 +143,7 @@ export const forkCommand: SlashCommand = {
         }),
       };
     }
+    if (signal.aborted) return;
 
     // A failed launch (e.g. the background-agent concurrency cap is reached, or
     // registration throws) does NOT reject — the Agent tool returns a result
@@ -167,7 +163,7 @@ export const forkCommand: SlashCommand = {
     }
 
     try {
-      config.getGeminiClient().addHistory({
+      config.getLlmClient().addHistory({
         role: 'user',
         parts: [
           {

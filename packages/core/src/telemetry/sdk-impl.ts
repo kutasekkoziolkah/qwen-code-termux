@@ -22,7 +22,10 @@
 
 import { diag } from '@opentelemetry/api';
 import type { Context, TextMapPropagator } from '@opentelemetry/api';
-import { W3CTraceContextPropagator } from '@opentelemetry/core';
+import {
+  getNumberFromEnv,
+  W3CTraceContextPropagator,
+} from '@opentelemetry/core';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { SemanticResourceAttributes } from '@opentelemetry/semantic-conventions';
 import { resourceFromAttributes } from '@opentelemetry/resources';
@@ -43,6 +46,7 @@ import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici';
 import type { TelemetryRuntimeConfig } from './runtime-config.js';
 import { SERVICE_NAME } from './constants.js';
 import { setDaemonFallbackPropagator } from './daemon-tracing.js';
+import { configureContextUsageAttributeLengthLimit } from './context-usage.js';
 import {
   FileLogExporter,
   FileMetricExporter,
@@ -413,6 +417,12 @@ export async function startTelemetrySdk(
       ? undefined // undefined → NodeSDK keeps its default W3C propagator
       : NOOP_PROPAGATOR;
 
+  const spanAttributeValueLengthLimit =
+    getNumberFromEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
+    getNumberFromEnv('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
+    Infinity;
+  configureContextUsageAttributeLengthLimit(spanAttributeValueLengthLimit);
+
   const sdk = new NodeSDK({
     resource,
     // Disable async host/process/env resource detectors: they leave attributes
@@ -420,6 +430,9 @@ export async function startTelemetrySdk(
     // before the detectors settle (e.g. during HttpInstrumentation span creation).
     autoDetectResources: false,
     ...(textMapPropagator && { textMapPropagator }),
+    spanLimits: {
+      attributeValueLengthLimit: spanAttributeValueLengthLimit,
+    },
     spanProcessors: spanExporter
       ? [new SessionIdSpanProcessor(), new BatchSpanProcessor(spanExporter)]
       : [],
@@ -434,10 +447,24 @@ export async function startTelemetrySdk(
     metricReaders: metricReader ? [metricReader] : [],
     instrumentations: [
       new HttpInstrumentation({
+        // In-memory pull-mode local dispatch already runs through
+        // `daemonTelemetryMiddleware` (`qwen-code.daemon.request`); skip the
+        // synthetic node:http pair so it does not emit duplicate detached spans.
+        ignoreIncomingRequestHook: (req) =>
+          req.headers['x-qwen-local-dispatch'] === '1',
         // OTLP HTTP exporter uses node:http (patched here, not by undici).
         // Without this, every OTLP upload batch creates a parasitic client
         // span that itself gets exported → feedback loop.
         ignoreOutgoingRequestHook: (req) => {
+          const reqHeaders = req.headers;
+          if (
+            reqHeaders &&
+            !Array.isArray(reqHeaders) &&
+            (reqHeaders as Record<string, unknown>)['x-qwen-local-dispatch'] ===
+              '1'
+          ) {
+            return true;
+          }
           if (otlpUrlPrefixes.length === 0) return false;
           // Protocol must be known to compare reliably. The previous
           // `|| 'http'` fallback silently mis-bucketed HTTPS requests as
@@ -493,11 +520,14 @@ export async function startTelemetrySdk(
       // and the trace tree terminates at the qwen-code process boundary.
       new UndiciInstrumentation({
         ignoreRequestHook: (request) => {
-          if (otlpUrlPrefixes.length === 0) return false;
           const path =
             typeof request.path === 'string'
               ? stripPathSuffix(request.path)
               : '';
+          if (path === '/internal/managed-harness-work/v1/poll') {
+            return true;
+          }
+          if (otlpUrlPrefixes.length === 0) return false;
           return matchesOtlpPrefix(request.origin, path);
         },
       }),

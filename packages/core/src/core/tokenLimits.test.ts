@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   normalize,
   tokenLimit,
   knownTokenLimit,
+  hasExplicitOutputLimit,
   clampOutputTokensToWindow,
   outputClampMargin,
   defaultOutputCeiling,
@@ -14,7 +15,43 @@ import {
   OUTPUT_TOKEN_CEILING,
 } from './tokenLimits.js';
 
+vi.mock('../models/model-catalog.js', async (importOriginal) => {
+  const entries: Record<string, { context?: number; output?: number }> = {
+    'catalog-model': { context: 123_456, output: 7_890 },
+    'qwen-catalog-context-only': { context: 50_000 },
+    'qwen-catalog-tiny': { context: 5 },
+    'qwen4-catalog-override': { context: 400_000 },
+    // Commercial Qwen catalog entries must still obey endpoint gating on
+    // custom/local baseUrls instead of short-circuiting to 1M.
+    'qwen3-coder-plus': { context: 1_000_000 },
+    'qwen3.7-plus': { context: 1_000_000 },
+    // Live models.dev values for commercial-only ids whose real window sits
+    // either side of the 256K family fallback.
+    'qwen3.5-omni-flash': { context: 196_608 },
+    'qwen3.7-flash': { context: 991_808 },
+    // Spelling twins: `findTokenLimit` consults OUTPUT_PATTERNS against the
+    // other spelling only when this one matched no row.
+    'glm-4-7': { context: 200_000, output: 131_072 },
+    'qwen3-8-max': { context: 262_144, output: 131_072 },
+  };
+  // Only the catalog read is stubbed; versionSpellingAlias is a pure string
+  // rewrite, so the twin fallback sees the real rule.
+  const { versionSpellingAlias } =
+    await importOriginal<typeof import('../models/model-catalog.js')>();
+  return {
+    lookupModelCatalog: (model: string) => entries[model],
+    versionSpellingAlias,
+  };
+});
+
 describe('normalize', () => {
+  it('keeps unrecognized batch routing tags out of token lookup', () => {
+    expect(normalize('google/gemini-2.5-flash:batch')).toBe('batch');
+    expect(
+      knownTokenLimit('google/gemini-2.5-flash:batch', 'output'),
+    ).toBeUndefined();
+  });
+
   it('should lowercase and trim the model string', () => {
     expect(normalize('  GEMINI-1.5-PRO  ')).toBe('gemini-1.5-pro');
   });
@@ -34,6 +71,7 @@ describe('normalize', () => {
     // form above — so the half worth keeping is the left one.
     expect(normalize('qwen/qwen3-coder:free')).toBe('qwen3-coder');
     expect(normalize('google/gemini-2.5-pro:online')).toBe('gemini-2.5-pro');
+    expect(normalize('qwen/qwen3-coder:exacto')).toBe('qwen3-coder');
     expect(normalize('qwen2.5-coder:32b')).toBe('qwen2.5-coder');
     expect(normalize('llama3.1:8b-instruct-q4_k_m')).toBe('llama3.1');
     expect(normalize('qwen2.5-coder:latest')).toBe('qwen2.5-coder');
@@ -116,6 +154,11 @@ describe('normalize', () => {
     expect(normalize('model-v1.1')).toBe('model');
   });
 
+  it('should keep the DeepSeek V4 generation suffix the limit table keys on', () => {
+    expect(normalize('deepseek-v4')).toBe('deepseek-v4');
+    expect(normalize('deepseek-v4.1')).toBe('deepseek-v4.1');
+  });
+
   it('should remove suffix version numbers w/o "v" prefix only if they are preceded by another dash', () => {
     expect(normalize('model-test-1.1')).toBe('model-test');
     expect(normalize('gpt-4.1')).toBe('gpt-4.1');
@@ -128,6 +171,12 @@ describe('tokenLimit', () => {
   });
 
   describe('Google Gemini', () => {
+    it('should return 1M for Gemini 4.x and its aliases', () => {
+      expect(tokenLimit('gemini-4-neon')).toBe(1000000);
+      expect(tokenLimit('gemini-4-pro-preview-20261121')).toBe(1000000);
+      expect(tokenLimit('vertex_ai/gemini-4-flash')).toBe(1000000);
+    });
+
     it('should return 1M for Gemini 3.x (latest)', () => {
       expect(tokenLimit('gemini-3-pro-preview')).toBe(1000000);
       expect(tokenLimit('gemini-3-flash-preview')).toBe(1000000);
@@ -232,9 +281,42 @@ describe('tokenLimit', () => {
       expect(tokenLimit('qwen3-coder-next')).toBe(262144);
     });
 
+    it('should return 1M for the qwen4 generation', () => {
+      expect(tokenLimit('qwen4')).toBe(1000000);
+      expect(tokenLimit('qwen4-max')).toBe(1000000);
+      expect(tokenLimit('qwen4-plus')).toBe(1000000);
+      expect(tokenLimit('qwen4-coder-plus')).toBe(1000000);
+      // A later minor must not need another code change.
+      expect(tokenLimit('qwen4.5-max')).toBe(1000000);
+      expect(tokenLimit('qwen4-max-2026-10-01')).toBe(1000000);
+      expect(tokenLimit('openai/qwen4-max')).toBe(1000000);
+    });
+
+    it('should let a qwen4 catalog entry outrank the family row', () => {
+      expect(tokenLimit('qwen4-catalog-override')).toBe(400000);
+    });
+
     it('should return 1M for studio latest models', () => {
       expect(tokenLimit('qwen-plus-latest')).toBe(1000000);
       expect(tokenLimit('qwen-flash-latest')).toBe(1000000);
+    });
+
+    it('should return 1M for the invite-only latest series aliases', () => {
+      expect(tokenLimit('qwen-latest-series-invite-202610-m4')).toBe(1000000);
+      // A later invite code must not need another code change.
+      expect(tokenLimit('qwen-latest-series-invite-202611-m5')).toBe(1000000);
+      // The beta-series spelling, whose trailing -v28 normalize() strips as a
+      // version rather than a date.
+      expect(tokenLimit('qwen-latest-series-invite-beta-v28')).toBe(1000000);
+      // Without the trailing code, normalize() strips the date instead.
+      expect(tokenLimit('qwen-latest-series-invite-202610')).toBe(1000000);
+      expect(tokenLimit('openai/qwen-latest-series-invite-202610-m4')).toBe(
+        1000000,
+      );
+    });
+
+    it('should not claim ids that only share the series prefix letters', () => {
+      expect(tokenLimit('qwen-latest-seriesfoo')).toBe(262144);
     });
 
     it('should return 256K for Qwen fallback', () => {
@@ -243,12 +325,79 @@ describe('tokenLimit', () => {
       expect(tokenLimit('qwen2.5')).toBe(262144);
       expect(tokenLimit('qwen-vl-max-latest')).toBe(262144);
     });
+
+    it('should gate commercial 1M Qwen rules on DashScope / Qwen endpoints', () => {
+      const localBaseUrl = 'http://127.0.0.1:8080/v1';
+      const customBaseUrl = 'https://llm.example.com/v1';
+      const dashscopeBaseUrl =
+        'https://dashscope.aliyuncs.com/compatible-mode/v1';
+      const subscriptionBaseUrl = 'https://api.qwen.ai/compatible-mode/v1';
+
+      // Local / custom OpenAI-compatible endpoints must not inherit commercial
+      // 1M windows for Qwen3.x/4.x ids absent from models.dev (#13415).
+      expect(
+        tokenLimit('Qwen/Qwen3.6-35B-A3B-Q4_K_M', 'input', {
+          baseUrl: localBaseUrl,
+        }),
+      ).toBe(262144);
+      expect(
+        tokenLimit('Qwen/Qwen3.5-9B', 'input', { baseUrl: localBaseUrl }),
+      ).toBe(262144);
+      expect(
+        tokenLimit('qwen3-coder-plus', 'input', { baseUrl: localBaseUrl }),
+      ).toBe(262144);
+      expect(
+        tokenLimit('qwen3.7-plus', 'input', { baseUrl: customBaseUrl }),
+      ).toBe(262144);
+      // A catalogued window below the family fallback must survive gating;
+      // only one above it is capped, so the boundary is 256K and not 1M.
+      expect(
+        tokenLimit('qwen3.5-omni-flash', 'input', { baseUrl: customBaseUrl }),
+      ).toBe(196608);
+      expect(
+        tokenLimit('qwen3.7-flash', 'input', { baseUrl: customBaseUrl }),
+      ).toBe(262144);
+      expect(
+        tokenLimit('Qwen/Qwen4-35B-A3B', 'input', { baseUrl: localBaseUrl }),
+      ).toBe(262144);
+      expect(
+        tokenLimit('coder-model', 'input', { baseUrl: localBaseUrl }),
+      ).toBe(DEFAULT_TOKEN_LIMIT);
+
+      // DashScope / Qwen commercial endpoints and the QWEN_OAUTH sentinel keep
+      // the 1M commercial rules.
+      expect(
+        tokenLimit('qwen3-coder-plus', 'input', { baseUrl: dashscopeBaseUrl }),
+      ).toBe(1000000);
+      expect(
+        tokenLimit('qwen3.7-plus', 'input', { baseUrl: dashscopeBaseUrl }),
+      ).toBe(1000000);
+      expect(
+        tokenLimit('qwen4-max', 'input', { baseUrl: subscriptionBaseUrl }),
+      ).toBe(1000000);
+      expect(
+        tokenLimit('coder-model', 'input', { baseUrl: dashscopeBaseUrl }),
+      ).toBe(1000000);
+      expect(
+        tokenLimit('coder-model', 'input', {
+          baseUrl: 'DYNAMIC_QWEN_OAUTH_BASE_URL',
+        }),
+      ).toBe(1000000);
+    });
   });
 
   describe('DeepSeek', () => {
     it('should return 1M for DeepSeek V4 models', () => {
+      expect(tokenLimit('deepseek-v4')).toBe(1000000);
       expect(tokenLimit('deepseek-v4-flash')).toBe(1000000);
       expect(tokenLimit('deepseek-v4-pro')).toBe(1000000);
+    });
+
+    it('should return 1M/384K for the official API deepseek-flash name', () => {
+      // api.deepseek.com serves V4 flash as `deepseek-flash`; the DashScope
+      // spelling `deepseek-v4.1-flash` is rejected by the official endpoint.
+      expect(tokenLimit('deepseek-flash')).toBe(1000000);
+      expect(tokenLimit('deepseek-flash', 'output')).toBe(384000);
     });
 
     it('should return 128K for DeepSeek models', () => {
@@ -297,6 +446,14 @@ describe('tokenLimit', () => {
       expect(tokenLimit('MiniMax-M3')).toBe(1000000);
     });
 
+    it('should return 1M for MiniMax-M4', () => {
+      expect(tokenLimit('MiniMax-M4')).toBe(1000000);
+    });
+
+    it('should return 131072 output for MiniMax-M4', () => {
+      expect(tokenLimit('MiniMax-M4', 'output')).toBe(131072);
+    });
+
     it('should return 196608 for MiniMax-M2.5 (latest)', () => {
       expect(tokenLimit('MiniMax-M2.5')).toBe(196608);
     });
@@ -311,6 +468,22 @@ describe('tokenLimit', () => {
       expect(tokenLimit('kimi-k2.5')).toBe(262144);
       expect(tokenLimit('kimi-k2-0905')).toBe(262144);
       expect(tokenLimit('kimi-k2-turbo')).toBe(262144);
+    });
+
+    it('should return 1M for the K3 generation, prefixed or bare', () => {
+      expect(tokenLimit('kimi-k3')).toBe(1000000);
+      expect(tokenLimit('kimi-k3.1-pro')).toBe(1000000);
+      expect(tokenLimit('kimi-k3.1-pro-highspeed')).toBe(1000000);
+      expect(tokenLimit('k3.1-pro')).toBe(1000000);
+      expect(tokenLimit('k3.1-pro-highspeed')).toBe(1000000);
+      expect(tokenLimit('k3.1-pro-high-speed')).toBe(1000000);
+      expect(tokenLimit('moonshot/k3.1-pro')).toBe(1000000);
+    });
+
+    it('should keep the K3 256K variant out of the 1M rule', () => {
+      expect(tokenLimit('k3-256k')).toBe(262144);
+      expect(tokenLimit('kimi-k3-256k')).toBe(262144);
+      expect(tokenLimit('moonshot/k3-256k')).toBe(262144);
     });
   });
 
@@ -347,6 +520,8 @@ describe('variant-tagged model ids', () => {
       ['openai/gpt-5:free', 'openai/gpt-5'],
       ['qwen2.5-coder:32b', 'qwen2.5-coder'],
       ['qwen3-coder-plus:nitro', 'qwen3-coder-plus'],
+      ['qwen/qwen3-coder:exacto', 'qwen/qwen3-coder'],
+      ['moonshotai/kimi-k2-0905:exacto', 'moonshotai/kimi-k2-0905'],
     ] as Array<[string, string]>) {
       expect(tokenLimit(tagged)).toBe(tokenLimit(bare));
       expect(tokenLimit(tagged, 'output')).toBe(tokenLimit(bare, 'output'));
@@ -360,6 +535,7 @@ describe('variant-tagged model ids', () => {
     expect(tokenLimit('google/gemini-2.5-pro:online')).toBe(1_000_000);
     expect(tokenLimit('openai/gpt-5:free')).toBe(272_000);
     expect(tokenLimit('qwen2.5-coder:32b')).toBe(262_144);
+    expect(tokenLimit('qwen/qwen3-coder:exacto')).toBe(262_144);
   });
 
   it('still keeps the right half of a prefixed id', () => {
@@ -392,9 +568,54 @@ describe('tokenLimit with output type', () => {
       expect(tokenLimit('gpt-5-mini', 'output')).toBe(131072);
     });
 
+    it('should return 64K output for Gemini 4.x and its aliases', () => {
+      expect(tokenLimit('gemini-4-neon', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-4-pro-preview-20261121', 'output')).toBe(65536);
+      expect(tokenLimit('vertex_ai/gemini-4-flash', 'output')).toBe(65536);
+      expect(hasExplicitOutputLimit('gemini-4-neon')).toBe(true);
+    });
+
     it('should return correct output limits for Gemini 3.x', () => {
       expect(tokenLimit('gemini-3-pro-preview', 'output')).toBe(65536);
       expect(tokenLimit('gemini-3-flash-preview', 'output')).toBe(65536);
+    });
+
+    it('should return 64K output for Gemini 2.5', () => {
+      expect(tokenLimit('gemini-2.5-pro', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-2.5-flash', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-2.5-flash-lite', 'output')).toBe(65536);
+      expect(tokenLimit('models/gemini-2.5-pro', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-2-5-pro', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-2.5-flash-lite-preview-06-17', 'output')).toBe(
+        65536,
+      );
+      expect(tokenLimit('gemini-flash-latest', 'output')).toBe(65536);
+      expect(tokenLimit('gemini-flash-lite-latest', 'output')).toBe(65536);
+      expect(defaultOutputCeiling('gemini-2.5-pro')).toBe(64000);
+    });
+
+    it('should keep the non-text Gemini 2.5 variants on the 8K fallback', () => {
+      expect(tokenLimit('gemini-2.5-flash-image', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-2.5-flash-image-preview', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-2.5-flash-preview-tts', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-2.5-pro-preview-tts', 'output')).toBe(8192);
+      expect(
+        tokenLimit('gemini-2.5-flash-native-audio-preview-09-2025', 'output'),
+      ).toBe(8192);
+      expect(tokenLimit('gemini-2.5-flash-live-preview', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-2.5-flash-lite-tts', 'output')).toBe(8192);
+      expect(
+        tokenLimit(
+          'gemini-2.5-flash-exp-native-audio-thinking-dialog',
+          'output',
+        ),
+      ).toBe(8192);
+    });
+
+    it('should keep Gemini 2.5 Computer Use at its 64,000 output limit', () => {
+      expect(
+        tokenLimit('gemini-2.5-computer-use-preview-10-2025', 'output'),
+      ).toBe(64000);
     });
 
     it('should return correct output limits for Claude Opus 4.6 through 4.8', () => {
@@ -436,7 +657,8 @@ describe('tokenLimit with output type', () => {
     });
 
     it('should return fallback output limits for legacy Gemini', () => {
-      expect(tokenLimit('gemini-2.5-pro', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-2.0-flash', 'output')).toBe(8192);
+      expect(tokenLimit('gemini-1.5-pro', 'output')).toBe(8192);
     });
 
     it('should return fallback output limits for legacy Claude', () => {
@@ -454,10 +676,33 @@ describe('tokenLimit with output type', () => {
       expect(tokenLimit('qwen3-max', 'output')).toBe(32768);
       expect(tokenLimit('qwen3-max-2026-01-23', 'output')).toBe(32768);
     });
+
+    it('should size qwen4-max output for thinking + answer (262,144)', () => {
+      expect(tokenLimit('qwen4-max', 'output')).toBe(262144);
+      expect(tokenLimit('qwen4-max-2026-10-01', 'output')).toBe(262144);
+      expect(hasExplicitOutputLimit('qwen4-max')).toBe(true);
+    });
+
+    it('keeps other qwen4 routes on the shipped output fallback', () => {
+      // The combined thinking+answer cap is a qwen4-max contract, not a
+      // whole-generation one; other qwen4* ids keep the 32K Qwen fallback.
+      expect(tokenLimit('qwen4-plus', 'output')).toBe(32768);
+      expect(tokenLimit('qwen4.5-max', 'output')).toBe(32768);
+    });
+
+    it('should exempt qwen4-max from the flat auto output ceiling', () => {
+      // max_tokens caps CoT + answer together, so the 64K auto ceiling would
+      // be consumed by thinking alone.
+      expect(defaultOutputCeiling('qwen4-max')).toBe(262144);
+      // qwen3.8-max keeps the flat auto ceiling (its max_tokens excludes CoT).
+      expect(defaultOutputCeiling('qwen3.8-max')).toBe(64000);
+      expect(defaultOutputCeiling('qwen4-plus')).toBe(32768);
+    });
   });
 
   describe('other output limits', () => {
     it('should return correct output limits for DeepSeek', () => {
+      expect(tokenLimit('deepseek-v4', 'output')).toBe(384000);
       expect(tokenLimit('deepseek-v4-flash', 'output')).toBe(384000);
       expect(tokenLimit('deepseek-v4-pro', 'output')).toBe(384000);
       expect(tokenLimit('deepseek-reasoner', 'output')).toBe(65536);
@@ -534,15 +779,65 @@ describe('clampOutputTokensToWindow', () => {
     expect(clamped).toBe(window - prompt - outputClampMargin(window));
   });
 
-  it('floors at MIN_CLAMPED_OUTPUT_TOKENS when no room is left', () => {
-    // Prompt at/above the window: never send max_tokens ≤ 0; compaction /
-    // hard-rescue owns this regime.
-    expect(clampOutputTokensToWindow(32_000, 40_000, 39_000)).toBe(
+  it('floors at MIN_CLAMPED_OUTPUT_TOKENS when the window can hold it', () => {
+    // 40K window, 30K prompt: room = 40K − 30K − 10K = 0, so the floor binds —
+    // and 30K + 4K still fits, which is the only case where it may.
+    expect(clampOutputTokensToWindow(32_000, 40_000, 30_000)).toBe(
       MIN_CLAMPED_OUTPUT_TOKENS,
     );
-    expect(clampOutputTokensToWindow(32_000, 40_000, 60_000)).toBe(
-      MIN_CLAMPED_OUTPUT_TOKENS,
-    );
+  });
+
+  it('caps the floor by the room the window has left (issue #13252)', () => {
+    // 8192 window, 5000 prompt: the 10K margin floor pushes room to −6808, so
+    // an uncapped 4K floor returned 4000 and 5000 + 4000 = 9000 > 8192 — the
+    // exact invariant this function promises. Capping the floor by
+    // `window − prompt` keeps the request inside the window. 3192 is also what
+    // the side-query path already asserts for this same input (#13244, 'keeps
+    // prompt + max_tokens inside a window smaller than the output floor').
+    expect(clampOutputTokensToWindow(32_000, 8_192, 5_000)).toBe(3_192);
+    expect(
+      5_000 + clampOutputTokensToWindow(32_000, 8_192, 5_000),
+    ).toBeLessThanOrEqual(8_192);
+  });
+
+  it('keeps prompt + max_tokens within the window across small windows', () => {
+    // Below ≈26.7K the 10K margin floor plus the 4K output floor exceed the
+    // window, so this is the whole reachable region — including the un-gated
+    // (4192, 6963] band on an 8192 window that #13252 reports.
+    for (const window of [8_192, 16_384, 26_000, 32_768]) {
+      for (let prompt = 1; prompt < window; prompt += 997) {
+        const maxTokens = clampOutputTokensToWindow(64_000, window, prompt);
+        expect(prompt + maxTokens).toBeLessThanOrEqual(window);
+        expect(maxTokens).toBeGreaterThanOrEqual(1);
+      }
+    }
+  });
+
+  it('is unchanged wherever room already reaches the floor', () => {
+    // Regression guard: capping the floor must not move a single window that
+    // had room for it. Each expectation is the pre-cap formula.
+    const cases: Array<[ceiling: number, window: number, prompt: number]> = [
+      [32_000, 200_000, 50_000],
+      [32_000, 200_000, 170_000],
+      [64_000, 131_072, 71_349],
+      [64_000, 1_000_000, 500_000],
+      [8_000, 40_000, 10_000],
+    ];
+    for (const [ceiling, window, prompt] of cases) {
+      const room = window - prompt - outputClampMargin(window);
+      expect(room).toBeGreaterThanOrEqual(MIN_CLAMPED_OUTPUT_TOKENS);
+      expect(clampOutputTokensToWindow(ceiling, window, prompt)).toBe(
+        Math.min(ceiling, room),
+      );
+    }
+  });
+
+  it('never sends max_tokens below 1 when the prompt fills the window', () => {
+    // Prompt at/above the window: no valid max_tokens exists, so return the
+    // smallest provider-valid value instead of ≤ 0 — compaction / hard-rescue
+    // owns this regime. Same shape as computeCompactionOutputBudget.
+    expect(clampOutputTokensToWindow(32_000, 40_000, 39_000)).toBe(1_000);
+    expect(clampOutputTokensToWindow(32_000, 40_000, 60_000)).toBe(1);
   });
 
   it('scales the margin at 5% for huge windows', () => {
@@ -562,8 +857,12 @@ describe('clampOutputTokensToWindow', () => {
     // QWEN_CODE_MAX_OUTPUT_TOKENS=2000 on a capacity-constrained backend:
     // the floor applies to the ROOM, not to the user's explicit ceiling.
     expect(clampOutputTokensToWindow(2_000, 200_000, 50_000)).toBe(2_000);
-    // Even with no room left, a tiny explicit ceiling is preserved.
-    expect(clampOutputTokensToWindow(2_000, 40_000, 39_000)).toBe(2_000);
+    // Even with no room left, a ceiling below the (capped) floor is preserved:
+    // 40_000 − 39_000 leaves 1_000, and 500 < 1_000 still wins.
+    expect(clampOutputTokensToWindow(500, 40_000, 39_000)).toBe(500);
+    // The ceiling remains an upper bound on a tight window, and a larger one
+    // does not lift the result past the capped floor.
+    expect(clampOutputTokensToWindow(32_000, 40_000, 39_000)).toBe(1_000);
   });
 
   it('keeps OUTPUT_TOKEN_CEILING aligned with the escalation target', () => {
@@ -626,5 +925,79 @@ describe('reconcileMaxTokens', () => {
     expect(reconcileMaxTokens(8_000, undefined)).toBeUndefined();
     expect(reconcileMaxTokens(undefined, 8_000)).toBeUndefined();
     expect(reconcileMaxTokens(null, null)).toBeUndefined();
+  });
+});
+
+describe('quantized builds', () => {
+  it('resolve to the same limits as their base model', () => {
+    for (const [quantized, base] of [
+      ['Qwen/Qwen2.5-72B-Instruct-AWQ', 'Qwen/Qwen2.5-72B-Instruct'],
+      ['Qwen/Qwen2.5-72B-Instruct-GPTQ-Int4', 'Qwen/Qwen2.5-72B-Instruct'],
+      [
+        'Qwen/Qwen2.5-Coder-32B-Instruct-AWQ',
+        'Qwen/Qwen2.5-Coder-32B-Instruct',
+      ],
+      ['zai-org/GLM-4.5-Air-FP8', 'zai-org/GLM-4.5-Air'],
+    ] as Array<[string, string]>) {
+      expect(normalize(quantized)).toBe(normalize(base));
+      expect(tokenLimit(quantized)).toBe(tokenLimit(base));
+      expect(tokenLimit(quantized, 'output')).toBe(tokenLimit(base, 'output'));
+    }
+  });
+
+  it('strips every GPTQ spelling but only at the end of the id', () => {
+    expect(normalize('Qwen/Qwen2.5-72B-Instruct-GPTQ-Int8')).toBe(
+      'qwen2.5-72b-instruct',
+    );
+    expect(normalize('Qwen/Qwen2.5-72B-Instruct-GPTQ')).toBe(
+      'qwen2.5-72b-instruct',
+    );
+    expect(normalize('my-awq-model')).toBe('my-awq-model');
+  });
+});
+
+describe('models.dev catalog', () => {
+  it('takes limits from the catalog before the regex tables', () => {
+    expect(tokenLimit('catalog-model', 'input')).toBe(123_456);
+    expect(tokenLimit('catalog-model', 'output')).toBe(7_890);
+    expect(knownTokenLimit('catalog-model', 'output')).toBe(7_890);
+    expect(hasExplicitOutputLimit('catalog-model')).toBe(false);
+  });
+
+  it('falls back per field when the catalog entry is partial', () => {
+    expect(tokenLimit('qwen-catalog-context-only', 'input')).toBe(50_000);
+    expect(tokenLimit('qwen-catalog-context-only', 'output')).toBe(32_768);
+    expect(hasExplicitOutputLimit('qwen-catalog-context-only')).toBe(true);
+  });
+
+  it('lets a curated row on the other spelling outrank the catalog output', () => {
+    // OUTPUT_PATTERNS is written against one spelling of a version while the
+    // catalog commits both, so the spelling no row names fell through to
+    // models.dev's unadjusted `output` (131,072) and outranked the 16,384
+    // `/^glm-4\.7/` pins its twin to. `hasExplicitOutputLimit` reads the same
+    // rule, or a limit this curated would not clamp an explicit max_tokens.
+    expect(tokenLimit('glm-4-7', 'output')).toBe(16_384);
+    expect(defaultOutputCeiling('glm-4-7')).toBe(16_384);
+    expect(hasExplicitOutputLimit('glm-4-7')).toBe(true);
+    // The twin is a fallback, not an override: `qwen3-8-max` keeps the 32,768
+    // `/^qwen/` family row even though `qwen3.8-max` matches the more specific
+    // `/^qwen3\.\d/` row at 65,536. That two-spelling gap predates the alias
+    // pass (`/^qwen3\.\d/` has always been written dot-only) and closing it is
+    // a curated-row decision, not something the fallback should settle.
+    expect(tokenLimit('qwen3-8-max', 'output')).toBe(32_768);
+  });
+
+  it('ignores catalog windows too small for the agent loop', () => {
+    expect(tokenLimit('qwen-catalog-tiny', 'input')).toBe(262_144);
+  });
+
+  it('looks the catalog up by normalized id', () => {
+    expect(tokenLimit('provider/Catalog-Model:free', 'input')).toBe(123_456);
+  });
+
+  it('keeps the regex tables and defaults for models the catalog lacks', () => {
+    expect(tokenLimit('gpt-5', 'input')).toBe(272_000);
+    expect(tokenLimit('unknown-model', 'input')).toBe(DEFAULT_TOKEN_LIMIT);
+    expect(hasExplicitOutputLimit('unknown-model')).toBe(false);
   });
 });

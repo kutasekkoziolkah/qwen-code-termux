@@ -1,6 +1,6 @@
 ---
 name: batch
-description: Execute batch operations on multiple files in parallel. Automatically discovers files, splits into chunks, and processes with parallel worker agents. Use `/batch` followed by operation and file pattern.
+description: Process files in parallel. For many independent single-turn new-file transforms that can wait hours, suggest user-only /batch-api at half price.
 argument-hint: '<operation> <file-pattern>'
 allowedTools:
   - task
@@ -52,6 +52,7 @@ Apply these common exclusions automatically:
 - `**/test/**`, `**/tests/**`
 - `**/package-lock.json`
 - `**/yarn.lock`
+- `**/pnpm-lock.yaml`
 - `**/*.min.js`
 - Binary files (images, fonts, etc.)
 - Files larger than 500KB (check size if needed)

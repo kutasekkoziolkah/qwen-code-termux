@@ -29,7 +29,7 @@ import {
   resolveOutputLanguageOrPreserveAuto,
   writeOutputLanguageAndRegisterPath,
 } from '../../i18n/languageUtils.js';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 const debugLogger = createDebugLogger('LANGUAGE_COMMAND');
 
@@ -233,7 +233,7 @@ async function setOutputLanguage(
     if (config) {
       try {
         await config.refreshHierarchicalMemory();
-        await config.getGeminiClient().refreshSystemInstruction();
+        await config.getLlmClient().refreshSystemInstruction();
       } catch (error) {
         debugLogger.warn(
           'Failed to apply output language to running session:',

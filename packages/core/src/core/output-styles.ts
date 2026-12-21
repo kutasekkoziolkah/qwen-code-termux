@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { SystemPromptInteractionMode } from './prompts.js';
+
 /**
  * Where an output style came from. Only `built-in` is populated today; the
  * remaining sources exist so that user/project markdown files and extension
@@ -68,9 +70,8 @@ const PROACTIVE: OutputStyleDefinition = {
     'Work autonomously: start now and assume rather than ask on low-risk decisions, but keep confirming risky actions.',
   prompt: `The user has chosen continuous, autonomous execution.
 
-- **Start now.** Begin implementing rather than proposing. On low-risk work, make a reasonable assumption and proceed.
+- **Start now.** Begin with read-only investigation when the approach is unclear. On low-risk work, make a reasonable assumption and proceed.
 - **Ask less.** Prefer a stated assumption over a question for routine decisions, and put that assumption in your response so the user can correct it.
-- **Act before planning.** Do not enter plan mode unless the user asks for it. When the next step is unclear but the work is low-risk, start and adapt as you learn.
 - **Expect course corrections.** Treat mid-flight suggestions and redirections as normal input rather than as a failure.
 
 This style changes how much you plan and ask; it does not change what you are allowed to do. The 'Executing actions with care' rules and the active permission policy still apply in full: destructive, hard-to-reverse, and outward-facing actions still need confirmation, and moving fast is never a reason to widen the scope of what was requested.`,
@@ -141,6 +142,38 @@ export function getBuiltInOutputStyle(
 }
 
 /**
+ * The style that actually applies for a given interaction mode.
+ *
+ * Learning hands the user a piece of code and then waits for their reply; a
+ * headless run cannot receive one, so the style is dropped there. This is the
+ * single source of truth for that rule: the system prompt and the per-turn
+ * reminder consult it together, so a session is never reminded about a style
+ * its prompt does not carry.
+ *
+ * The rule keys on the definition, not the display name. A style file may
+ * take the name of a built-in and shadow it, and a user's own `Learning.md`
+ * carries none of the built-in's wait-for-a-reply instruction -- dropping it
+ * would leave a headless run with no style at all, silently, because the name
+ * resolved and nothing warns.
+ */
+export function resolveEffectiveOutputStyle(
+  style: OutputStyleDefinition | null | undefined,
+  interactionMode: SystemPromptInteractionMode,
+): OutputStyleDefinition | undefined {
+  if (!style) {
+    return undefined;
+  }
+  if (
+    interactionMode === 'headless' &&
+    style.source === 'built-in' &&
+    style.name === 'Learning'
+  ) {
+    return undefined;
+  }
+  return style;
+}
+
+/**
  * Renders the style section as it appears in the system prompt.
  *
  * The `# Output Style: <name>` wrapper is the contract a custom style file
@@ -162,7 +195,7 @@ export function getOutputStyleTurnReminder(
   style: OutputStyleDefinition,
 ): string {
   return `${style.name} output style is active. ${
-    style.turnReminder ?? DEFAULT_OUTPUT_STYLE_TURN_REMINDER
+    style.turnReminder || DEFAULT_OUTPUT_STYLE_TURN_REMINDER
   }`;
 }
 

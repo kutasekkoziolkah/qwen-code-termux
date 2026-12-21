@@ -48,10 +48,10 @@ check_file scripts/postinstall.cjs
 check_file scripts/prepare-termux.cjs
 
 check_node 'root package is fork package with -termux version' \
-  "const p=require('./package.json'); process.exit(p.name==='@mmmbuto/qwen-code-termux' && /-termux$/.test(p.version) ? 0 : 1)"
+  "const p=require('./package.json'); process.exit(p.name==='@kutasekkoziolkah/qwen-code-termux' && /-termux$/.test(p.version) ? 0 : 1)"
 
-check_node 'sandbox image points to fork tag' \
-  "const p=require('./package.json'); process.exit(p.config?.sandboxImageUri===\`ghcr.io/mmmbuto/qwen-code-termux:\${p.version}\` ? 0 : 1)"
+check_node 'sandbox image points to upstream baseline' \
+  "const p=require('./package.json'); process.exit(p.config?.sandboxImageUri==='ghcr.io/qwenlm/qwen-code:0.30.9' ? 0 : 1)"
 
 check_grep '@mmmbuto/node-pty-android-arm64' packages/core/src/utils/getPty.ts \
   'Android ARM64 PTY fallback'
@@ -65,11 +65,11 @@ check_grep '../tools/tts-notification.js' packages/core/src/config/config.ts \
   'tts_notification tool lazy registered'
 check_grep 'DEP0169' packages/cli/index.ts \
   'DEP0169 url.parse deprecation suppression'
-check_grep '@mmmbuto/qwen-code-termux@latest' packages/cli/src/utils/installationInfo.ts \
+check_grep '@kutasekkoziolkah/qwen-code-termux@latest' packages/cli/src/utils/installationInfo.ts \
   'update command points to fork package'
-check_grep "const PACKAGE_NAME = '@mmmbuto/qwen-code-termux'" packages/cli/src/utils/managed-npm-update.ts \
+check_grep "const PACKAGE_NAME = '@kutasekkoziolkah/qwen-code-termux'" packages/cli/src/utils/managed-npm-update.ts \
   'managed npm updater installs fork package'
-check_grep "managedNpmPackageName = '@mmmbuto/qwen-code-termux'" scripts/cli-entry.js \
+check_grep "managedNpmPackageName = '@kutasekkoziolkah/qwen-code-termux'" scripts/cli-entry.js \
   'managed npm launcher loads fork package'
 check_grep 'scripts/postinstall.cjs' scripts/prepare-package.js \
   'publish package copies postinstall'

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { SessionScannerUnavailableReason } from '@qwen-code/qwen-code-core/services/session-scanner.js';
+import { MAX_REGISTERED_WORKSPACES } from './workspace-inputs.js';
 import type { ServeProtocolVersions } from './capabilities.js';
 import type { AcpHttpHandle, AcpHttpSnapshot } from './acp-http/index.js';
 import {
@@ -20,6 +22,7 @@ import type {
   DaemonLogIssue,
   DaemonLogMode,
 } from './daemon-logger.js';
+import type { BridgeChannelQuarantineSnapshot } from '@qwen-code/acp-bridge/bridgeTypes';
 import type {
   AcpSessionBridge,
   BridgeDaemonStatusSnapshot,
@@ -36,32 +39,81 @@ import type {
 } from '@qwen-code/acp-bridge/childHeapPolicy';
 import {
   computeDaemonMemoryPressure,
+  computeDaemonTreeMemoryPressure,
   type DaemonMemoryPressure,
+  type DaemonTreeMemoryPressure,
 } from './daemon-memory-pressure.js';
+import type { DaemonCleanupSnapshot } from './daemon-cleanup.js';
 import { isLoopbackBind } from './loopback-binds.js';
 import type { RateLimiterInstance, RateLimitTier } from './rate-limit.js';
 import type { ServeOptions } from './types.js';
 import type { ChannelWorkerSnapshot } from './channel-worker-supervisor.js';
+import type { ChannelRestoreFailure } from './channel-restore-failures.js';
+import {
+  MAX_CHANNEL_STARTUP_FAILURES,
+  MAX_CHANNEL_STARTUP_FAILURE_CHANNEL_LENGTH,
+} from './channel-worker-startup-ipc.js';
 import type { ChannelWorkerGroupSnapshot } from './channel-worker-group.js';
-import type { DaemonMetricsBucket } from './daemon-metrics-ring.js';
+import {
+  dedupeManagedRuntimesByBridge,
+  type DaemonMetricsBucket,
+  type DaemonSlowRouteSummary,
+  type DaemonTurnTimingSummary,
+} from './daemon-metrics-ring.js';
 import type {
   DaemonWorkspaceService,
   WorkspaceRequestContext,
 } from './workspace-service/index.js';
 import type { TotalSessionAdmissionSnapshot } from './total-session-admission.js';
-import type { WorkspaceRegistry } from './workspace-registry.js';
+import type { LoadAdmissionSnapshot } from './load-admission.js';
+import {
+  buildDiskSpaceIssue,
+  type DiskSpaceSnapshot,
+} from './disk-space-monitor.js';
+import {
+  applyHostMemoryToIssues,
+  type HostMemorySnapshot,
+} from './host-memory-monitor.js';
+import {
+  buildHostResourceIssues,
+  type HostResourceLimitsSnapshot,
+} from './host-resource-limits.js';
+import type {
+  WorkspaceRegistry,
+  WorkspaceRuntime,
+} from './workspace-registry.js';
 import { isInternalWorkspaceRuntime } from './workspace-runtime-visibility.js';
+import type { ListenerKind } from './local-control/listener-identity.js';
+import type { StreamOccupancySnapshot } from './sse-occupancy.js';
+import {
+  buildBootstrapDaemonStatusHealthResponse,
+  buildDaemonStatusHealthResponse,
+  parseDaemonStatusMetricsSince,
+  type DaemonStatusHealthResponse,
+  type ParseDaemonStatusMetricsSinceResult,
+} from './daemon-status-health.js';
+
+export {
+  buildBootstrapDaemonStatusHealthResponse,
+  parseDaemonStatusMetricsSince,
+  type DaemonStatusHealthResponse,
+  type ParseDaemonStatusMetricsSinceResult,
+};
 
 // Re-export so downstream consumers (server.ts, routes, the SDK type mirror)
 // import the bucket shape from the status module alongside the rest of the
 // response contract, matching how DaemonPerfSnapshot is sourced.
-export type { DaemonMetricsBucket };
+export type {
+  DaemonMetricsBucket,
+  DaemonSlowRouteSummary,
+  DaemonTurnTimingSummary,
+};
 
 const DEFAULT_LISTENER_MAX_CONNECTIONS = 256;
 const SECTION_TIMEOUT_MS = 1_000;
 const CAPACITY_WARNING_RATIO = 0.8;
 
-export type DaemonStatusDetail = 'summary' | 'full';
+export type DaemonStatusDetail = 'health' | 'summary' | 'full';
 export type DaemonStatusLevel = 'ok' | 'warning' | 'error';
 type SectionStatus = DaemonStatusLevel | 'unavailable';
 type IssueSeverity = 'warning' | 'error';
@@ -95,6 +147,7 @@ export interface DaemonStatusIssue {
     | 'connection_capacity_high'
     | 'pending_permissions'
     | 'acp_channel_down'
+    | 'acp_channel_quarantined'
     | 'preflight_error'
     | 'mcp_budget_warning'
     | 'mcp_budget_exhausted'
@@ -102,10 +155,24 @@ export interface DaemonStatusIssue {
     | 'workspace_status_unavailable'
     | 'channel_worker_exited'
     | 'channel_worker_partial_connect'
+    | 'channel_restore_failed'
     | 'daemon_runtime_starting'
     | 'daemon_runtime_failed'
     | 'daemon_log_degraded'
-    | 'daemon_memory_pressure';
+    | 'daemon_memory_pressure'
+    | 'daemon_host_memory_high'
+    | 'daemon_host_memory_critical'
+    | 'daemon_disk_low'
+    | 'daemon_disk_critical'
+    | 'daemon_fd_high'
+    | 'daemon_fd_critical'
+    | 'daemon_inotify_high'
+    | 'daemon_inotify_critical'
+    | 'daemon_process_tree_memory_high'
+    | 'daemon_process_tree_memory_critical'
+    | 'daemon_acp_rpc_timeouts_high'
+    | 'system_overloaded'
+    | 'native_scanner_unavailable';
   severity: IssueSeverity;
   message: string;
   section?: string;
@@ -116,30 +183,151 @@ export interface ParseDaemonStatusDetailResult {
   detail?: DaemonStatusDetail;
 }
 
+export interface ParseDaemonStatusIncludeMetricsResult {
+  ok: boolean;
+  includeMetrics?: boolean;
+}
+
+export type ParseDaemonStatusQueryResult =
+  | {
+      ok: true;
+      detail: DaemonStatusDetail;
+      includeMetrics: boolean;
+      metricsSince?: number;
+      workspace?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+      code:
+        | 'invalid_detail'
+        | 'invalid_metrics'
+        | 'invalid_metrics_since'
+        | 'invalid_workspace'
+        | 'workspace_requires_full_detail';
+    };
+
 export interface BuildDaemonStatusOptions {
   opts: ServeOptions;
   boundWorkspace: string;
   bridge: AcpSessionBridge;
   workspaceRegistry?: WorkspaceRegistry;
   workspace: DaemonWorkspaceService;
+  /**
+   * Active, trusted workspace runtime selected by `?detail=full&workspace=`.
+   * When absent, every full workspace diagnostic reads the primary runtime.
+   */
+  workspaceTarget?: WorkspaceRuntime;
   daemonLog?: DaemonLogger;
   qwenCodeVersion?: string;
   acpHandle?: AcpHttpHandle;
   rateLimiter?: RateLimiterInstance;
   getRestSseActive: () => number;
+  getStreamOccupancy: () => StreamOccupancySnapshot;
   features: readonly string[];
   protocolVersions: ServeProtocolVersions;
   supportedDeviceFlowProviders: readonly string[];
   deviceFlowRegistry: DeviceFlowRegistry;
   sessionShellCommandEnabled: boolean;
+  oauthEnabled?: boolean;
   startup?: DaemonStartupSnapshot;
   getChannelWorkerSnapshot?: () => ChannelWorkerSnapshot;
   getChannelWorkerSnapshots?: () => ChannelWorkerGroupSnapshot[];
+  getChannelRestoreFailures?: () => readonly ChannelRestoreFailure[];
+  maxChannelControlWorkspaces?: number;
   getPerfSnapshot?: () => DaemonPerfSnapshot;
   getMetricsSeries?: () => DaemonMetricsBucket[];
+  getSlowRoutes?: () => DaemonSlowRouteSummary[];
+  getTurnTiming?: () => DaemonTurnTimingSummary;
+  /** When false, omit `runtime.metrics` (`series`, `slowRoutes`, `turnTiming`). Defaults to true. */
+  includeMetrics?: boolean;
+  /**
+   * Optional timestamp (ms); returns only `runtime.metrics.series` buckets with `t > metricsSince`.
+   * Without it, `summary` keeps only the latest bucket while `full` keeps the entire series.
+   */
+  metricsSince?: number;
   getTotalSessionAdmissionSnapshot?: () => TotalSessionAdmissionSnapshot;
+  getLoadAdmissionSnapshot?: () => LoadAdmissionSnapshot;
+  getHostMemorySnapshot?: () => HostMemorySnapshot;
+  getDiskSpaceSnapshot?: () => DiskSpaceSnapshot;
+  getHostResourceLimitsSnapshot?: () => HostResourceLimitsSnapshot | undefined;
   /** Returns undefined when no policy was built — direct-embed, or no budget. */
   getChildHeapPolicySnapshot?: () => ChildHeapPolicySnapshot | undefined;
+  getCommittedAcpChildCount?: () => number;
+  childAdmissionEnforced?: boolean;
+  getNativeScannerHealth?: () => DaemonStatusNativeScanner;
+  getCleanupSnapshot?: () => DaemonCleanupSnapshot | undefined;
+}
+
+export interface DaemonStatusNativeScanner {
+  available: boolean;
+  disabled: boolean;
+  /**
+   * Whether this release ships a prebuilt session-scan for the daemon's
+   * OS/arch. False on ripgrep-only targets (darwin-x64, win32-x64) that are
+   * fully supported installs, not only on unsupported platforms.
+   */
+  sessionScanShipped: boolean;
+  expectedPackage?: string;
+  unavailableReason?: SessionScannerUnavailableReason;
+  retired?: true;
+  retiredReason?: string;
+}
+
+function formatNativeScannerUnavailableMessage(
+  health: DaemonStatusNativeScanner,
+): string {
+  const reason: SessionScannerUnavailableReason =
+    health.unavailableReason ??
+    (health.retired ? 'retired' : 'missing_package');
+  switch (reason) {
+    case 'env_override':
+      return 'Native session-scan helper override (QWEN_SESSION_SCAN_BIN) could not be resolved; falling back to JavaScript scanners.';
+    case 'retired':
+      return health.retiredReason
+        ? `Native session-scan helper was retired at runtime (${health.retiredReason}); falling back to JavaScript scanners.`
+        : 'Native session-scan helper was retired at runtime; falling back to JavaScript scanners.';
+    case 'missing_package':
+      return health.expectedPackage
+        ? `Native session-scan helper (${health.expectedPackage}) is unavailable; falling back to JavaScript scanners.`
+        : 'Native session-scan helper is unavailable; falling back to JavaScript scanners.';
+    default: {
+      const exhaustive: never = reason;
+      return `Native session-scan helper is unavailable (${String(exhaustive)}); falling back to JavaScript scanners.`;
+    }
+  }
+}
+
+export function summarizeNativeScannerHealth(
+  health?: DaemonStatusNativeScanner,
+):
+  | { nativeScanner: DaemonStatusNativeScanner; issue?: DaemonStatusIssue }
+  | undefined {
+  if (!health) return undefined;
+  const nativeScanner: DaemonStatusNativeScanner = {
+    available: health.available,
+    disabled: health.disabled,
+    sessionScanShipped: health.sessionScanShipped,
+    ...(health.expectedPackage
+      ? { expectedPackage: health.expectedPackage }
+      : {}),
+    ...(!health.available && !health.disabled && health.unavailableReason
+      ? { unavailableReason: health.unavailableReason }
+      : {}),
+    ...(health.retired ? { retired: true } : {}),
+    ...(health.retiredReason ? { retiredReason: health.retiredReason } : {}),
+  };
+  if (!health.available && !health.disabled && health.sessionScanShipped) {
+    return {
+      nativeScanner,
+      issue: {
+        code: 'native_scanner_unavailable',
+        severity: 'warning',
+        message: formatNativeScannerUnavailableMessage(nativeScanner),
+      },
+    };
+  }
+  return { nativeScanner };
 }
 
 interface DaemonStatusSection<T> {
@@ -155,11 +343,20 @@ interface DaemonStatusSection<T> {
 
 type WorkspaceStatusSection = DaemonStatusSection<unknown>;
 
+export interface DaemonStatusWorkspaceTarget {
+  id: string;
+  cwd: string;
+  displayName?: string;
+  primary: boolean;
+}
+
 interface FullDaemonStatus {
   sessions: BridgeDaemonStatusSnapshot['sessions'];
   acpMounts: AcpHttpSnapshot['mounts'];
   acpConnections: AcpHttpSnapshot['connections'];
   workspace: Record<string, WorkspaceStatusSection>;
+  /** Present when `?workspace=` selected the full diagnostics target. */
+  workspaceTarget?: DaemonStatusWorkspaceTarget;
   auth: {
     supportedDeviceFlowProviders: string[];
     pendingDeviceFlowCount: number;
@@ -180,14 +377,31 @@ interface DaemonStatusSecurity {
   allowOriginConfigured: boolean;
   allowOriginMode: string;
   sessionShellCommandEnabled: boolean;
+  oauthEnabled?: boolean;
 }
 
 interface DaemonStatusLimits {
+  maxRegisteredWorkspaces: number;
+  maxChannelControlWorkspaces?: number;
   maxSessions: number | null;
   maxTotalSessions: number | null;
   maxPendingPromptsPerSession: number | null;
   listenerMaxConnections: number | null;
+  /**
+   * Effective admission cap for concurrent long-lived streams across every
+   * surface (`runtime.transport.streamOccupancy.total` is the live
+   * occupancy; `restSseActive` remains the REST event surface alone).
+   * `null` = unlimited (listener cap disabled, or explicit opt-out).
+   */
+  maxSseConnections?: number | null;
+  /**
+   * Per-listener admission clamps paired with `maxSseConnections`
+   * (issue #17554). Each pairing listener keeps its own short-request
+   * headroom; `null` = unlimited. Additive — older daemons omit it.
+   */
+  maxSseConnectionsPerListener?: Record<ListenerKind, number | null>;
   eventRingSize: number;
+  eventRingMaxBytes: number;
   compactedReplayMaxBytes: number;
   maxJournalEvents: number;
   maxJournalBytes: number;
@@ -195,6 +409,8 @@ interface DaemonStatusLimits {
   writerIdleTimeoutMs: number | null;
   channelIdleTimeoutMs: number;
   sessionIdleTimeoutMs: number;
+  sessionPromptSettledCloseGraceMs: number;
+  maxSessionsPerChild?: number | null;
   acpConnectionCap: number | null;
   acpPreAttachMaxFramesPerStream: number | null;
   acpPreAttachMaxFramesPerConnection: number | null;
@@ -202,27 +418,21 @@ interface DaemonStatusLimits {
   acpPreAttachMaxPayloadBytesPerConnection: number | null;
   acpPreAttachMaxPayloadBytesGlobal: number | null;
   /**
-   * The daemon's resolved memory figures. Observed and reported only: nothing
-   * consumes them to size a child. `null` on paths that resolve none, such as
-   * direct-embed bridges.
+   * The daemon's resolved memory figures and child policy. `null` on paths
+   * that resolve none, such as direct-embed bridges.
    */
   memory: DaemonStatusMemoryLimits | null;
 }
 
 export interface DaemonStatusMemoryLimits {
   /**
-   * False, and required — scoped to the CHILD-HEAP model: every figure in
-   * this section except `journalGrowth` is resolved input or a model of a
-   * policy that does not exist yet; nothing sizes or bounds a child
-   * process. The flag exists so a client can never mistake the modeled
-   * partition for enforcement that has not shipped. Adaptive live-journal
-   * growth IS a runtime effect of the budget and is reported separately
-   * under `journalGrowth`.
+   * True only when managed child-count admission and the fixed old-space
+   * ceiling are both applied. Does not bound total process RSS. Adaptive
+   * journal growth is reported separately under `journalGrowth`.
    */
-  enforced: false;
+  enforced: boolean;
   /**
-   * Adaptive live-journal growth derived from this budget — the one figure
-   * in this section with runtime effect: session journal caps really do
+   * Adaptive live-journal growth derived from this budget: session caps really do
    * grow within this pool mid-turn (per-session effective limits appear on
    * each session diagnostic in `detail=full`). `null` when growth is
    * disabled (an operator-pinned journal cap, or a budget that leaves no
@@ -236,11 +446,12 @@ export interface DaemonStatusMemoryLimits {
     baselineMaxBytes: number;
   } | null;
   /**
-   * The per-child heap partition the daemon models but does not apply.
+   * The fixed per-child heap partition, applied only under `enforce`.
    * `null` when no policy was built.
    */
   childHeap: {
     mode: ChildHeapMode;
+    admissionEnforced: boolean;
     /**
      * Children the pool could host at once. 0 when no partition can be
      * modeled — either the pool cannot cover one child at the minimum heap,
@@ -250,15 +461,15 @@ export interface DaemonStatusMemoryLimits {
      */
     maxConcurrentChildren: number | null;
     /**
-     * What each would receive. Never 0 and never below
+     * What each receives under `enforce`. Never 0 and never below
      * `modeled.minChildHeapMb`; `null` instead, both under `off` and wherever
      * the partition cannot be modeled within that floor.
      */
     perChildCeilingMb: number | null;
     /**
      * Spawns that would have exceeded `maxConcurrentChildren`. Admission
-     * pressure only: 0 does **not** mean the partition is safe to apply,
-     * because children still run on the much larger host-derived ceiling.
+     * pressure only: 0 does **not** prove the workload fits the ceiling.
+     * Under `observe` and `admit`, children retain the legacy heap arguments.
      *
      * Two known sources of counts that are not capacity pressure: a channel
      * swap on a daemon already at `maxConcurrentChildren` books one, because
@@ -278,9 +489,8 @@ export interface DaemonStatusMemoryLimits {
   availableMemorySource: 'constrained' | 'host';
   insufficientMemory: boolean;
   /**
-   * Derived figures for a capacity policy that has not shipped. Grouped, and
-   * named for what they are, so they cannot read as memory already reserved or
-   * limits already applied.
+   * Derived memory model used to calculate child-count admission and the
+   * fixed old-space ceiling. These values do not reserve physical memory.
    */
   modeled: {
     rootReserveMb: number;
@@ -300,14 +510,16 @@ export function toDaemonStatusMemoryLimits(
   budget: DaemonMemoryBudget | undefined,
   childHeap?: ChildHeapPolicySnapshot,
   journalGrowth?: DaemonStatusMemoryLimits['journalGrowth'],
+  admissionEnforced = false,
 ): DaemonStatusMemoryLimits | null {
   if (!budget) return null;
   return {
-    enforced: false,
+    enforced: admissionEnforced && childHeap?.mode === 'enforce',
     journalGrowth: journalGrowth ?? null,
     childHeap: childHeap
       ? {
           mode: childHeap.mode,
+          admissionEnforced,
           maxConcurrentChildren: childHeap.maxConcurrentChildren,
           perChildCeilingMb: childHeap.perChildCeilingMb,
           refusals: childHeap.refusals,
@@ -329,6 +541,16 @@ export function toDaemonStatusMemoryLimits(
   };
 }
 
+export type DaemonStatusQuarantinedChannel = Omit<
+  BridgeChannelQuarantineSnapshot,
+  'startedAt' | 'drainDeadlineAt'
+> & {
+  workspaceCwd?: string;
+  internal?: boolean;
+  startedAt: string | null;
+  drainDeadlineAt: string | null;
+};
+
 interface DaemonStatusRuntime {
   loading?: boolean;
   error?: string;
@@ -337,7 +559,11 @@ interface DaemonStatusRuntime {
     pending: number;
     policy: string;
   };
-  channel: { live: boolean };
+  channel: {
+    live: boolean;
+    quarantinedCount?: number;
+    quarantined?: DaemonStatusQuarantinedChannel[];
+  };
   channelWorker: ChannelWorkerSnapshot;
   /**
    * Per-workspace channel workers on a multi-workspace daemon. Additive to
@@ -347,6 +573,13 @@ interface DaemonStatusRuntime {
   channelWorkers?: ChannelWorkerGroupSnapshot[];
   transport: {
     restSseActive: number;
+    /**
+     * Listener-slot occupancy across every long-lived stream surface
+     * (issue #17554), broken down by surface and by listener. Includes
+     * ACP WebSocket connections: the gauge measures slots, not frames.
+     * Additive — older daemons omit it.
+     */
+    streamOccupancy?: StreamOccupancySnapshot;
     acp: {
       enabled: boolean;
       connections: number;
@@ -379,6 +612,19 @@ interface DaemonStatusRuntime {
    * Absent when no budget resolved.
    */
   memory?: DaemonStatusRuntimeMemory;
+  cleanup?: DaemonCleanupSnapshot;
+  /**
+   * Load-based fresh-session admission state. `enabled: false` when the
+   * operator passed `--no-load-admission`; `overloaded` is the cached
+   * monitor verdict that refuses new child spawns with 503
+   * `system_overloaded`. Live sessions and the control plane are never
+   * gated by it.
+   */
+  loadAdmission?: LoadAdmissionSnapshot;
+  hostMemory?: HostMemorySnapshot;
+  diskSpace?: DiskSpaceSnapshot;
+  hostResources?: HostResourceLimitsSnapshot;
+  nativeScanner?: DaemonStatusNativeScanner;
   perf?: DaemonPerfSnapshot;
   /**
    * Rolling per-interval activity series backing the Daemon Status charts
@@ -386,7 +632,11 @@ interface DaemonStatusRuntime {
    * absent when the daemon predates it or the sampler has not sealed a bucket
    * yet. Ordered oldest→newest.
    */
-  metrics?: { series: DaemonMetricsBucket[] };
+  metrics?: {
+    series: DaemonMetricsBucket[];
+    slowRoutes?: DaemonSlowRouteSummary[];
+    turnTiming?: DaemonTurnTimingSummary;
+  };
   activity: {
     activePrompts: number;
     pendingPrompts: number;
@@ -414,16 +664,19 @@ interface DaemonStatusRuntimeMemory {
    * need an in-flight spawn count to admit without racing.
    */
   activeAcpChildren: number;
+  committedAcpChildren: number | null;
   /**
    * Which children the daemon's RSS sampling covers: every ACP child with a
    * live channel, i.e. the same set `activeAcpChildren` counts. Still not
    * process-tree observation — channel workers and the children's own MCP
    * descendants report nothing (see `children`).
    *
-   * Sampling is gated on an active SSE/WS watcher; with no client observing,
-   * `children.sampled` falls to 0 even though children are live. The drop is
-   * not instant: after the last watcher detaches, each reading persists until
-   * it ages out of the staleness window (~30s).
+   * Sampling is driven by an active SSE/WS watcher and, under sharding, by
+   * shard selection itself (a selection that finds no fresh reading fires a
+   * refresh that warms subsequent selections). With neither, `children.sampled`
+   * falls to 0 even though children are live. The drop is not instant: after
+   * the last driver stops, each reading persists until it ages out of the
+   * staleness window (~30s).
    */
   childRssCoverage: 'active_children';
   /**
@@ -467,8 +720,9 @@ interface DaemonStatusRuntimeMemory {
      * all while children keep running. Publishing zeros there would assert
      * that no child needs any heap.
      *
-     * Observational. Nothing here sizes a child or refuses a spawn; see
-     * `limits.memory.enforced`, which stays `false`.
+     * Observational. Nothing in this block sizes a child or refuses a spawn;
+     * `limits.memory.enforced` reports whether the modeled child ceiling is
+     * currently applied.
      */
     heap: {
       /** Committed high-water. Rises with the ceiling the child was given, so
@@ -523,6 +777,9 @@ interface DaemonStatusRuntimeMemory {
    * `limits.memory.availableMemoryMb`, repeated here in bytes so the ratio can
    * be checked without cross-referencing.
    *
+   * `treePressure` below is the additive process-tree reading (root plus
+   * sampled ACP children); this field remains root-only.
+   *
    * Nested here rather than at `runtime`, so it is absent whenever no budget
    * resolved — even though the heap half of the signal needs no budget. That
    * reaches direct-embed callers, and also the bootstrap `/daemon/status`
@@ -536,6 +793,13 @@ interface DaemonStatusRuntimeMemory {
    * the reading.
    */
   pressure: DaemonMemoryPressure & { mode: 'off' | 'observe' };
+  /**
+   * Daemon root plus sampled ACP children RSS, classified against the same
+   * denominator as `pressure`. Present only when at least one child
+   * contributed a reading; see `coverageComplete` for whether the sum is a
+   * floor. `pressure` remains root-only.
+   */
+  treePressure?: DaemonTreeMemoryPressure;
 }
 
 export interface DaemonPipeStatsSnapshot {
@@ -565,7 +829,7 @@ export interface DaemonPerfSnapshot {
 
 export interface DaemonStatusResponse {
   v: 1;
-  detail: DaemonStatusDetail;
+  detail: 'summary' | 'full';
   generatedAt: string;
   status: DaemonStatusLevel;
   issues: DaemonStatusIssue[];
@@ -612,16 +876,97 @@ export function parseDaemonStatusDetail(
   raw: unknown,
 ): ParseDaemonStatusDetailResult {
   if (raw === undefined) return { ok: true, detail: 'summary' };
-  if (raw === 'summary' || raw === 'full') {
+  if (raw === 'health' || raw === 'summary' || raw === 'full') {
     return { ok: true, detail: raw };
   }
   return { ok: false };
 }
 
+export function parseDaemonStatusIncludeMetrics(
+  raw: unknown,
+): ParseDaemonStatusIncludeMetricsResult {
+  if (raw === undefined || raw === '1' || raw === 'true') {
+    return { ok: true, includeMetrics: true };
+  }
+  if (raw === '0' || raw === 'false') {
+    return { ok: true, includeMetrics: false };
+  }
+  return { ok: false };
+}
+
+export function parseDaemonStatusQuery(
+  query: Record<string, unknown>,
+): ParseDaemonStatusQueryResult {
+  const detail = parseDaemonStatusDetail(query['detail']);
+  if (!detail.ok || !detail.detail) {
+    return {
+      ok: false,
+      error: 'detail must be one of: health, summary, full',
+      code: 'invalid_detail',
+    };
+  }
+  const metrics = parseDaemonStatusIncludeMetrics(query['metrics']);
+  if (!metrics.ok || metrics.includeMetrics === undefined) {
+    return {
+      ok: false,
+      error: 'metrics must be one of: 0, 1, false, true',
+      code: 'invalid_metrics',
+    };
+  }
+  const metricsSince = parseDaemonStatusMetricsSince(query['metricsSince']);
+  if (!metricsSince.ok) {
+    return {
+      ok: false,
+      error: 'metricsSince must be a non-negative finite integer',
+      code: 'invalid_metrics_since',
+    };
+  }
+  const rawWorkspace = query['workspace'];
+  let workspace: string | undefined;
+  if (rawWorkspace !== undefined) {
+    if (typeof rawWorkspace !== 'string' || rawWorkspace.trim() === '') {
+      return {
+        ok: false,
+        error: 'workspace must be a non-empty workspace id or absolute path',
+        code: 'invalid_workspace',
+      };
+    }
+    if (detail.detail !== 'full') {
+      return {
+        ok: false,
+        error: 'workspace is only supported with detail=full',
+        code: 'workspace_requires_full_detail',
+      };
+    }
+    workspace = rawWorkspace.trim();
+  }
+  return {
+    ok: true,
+    detail: detail.detail,
+    includeMetrics: metrics.includeMetrics,
+    ...(metricsSince.metricsSince !== undefined
+      ? { metricsSince: metricsSince.metricsSince }
+      : {}),
+    ...(workspace !== undefined ? { workspace } : {}),
+  };
+}
+
+export async function buildDaemonStatusResponse(
+  detail: 'health',
+  input: BuildDaemonStatusOptions,
+): Promise<DaemonStatusHealthResponse>;
+export async function buildDaemonStatusResponse(
+  detail: 'summary' | 'full',
+  input: BuildDaemonStatusOptions,
+): Promise<DaemonStatusResponse>;
 export async function buildDaemonStatusResponse(
   detail: DaemonStatusDetail,
   input: BuildDaemonStatusOptions,
-): Promise<DaemonStatusResponse> {
+): Promise<DaemonStatusResponse | DaemonStatusHealthResponse>;
+export async function buildDaemonStatusResponse(
+  detail: DaemonStatusDetail,
+  input: BuildDaemonStatusOptions,
+): Promise<DaemonStatusResponse | DaemonStatusHealthResponse> {
   const daemonLogStatus = input.daemonLog?.getStatus();
   const bridgeSnapshot = input.bridge.getDaemonStatusSnapshot();
   const lastActivity = input.bridge.lastActivityAt ?? null;
@@ -658,21 +1003,87 @@ export async function buildDaemonStatusResponse(
   const aggregatedChannelLive = workspaceSnapshots.some(
     (item) => item.snapshot.channelLive,
   );
+  // Aggregate quarantined channels across every managed runtime (matching
+  // `GET /health?deep=1` and `runtime.memory`), so a draining, transitioning,
+  // or blocked workspace holding a quarantined or exit-unverified channel stays
+  // visible in `/daemon/status` rather than disappearing while `/health?deep=1`
+  // returns 503. Reuse already-sampled bridge snapshots to keep one snapshot
+  // read per active runtime.
+  const sampledSnapshotsByBridge = new Map<
+    AcpSessionBridge,
+    BridgeDaemonStatusSnapshot
+  >([[input.bridge, bridgeSnapshot]]);
+  if (aggregateRuntimes) {
+    aggregateRuntimes.forEach((runtime, index) => {
+      sampledSnapshotsByBridge.set(
+        runtime.bridge,
+        workspaceSnapshots[index]!.snapshot,
+      );
+    });
+  }
+  const quarantineRuntimes =
+    input.workspaceRegistry?.listManaged?.() ?? aggregateRuntimes;
+  const quarantinedEntries: QuarantinedChannelEntry[] = quarantineRuntimes
+    ? quarantineRuntimes.flatMap((runtime, workspaceIndex) => {
+        const sampled = sampledSnapshotsByBridge.get(runtime.bridge);
+        const channels =
+          sampled !== undefined
+            ? (sampled.quarantinedChannels ?? [])
+            : (runtime.bridge.getQuarantinedChannels?.() ??
+              runtime.bridge.getDaemonStatusSnapshot().quarantinedChannels ??
+              []);
+        const internal = isInternalWorkspaceRuntime(runtime);
+        return channels.map((channel) => ({
+          workspaceIndex,
+          workspaceCwd: runtime.workspaceCwd,
+          internal,
+          channel,
+        }));
+      })
+    : (bridgeSnapshot.quarantinedChannels ?? []).map((channel) => ({
+        workspaceIndex: 0,
+        workspaceCwd: input.boundWorkspace,
+        internal: false,
+        channel,
+      }));
+  const aggregatedQuarantinedChannels: DaemonStatusQuarantinedChannel[] =
+    quarantinedEntries.map(({ workspaceCwd, internal, channel }) => ({
+      ...(internal ? { internal: true } : { workspaceCwd }),
+      channelId: channel.channelId,
+      reason: channel.reason,
+      startedAt:
+        channel.startedAt !== null
+          ? new Date(channel.startedAt).toISOString()
+          : null,
+      drainDeadlineAt:
+        channel.drainDeadlineAt !== null
+          ? new Date(channel.drainDeadlineAt).toISOString()
+          : null,
+      exitUnverified: channel.exitUnverified,
+      ...(channel.executionEngine
+        ? { executionEngine: channel.executionEngine }
+        : {}),
+    }));
   const memoryBudget = input.opts.daemonMemoryBudget;
   let runtimeMemory: DaemonStatusRuntimeMemory | undefined;
   if (memoryBudget) {
-    // Count managed runtimes whose channel is live (non-dying), not what is
+    // Count the live (non-dying) channels of managed runtimes, not what is
     // merely active-state. `list()` (active-state only) drops workspaces
     // mid-replacement or blocked, which would under-report children in exactly
     // the window an admission policy must not treat as free capacity.
     // `listManaged()` is the managed set; `listEntries()` is the registration
     // count. A workspace whose kill has started but whose child has not exited
     // is excluded (dying channel); registered-but-dormant workspaces have no
-    // live child, so the registered count remains unsafe to divide by.
-    const managedRuntimes = input.workspaceRegistry?.listManaged();
+    // live child, so the registered count remains unsafe to divide by. A
+    // paired runtime holds up to one live child per engine.
+    const managedRuntimes = input.workspaceRegistry
+      ? dedupeManagedRuntimesByBridge(input.workspaceRegistry.listManaged())
+      : undefined;
+    const liveChildren = (runtime: WorkspaceRuntime): number =>
+      runtime.bridge.liveChannelCount ??
+      (runtime.bridge.isChannelLive() ? 1 : 0);
     const activeAcpChildCount = managedRuntimes
-      ? managedRuntimes.filter((runtime) => runtime.bridge.isChannelLive())
-          .length
+      ? managedRuntimes.reduce((sum, runtime) => sum + liveChildren(runtime), 0)
       : workspaceSnapshots.filter((item) => item.snapshot.channelLive).length;
     const registeredWorkspaceCount = input.workspaceRegistry
       ? (
@@ -708,11 +1119,17 @@ export async function buildDaemonStatusResponse(
       // leaning on it would make `sampled <= activeAcpChildren` — the one
       // thing this block promises — hold by coincidence instead of by
       // construction.
-      if (!runtime.bridge.isChannelLive()) continue;
+      const children = liveChildren(runtime);
+      if (children === 0) continue;
       const snapshot = runtime.bridge.getChildResourceSnapshot?.();
       if (!snapshot) continue;
-      childRssBytesTotal += snapshot.rssBytes;
-      childRssSampled += 1;
+      // Capped by the same count `activeAcpChildCount` added for this runtime.
+      const sampled = Math.min(children, snapshot.children ?? 1);
+      // Invalid readings must not count toward coverage or poison the sum.
+      if (Number.isFinite(snapshot.rssBytes) && snapshot.rssBytes >= 0) {
+        childRssBytesTotal += snapshot.rssBytes;
+        childRssSampled += sampled;
+      }
       // Absent on bridges predating the field; such a child still counts
       // toward the sum, it just cannot say how old its reading is.
       if (snapshot.ageMs !== undefined) {
@@ -726,7 +1143,7 @@ export async function buildDaemonStatusResponse(
       // honest denominator for the maxima.
       const heap = snapshot.heap;
       if (!heap) continue;
-      heapReported += 1;
+      heapReported += Math.min(sampled, snapshot.heapReported ?? 1);
       peakOldGenerationBytes = Math.max(
         peakOldGenerationBytes,
         heap.peakOldGenerationBytes,
@@ -757,6 +1174,7 @@ export async function buildDaemonStatusResponse(
     runtimeMemory = {
       registeredWorkspaces: registeredWorkspaceCount,
       activeAcpChildren: activeAcpChildCount,
+      committedAcpChildren: input.getCommittedAcpChildCount?.() ?? null,
       childRssCoverage: 'active_children',
       children: {
         rssBytes: childRssBytesTotal,
@@ -803,6 +1221,19 @@ export async function buildDaemonStatusResponse(
         // shape ever grows a field of this name.
         mode: pressureMode,
       },
+      ...(childRssSampled > 0
+        ? {
+            treePressure: computeDaemonTreeMemoryPressure({
+              rootRssBytes: pressureMemory.rss,
+              childrenRssBytes: childRssBytesTotal,
+              childrenSampled: childRssSampled,
+              activeAcpChildren: activeAcpChildCount,
+              heapUsedBytes: pressureMemory.heapUsed,
+              availableBytes: memoryBudget.availableMemoryMb * 1024 * 1024,
+              availableMemorySource: memoryBudget.availableMemorySource,
+            }),
+          }
+        : {}),
     };
   }
   const aggregatedLastActivity = workspaceSnapshots.reduce<number | null>(
@@ -858,8 +1289,29 @@ export async function buildDaemonStatusResponse(
       ? input.getChannelWorkerSnapshots?.()
       : undefined;
   const totalAdmissionSnapshot = input.getTotalSessionAdmissionSnapshot?.();
+  const loadAdmissionSnapshot = input.getLoadAdmissionSnapshot?.();
+  // Stamp the observation, not the response: `detail=full` awaits workspace
+  // diagnostics below, and a client arbitrating between a summary and a full
+  // report by `generatedAt` would otherwise let a slow full report carrying an
+  // older healthy load reading outrank a newer summary that observed overload.
+  const generatedAt = new Date().toISOString();
   const issues: DaemonStatusIssue[] = [];
   let full: FullDaemonStatus | undefined;
+
+  if (loadAdmissionSnapshot?.overloaded) {
+    issues.push({
+      code: 'system_overloaded',
+      // `warning`, not `error`: same calibration caution as
+      // `daemon_memory_pressure` — the thresholds are new, and the rollup
+      // should not claim a daemon-wide error on their first deployments.
+      severity: 'warning',
+      message:
+        `System overloaded (${loadAdmissionSnapshot.reason}); new sessions ` +
+        'are paused until load subsides ' +
+        `(load ratio ${loadAdmissionSnapshot.loadRatio.toFixed(2)}, ` +
+        `event-loop p99 ${Math.round(loadAdmissionSnapshot.eventLoopLagP99Ms)} ms).`,
+    });
+  }
 
   pushRuntimeIssues(
     issues,
@@ -871,6 +1323,7 @@ export async function buildDaemonStatusResponse(
     channelWorkers,
     totalAdmissionSnapshot,
     workspaceSnapshots,
+    quarantinedEntries,
   );
   // Only `observe` turns the level into an issue. `off` still reported the
   // figures above; what it withholds is the effect on `rollupStatus`, which
@@ -916,6 +1369,69 @@ export async function buildDaemonStatusResponse(
         'Daemon file logging is degraded; inspect full status for details.',
     });
   }
+  const nativeScannerStatus = summarizeNativeScannerHealth(
+    input.getNativeScannerHealth?.(),
+  );
+  if (nativeScannerStatus?.issue) {
+    // Keep SUMMARY_REDERIVED_ISSUE_CODES in the Web Shell DaemonStatusDialog
+    // in sync with this code, so a summary poll clears it once healthy again.
+    issues.push(nativeScannerStatus.issue);
+  }
+  const runtimeCleanup = input.getCleanupSnapshot?.();
+  const hostMemorySnapshot = applyHostMemoryToIssues(
+    issues,
+    input.getHostMemorySnapshot,
+  );
+  const diskSpaceSnapshot = input.getDiskSpaceSnapshot?.();
+  const diskSpaceIssue = buildDiskSpaceIssue(diskSpaceSnapshot);
+  if (diskSpaceIssue) {
+    // Keep SUMMARY_REDERIVED_ISSUE_CODES in the Web Shell DaemonStatusDialog
+    // in sync with daemon_disk_low / daemon_disk_critical.
+    issues.push(diskSpaceIssue);
+  }
+  const rawHostResourceLimitsSnapshot = input.getHostResourceLimitsSnapshot?.();
+  const hostResourceLimitsSnapshot = rawHostResourceLimitsSnapshot?.enabled
+    ? rawHostResourceLimitsSnapshot
+    : undefined;
+  if (hostResourceLimitsSnapshot) {
+    issues.push(...buildHostResourceIssues(hostResourceLimitsSnapshot));
+  }
+
+  const activity: DaemonStatusRuntime['activity'] = {
+    activePrompts:
+      aggregateRuntimes?.reduce(
+        (sum, runtime) => sum + (runtime.bridge.activePromptCount ?? 0),
+        0,
+      ) ??
+      input.bridge.activePromptCount ??
+      0,
+    pendingPrompts,
+    queuedPrompts,
+    lastActivityAt:
+      aggregatedLastActivity !== null
+        ? new Date(aggregatedLastActivity).toISOString()
+        : null,
+    idleSinceMs:
+      aggregatedLastActivity !== null
+        ? Date.now() - aggregatedLastActivity
+        : null,
+  };
+
+  if (detail === 'health') {
+    return buildDaemonStatusHealthResponse({
+      generatedAt,
+      status: rollupStatus(issues),
+      issues,
+      qwenCodeVersion: input.qwenCodeVersion,
+      runId: daemonLogStatus?.runId,
+      activity,
+      memoryPressure: runtimeMemory?.pressure,
+      loadAdmission: loadAdmissionSnapshot,
+      hostMemory: hostMemorySnapshot,
+      diskSpace: diskSpaceSnapshot,
+      hostResources: hostResourceLimitsSnapshot,
+    });
+  }
 
   if (detail === 'full') {
     full = await buildFullStatus(
@@ -931,7 +1447,7 @@ export async function buildDaemonStatusResponse(
   return {
     v: 1,
     detail,
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     status: rollupStatus(issues),
     issues,
     daemon: {
@@ -973,21 +1489,46 @@ export async function buildDaemonStatusResponse(
         input.opts.allowOrigins.length > 0,
       allowOriginMode: allowOriginMode(input.opts.allowOrigins),
       sessionShellCommandEnabled: input.sessionShellCommandEnabled,
+      ...(input.oauthEnabled ? { oauthEnabled: true } : {}),
     },
     limits: {
+      maxRegisteredWorkspaces:
+        input.opts.maxRegisteredWorkspaces ?? MAX_REGISTERED_WORKSPACES,
+      ...(input.maxChannelControlWorkspaces !== undefined
+        ? { maxChannelControlWorkspaces: input.maxChannelControlWorkspaces }
+        : {}),
       maxSessions: bridgeSnapshot.limits.maxSessions,
       maxTotalSessions: positiveFiniteOrNull(input.opts.maxTotalSessions),
       maxPendingPromptsPerSession:
         bridgeSnapshot.limits.maxPendingPromptsPerSession,
       listenerMaxConnections: listenerMaxConnections(input.opts.maxConnections),
+      maxSseConnections: sseMaxConnections(
+        input.opts.maxConnections,
+        input.opts.maxSseConnections,
+      ),
+      maxSseConnectionsPerListener: sseListenerCapsForStatus(
+        input.opts.maxConnections,
+        input.opts.maxSseConnections,
+      ),
       eventRingSize: bridgeSnapshot.limits.eventRingSize,
+      eventRingMaxBytes: bridgeSnapshot.limits.eventRingMaxBytes,
       compactedReplayMaxBytes: bridgeSnapshot.limits.compactedReplayMaxBytes,
       maxJournalEvents: bridgeSnapshot.limits.maxJournalEvents,
       maxJournalBytes: bridgeSnapshot.limits.maxJournalBytes,
       promptDeadlineMs: positiveFiniteOrNull(input.opts.promptDeadlineMs),
-      writerIdleTimeoutMs: positiveFiniteOrNull(input.opts.writerIdleTimeoutMs),
+      // Effective budget, not the raw flag: the reaper is default-on, so
+      // `null` here means "disabled" (direct embeds passing 0), never
+      // "no writer eviction" — an unset flag reports the 60s default.
+      writerIdleTimeoutMs: positiveFiniteOrNull(
+        resolveWriterIdleBudgetMs(input.opts.writerIdleTimeoutMs),
+      ),
       channelIdleTimeoutMs: bridgeSnapshot.limits.channelIdleTimeoutMs,
       sessionIdleTimeoutMs: bridgeSnapshot.limits.sessionIdleTimeoutMs,
+      sessionPromptSettledCloseGraceMs:
+        bridgeSnapshot.limits.sessionPromptSettledCloseGraceMs,
+      ...(bridgeSnapshot.limits.maxSessionsPerChild !== undefined
+        ? { maxSessionsPerChild: bridgeSnapshot.limits.maxSessionsPerChild }
+        : {}),
       acpConnectionCap: acpSnapshot?.connectionCap ?? null,
       acpPreAttachMaxFramesPerStream:
         acpSnapshot !== undefined ? ACP_PRE_ATTACH_MAX_FRAMES_PER_STREAM : null,
@@ -1015,6 +1556,7 @@ export async function buildDaemonStatusResponse(
               baselineMaxBytes: bridgeSnapshot.limits.maxJournalBytes,
             }
           : null,
+        input.childAdmissionEnforced,
       ),
     },
     ...(workspaceRuntimes && workspaceRuntimes.length > 1
@@ -1045,13 +1587,22 @@ export async function buildDaemonStatusResponse(
         pending: aggregatedPendingPermissionCount,
         policy: bridgeSnapshot.permissionPolicy,
       },
-      channel: { live: aggregatedChannelLive },
+      channel: {
+        live: aggregatedChannelLive,
+        ...(aggregatedQuarantinedChannels.length > 0
+          ? {
+              quarantinedCount: aggregatedQuarantinedChannels.length,
+              quarantined: aggregatedQuarantinedChannels,
+            }
+          : {}),
+      },
       channelWorker,
       ...(channelWorkers && channelWorkers.length > 0
         ? { channelWorkers }
         : {}),
       transport: {
         restSseActive: input.getRestSseActive(),
+        streamOccupancy: input.getStreamOccupancy(),
         acp: {
           enabled: acpSnapshot !== undefined,
           connections: acpAggregate?.connectionCount ?? 0,
@@ -1078,29 +1629,48 @@ export async function buildDaemonStatusResponse(
         rejectedSinceStart: rateLimitHits,
       },
       ...(input.getPerfSnapshot ? { perf: input.getPerfSnapshot() } : {}),
-      ...(input.getMetricsSeries
-        ? { metrics: { series: input.getMetricsSeries() } }
-        : {}),
-      activity: {
-        activePrompts:
-          aggregateRuntimes?.reduce(
-            (sum, runtime) => sum + (runtime.bridge.activePromptCount ?? 0),
-            0,
-          ) ??
-          input.bridge.activePromptCount ??
-          0,
-        pendingPrompts,
-        queuedPrompts,
-        lastActivityAt:
-          aggregatedLastActivity !== null
-            ? new Date(aggregatedLastActivity).toISOString()
-            : null,
-        idleSinceMs:
-          aggregatedLastActivity !== null
-            ? Date.now() - aggregatedLastActivity
-            : null,
-      },
+      ...(() => {
+        if (input.includeMetrics === false) return {};
+        const slowRoutes = input.getSlowRoutes?.();
+        const turnTiming = input.getTurnTiming?.();
+        if (
+          !input.getMetricsSeries &&
+          slowRoutes === undefined &&
+          turnTiming === undefined
+        ) {
+          return {};
+        }
+        const rawSeries = input.getMetricsSeries
+          ? input.getMetricsSeries()
+          : [];
+        const series =
+          input.metricsSince !== undefined
+            ? rawSeries.filter((bucket) => bucket.t > input.metricsSince!)
+            : detail === 'full'
+              ? rawSeries
+              : rawSeries.slice(-1);
+        return {
+          metrics: {
+            series,
+            ...(slowRoutes !== undefined ? { slowRoutes } : {}),
+            ...(turnTiming !== undefined ? { turnTiming } : {}),
+          },
+        };
+      })(),
+      activity,
       ...(runtimeMemory ? { memory: runtimeMemory } : {}),
+      ...(runtimeCleanup ? { cleanup: runtimeCleanup } : {}),
+      ...(loadAdmissionSnapshot
+        ? { loadAdmission: loadAdmissionSnapshot }
+        : {}),
+      ...(hostMemorySnapshot ? { hostMemory: hostMemorySnapshot } : {}),
+      ...(diskSpaceSnapshot ? { diskSpace: diskSpaceSnapshot } : {}),
+      ...(hostResourceLimitsSnapshot
+        ? { hostResources: hostResourceLimitsSnapshot }
+        : {}),
+      ...(nativeScannerStatus
+        ? { nativeScanner: nativeScannerStatus.nativeScanner }
+        : {}),
       process: process.memoryUsage(),
     },
     ...(full ? { full } : {}),
@@ -1134,41 +1704,75 @@ async function buildFullStatus(
   acpSnapshot: AcpHttpSnapshot | undefined,
   sessions: BridgeDaemonStatusSnapshot['sessions'],
 ): Promise<FullDaemonStatus> {
+  const targetRuntime = input.workspaceTarget;
+  const targetWorkspaceCwd =
+    targetRuntime?.workspaceCwd ?? input.boundWorkspace;
   const ctx: WorkspaceRequestContext = {
     route: 'GET /daemon/status',
-    workspaceCwd: input.boundWorkspace,
+    workspaceCwd: targetWorkspaceCwd,
   };
+  const workspaceService = targetRuntime?.workspaceService ?? input.workspace;
+  const toolsBridge = targetRuntime?.bridge ?? input.bridge;
+  const primaryEntry = input.workspaceRegistry?.primaryEntry;
+  const primaryEnv =
+    primaryEntry?.state === 'active'
+      ? primaryEntry.current?.runtime.env
+      : undefined;
+  const envMetadata = targetRuntime ? targetRuntime.env : primaryEnv;
+  const hooksEnvironment =
+    envMetadata === undefined
+      ? undefined
+      : envMetadata.mode === 'runtime-overlay'
+        ? (envMetadata.effectiveEnv ?? {})
+        : envMetadata.effectiveEnv;
   const [mcp, skills, tools, providers, env, preflight, hooks, extensions] =
     await Promise.all([
       collectSection('workspace.mcp', () =>
-        input.workspace.getWorkspaceMcpStatus(ctx),
+        workspaceService.getWorkspaceMcpStatus(ctx),
       ),
       collectSection('workspace.skills', () =>
-        input.workspace.getWorkspaceSkillsStatus(ctx),
+        workspaceService.getWorkspaceSkillsStatus(ctx),
       ),
       collectSection('workspace.tools', () =>
-        input.bridge.getWorkspaceToolsStatus(),
+        toolsBridge.getWorkspaceToolsStatus(),
       ),
       collectSection('workspace.providers', () =>
-        input.workspace.getWorkspaceProvidersStatus(ctx),
+        workspaceService.getWorkspaceProvidersStatus(ctx),
       ),
       collectSection('workspace.env', () =>
-        input.workspace.getWorkspaceEnvStatus(ctx),
+        workspaceService.getWorkspaceEnvStatus(ctx),
       ),
       collectSection('workspace.preflight', () =>
-        input.workspace.getWorkspacePreflightStatus(ctx),
+        workspaceService.getWorkspacePreflightStatus(ctx),
       ),
       collectSection('workspace.hooks', () =>
-        input.workspace.getWorkspaceHooksStatus(ctx),
+        hooksEnvironment !== undefined
+          ? workspaceService.getWorkspaceHooksStatus(ctx, {
+              environment: hooksEnvironment,
+            })
+          : workspaceService.getWorkspaceHooksStatus(ctx),
       ),
       collectSection('workspace.extensions', () =>
-        input.workspace.getWorkspaceExtensionsStatus(ctx),
+        workspaceService.getWorkspaceExtensionsStatus(ctx),
       ),
     ]);
 
+  const managedRuntimes = input.workspaceRegistry?.listManaged?.();
+  const acpMounts = (acpSnapshot?.mounts ?? []).map((mount) => {
+    if (!managedRuntimes) return mount;
+    const runtime = mount.primary
+      ? managedRuntimes.find((r) => r.primary)
+      : managedRuntimes.find((r) => r.workspaceId === mount.workspaceId);
+    if (!runtime) return mount;
+    const activeAcpChildren =
+      runtime.bridge.liveChannelCount ??
+      (runtime.bridge.isChannelLive() ? 1 : 0);
+    return { ...mount, activeAcpChildren };
+  });
+
   return {
     sessions,
-    acpMounts: acpSnapshot?.mounts ?? [],
+    acpMounts,
     acpConnections: acpSnapshot?.connections ?? [],
     workspace: {
       mcp,
@@ -1180,6 +1784,18 @@ async function buildFullStatus(
       hooks,
       extensions,
     },
+    ...(targetRuntime
+      ? {
+          workspaceTarget: {
+            id: targetRuntime.workspaceId,
+            cwd: targetRuntime.workspaceCwd,
+            ...(targetRuntime.displayName !== undefined
+              ? { displayName: targetRuntime.displayName }
+              : {}),
+            primary: targetRuntime.primary,
+          },
+        }
+      : {}),
     auth: {
       supportedDeviceFlowProviders: [...input.supportedDeviceFlowProviders],
       pendingDeviceFlowCount: input.deviceFlowRegistry.listPending().length,
@@ -1233,6 +1849,13 @@ async function withTimeout<T>(
   }
 }
 
+interface QuarantinedChannelEntry {
+  workspaceIndex: number;
+  workspaceCwd: string;
+  internal: boolean;
+  channel: BridgeChannelQuarantineSnapshot;
+}
+
 function pushRuntimeIssues(
   issues: DaemonStatusIssue[],
   acpSnapshot: ReturnType<AcpHttpHandle['registry']['getSnapshot']> | undefined,
@@ -1243,6 +1866,7 @@ function pushRuntimeIssues(
   channelWorkers: readonly ChannelWorkerGroupSnapshot[] | undefined,
   totalAdmissionSnapshot: TotalSessionAdmissionSnapshot | undefined,
   workspaceSnapshots: readonly WorkspaceBridgeStatusSnapshot[],
+  quarantinedEntries: readonly QuarantinedChannelEntry[],
 ): void {
   for (const { workspaceCwd, internal, snapshot } of workspaceSnapshots) {
     if (
@@ -1331,6 +1955,31 @@ function pushRuntimeIssues(
     });
   }
 
+  if (quarantinedEntries.length > 0) {
+    const anyExitUnverified = quarantinedEntries.some(
+      (entry) => entry.channel.exitUnverified,
+    );
+    const reasons = [
+      ...new Set(quarantinedEntries.map((entry) => entry.channel.reason)),
+    ];
+    const single =
+      quarantinedEntries.length === 1 ? quarantinedEntries[0] : undefined;
+    const workspaceCount = new Set(
+      quarantinedEntries.map((entry) => entry.workspaceIndex),
+    ).size;
+    issues.push({
+      code: 'acp_channel_quarantined',
+      severity: anyExitUnverified ? 'error' : 'warning',
+      message: single
+        ? single.channel.exitUnverified
+          ? `ACP channel for ${single.internal ? 'an internal runtime' : single.workspaceCwd} failed exit verification after quarantine termination (${single.channel.reason}); operator action is required.`
+          : `ACP channel for ${single.internal ? 'an internal runtime' : single.workspaceCwd} is quarantined (${single.channel.reason}); new sessions are refused until it settles or drains.`
+        : anyExitUnverified
+          ? `${quarantinedEntries.length} ACP channel(s) across ${workspaceCount} workspace(s) are quarantined (${reasons.join(', ')}) with unverified process exit; operator action is required.`
+          : `${quarantinedEntries.length} ACP channel(s) across ${workspaceCount} workspace(s) are quarantined (${reasons.join(', ')}); new sessions are refused until they settle or drain.`,
+    });
+  }
+
   if (input.opts.rateLimit === true && sumRateHits(rateLimitHits) > 0) {
     issues.push({
       code: 'rate_limit_hits',
@@ -1344,6 +1993,47 @@ function pushRuntimeIssues(
   const workers = groupedWorkers ?? [channelWorker];
   for (const worker of workers) {
     pushChannelWorkerIssues(issues, worker, groupedWorkers !== undefined);
+  }
+  pushChannelRestoreIssues(issues, input.getChannelRestoreFailures?.() ?? []);
+}
+
+// A channel that failed to restore has no worker, so nothing above sees it.
+// One issue per workspace, naming each channel with its own error; the same
+// error is the channel's `runtime.lastError` in the workspace channel list.
+// Exported because the bootstrap status route builds its own response, and
+// boot records are written before the runtime app that serves the other one.
+export function pushChannelRestoreIssues(
+  issues: DaemonStatusIssue[],
+  failures: readonly ChannelRestoreFailure[],
+): void {
+  const byWorkspace = new Map<string, ChannelRestoreFailure[]>();
+  for (const failure of failures) {
+    const list = byWorkspace.get(failure.workspaceCwd) ?? [];
+    list.push(failure);
+    byWorkspace.set(failure.workspaceCwd, list);
+  }
+  for (const [workspaceCwd, list] of byWorkspace) {
+    // Bounded the way the sibling surface bounds the same class of data: a
+    // `serve.channels` list is not length-limited, and this message is
+    // returned on every status poll.
+    const shown = list.slice(0, MAX_CHANNEL_STARTUP_FAILURES);
+    const omitted = list.length - shown.length;
+    issues.push({
+      code: 'channel_restore_failed',
+      severity: 'warning',
+      message:
+        `serve.channels for workspace ${workspaceCwd} were not restored: ` +
+        `${shown
+          .map(
+            (failure) =>
+              `${failure.channel.slice(
+                0,
+                MAX_CHANNEL_STARTUP_FAILURE_CHANNEL_LENGTH,
+              )} (${failure.message})`,
+          )
+          .join('; ')}` +
+        `${omitted > 0 ? `; and ${omitted} more` : ''}.`,
+    });
   }
 }
 
@@ -1639,10 +2329,144 @@ export function listenerMaxConnections(
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
+/**
+ * Fraction of the listener cap reserved for long-lived REST SSE streams.
+ * The remainder is headroom for short requests (`/health`, static assets,
+ * JSON API calls) so SSE accumulation can never silently occupy every
+ * listener slot and take the whole HTTP surface down at accept time.
+ */
+export const SSE_LISTENER_CAP_FRACTION = 0.8;
+
+/**
+ * Effective admission cap for concurrent REST SSE streams (`null` means
+ * unlimited). Without an explicit `maxSseConnections`, the cap derives
+ * from the effective listener cap (80%, at least one stream); a disabled
+ * listener cap disables the derived SSE cap too. An explicit value is
+ * honoured downward but normalised: fractional values floor to at least
+ * one stream (so `0.8` cannot collapse into the enforcement site's
+ * `> 0` "unlimited" gate while status publishes `0`), and the result is
+ * clamped to the listener's headroom ceiling so an explicit cap above the
+ * listener budget cannot silently erase the reserved short-request
+ * headroom. `0` / `Infinity` keep meaning unlimited even when the
+ * listener cap is disabled — an explicit cap still applies in that case.
+ */
+export function sseMaxConnections(
+  listenerCap: number | undefined,
+  sseCap: number | undefined,
+): number | null {
+  const listener = listenerMaxConnections(listenerCap);
+  // At least one stream must be admittable even for tiny listener caps.
+  const ceiling =
+    listener === null
+      ? null
+      : Math.max(1, Math.floor(listener * SSE_LISTENER_CAP_FRACTION));
+  if (sseCap !== undefined) {
+    if (sseCap === 0 || sseCap === Infinity) return null;
+    if (!Number.isFinite(sseCap) || sseCap < 0) return null;
+    const floor = Math.max(1, Math.floor(sseCap));
+    return ceiling === null ? floor : Math.min(ceiling, floor);
+  }
+  return ceiling;
+}
+
+/**
+ * Socket budget of the pairing listeners (local-control and remote-access).
+ * Shared by `local-control/service.ts` and `remote-access.ts` so the budget
+ * and the per-listener SSE clamp derived from it cannot drift.
+ */
+export const PAIRING_LISTENER_MAX_CONNECTIONS = 64;
+
+/**
+ * Admission caps for long-lived stream surfaces (issue #17554). `undefined`
+ * means unlimited. `aggregate` bounds the daemon-wide total across every
+ * surface and listener; `byListener` additionally clamps each listener so
+ * the pairing surfaces keep the same short-request headroom guarantee as
+ * the primary listener.
+ */
+export interface SseAdmissionCaps {
+  aggregate: number | undefined;
+  byListener: Record<ListenerKind, number | undefined>;
+}
+
+/**
+ * Resolve the effective admission caps. The aggregate reuses
+ * {@link sseMaxConnections} unchanged (explicit override floors/clamps;
+ * `0`/`Infinity` and a disabled listener cap derive unlimited). The primary
+ * listener's clamp IS the aggregate — it is already clamped to the primary
+ * listener's headroom ceiling. Each pairing listener clamps at 80% of its
+ * own 64-socket budget while the aggregate is enabled; when the operator
+ * disables the cap, the per-listener clamps are disabled too (parity with
+ * the primary listener's opt-out semantics).
+ */
+export function resolveSseAdmissionCaps(opts: {
+  maxConnections?: number;
+  maxSseConnections?: number;
+}): SseAdmissionCaps {
+  const aggregate =
+    sseMaxConnections(opts.maxConnections, opts.maxSseConnections) ?? undefined;
+  const pairing =
+    aggregate === undefined
+      ? undefined
+      : Math.max(
+          1,
+          Math.floor(
+            PAIRING_LISTENER_MAX_CONNECTIONS * SSE_LISTENER_CAP_FRACTION,
+          ),
+        );
+  return {
+    aggregate,
+    byListener: {
+      primary: aggregate,
+      'local-control': pairing,
+      'remote-access': pairing,
+    },
+  };
+}
+
+/** Status-payload view of the per-listener clamps (`null` = unlimited). */
+export function sseListenerCapsForStatus(
+  listenerCap: number | undefined,
+  sseCap: number | undefined,
+): Record<ListenerKind, number | null> {
+  const { byListener } = resolveSseAdmissionCaps({
+    maxConnections: listenerCap,
+    maxSseConnections: sseCap,
+  });
+  return {
+    primary: byListener.primary ?? null,
+    'local-control': byListener['local-control'] ?? null,
+    'remote-access': byListener['remote-access'] ?? null,
+  };
+}
+
 export function positiveFiniteOrNull(value: number | undefined): number | null {
   return value !== undefined && Number.isFinite(value) && value > 0
     ? value
     : null;
+}
+
+/**
+ * Default writer-stall budget applied when `--writer-idle-timeout-ms` is
+ * unset. The reaper only fires while a write is stuck waiting for `drain`
+ * (the consumer stopped reading and the kernel send buffer is full), so
+ * healthy idle streams — whose 15s heartbeats keep flushing — are never
+ * evicted regardless of this value. 60s bounds how long a stalled writer
+ * can pin a listener slot before it is force-evicted.
+ */
+export const DEFAULT_WRITER_IDLE_TIMEOUT_MS = 60_000;
+
+/**
+ * Resolve the effective writer-stall budget. Unset ⇒ default-on reaper;
+ * an explicit positive value wins; non-positive (direct embeds only — the
+ * CLI flag validates positive integers) disables the reaper. Lives here
+ * (not in the route module) so status surfaces can report the effective
+ * budget without importing route code.
+ */
+export function resolveWriterIdleBudgetMs(
+  flagValue: number | undefined,
+): number {
+  if (flagValue === undefined) return DEFAULT_WRITER_IDLE_TIMEOUT_MS;
+  return flagValue > 0 ? flagValue : 0;
 }
 
 function zeroRateHits(): Record<RateLimitTier, number> {

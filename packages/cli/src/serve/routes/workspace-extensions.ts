@@ -4,46 +4,76 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { registerManagedPackagePreparation } from './managed-package-preparation.js';
 import * as crypto from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { isWithinRoot } from '@qwen-code/settings/config/path-comparison.js';
+import { MANAGED_PACKAGE_MAX_ARCHIVE_BYTES } from '@qwen-code/qwen-code-core/extension/managed-package.js';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {
-  parseInstallSource,
-  redactUrlCredentials,
-  getErrorMessage,
-  SettingScope,
-  type Extension,
-  type ExtensionInstallMetadata,
-  type ExtensionManager,
-  type ClaudeMarketplaceConfig,
-  type ExtensionSetting,
-  type ExtensionCredentialPersistence,
-  type ExtensionGitCredential,
-  ExtensionNotUpdatableError,
-  isSupportedArchiveUrl,
+import type {
+  Extension,
+  ExtensionInstallMetadata,
+  ExtensionManager,
+  ExtensionStoreSnapshot,
+  ClaudeMarketplaceConfig,
+  ExtensionSetting,
+  ExtensionCredentialPersistence,
+  ExtensionGitCredential,
 } from '@qwen-code/qwen-code-core';
+import { parseInstallSource } from '@qwen-code/qwen-code-core/extension/marketplace.js';
+import { redactUrlCredentials } from '@qwen-code/qwen-code-core/extension/redaction.js';
+import { getErrorMessage } from '@qwen-code/qwen-code-core/utils/errors.js';
+import {
+  SettingScope,
+  ExtensionNotUpdatableError,
+  resolveDeclaredExtensionId,
+} from '@qwen-code/qwen-code-core/extension/extensionManager.js';
+import { canonicalizeWorkspacePath } from '@qwen-code/qwen-code-core/extension/extension-store.js';
+import {
+  collectDeclaredExtensionIds,
+  getWorkspaceManifestRevision,
+  readWorkspaceExtensionsManifest,
+} from '@qwen-code/qwen-code-core/extension/workspace-extension-manifest.js';
+import { isSupportedArchiveUrl } from '@qwen-code/qwen-code-core/extension/github.js';
+import {
+  qualifySkillName,
+  validateSkillName,
+} from '@qwen-code/qwen-code-core/skills/types.js';
+import { isNpmPackage } from '@qwen-code/qwen-code-core/extension/npm.js';
 import express, {
   type Application,
   type Request,
   type RequestHandler,
   type Response,
 } from 'express';
-import { writeStderrLine } from '../../utils/stdioHelpers.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
+import { loadSettings } from '@qwen-code/settings/config/settings.js';
+import {
+  lookupSkillDisablement,
+  resolveSkillSettings,
+} from '@qwen-code/serve/support/config/skill-settings.js';
 import type { AcpSessionBridge } from '../acp-session-bridge.js';
 import { createFifoTaskQueue } from '../extension-operation-scheduler.js';
 import { isBlockedAuthProviderHost } from '../server/auth-provider-helpers.js';
 import type { SendBridgeError } from '../server/error-response.js';
 import type { safeBody as safeBodyType } from '../server/request-helpers.js';
 import {
+  MAX_SKILL_NAME_LENGTH,
+  parseRefreshSessionIds,
+} from '../server/request-helpers.js';
+import {
+  isPortableAbsolutePath,
   requireTrustedWorkspaceRuntime,
   resolveWorkspaceRuntimeFromParam,
   sendGenerationClosedError,
   sendUntrustedWorkspaceResponse,
 } from '../workspace-route-runtime.js';
-import type {
-  WorkspaceRegistry,
-  WorkspaceRuntime,
+import {
+  WorkspaceGenerationClosedError,
+  type WorkspaceRegistry,
+  type WorkspaceRuntime,
 } from '../workspace-registry.js';
 import type { ConversationRuntimeActivityGate } from '../conversations/conversation-runtime-activity.js';
 import type { DaemonWorkspaceService } from '../workspace-service/index.js';
@@ -66,11 +96,153 @@ const EXTENSION_INTERACTIVE_PREPARE_DEADLINE_MS =
 const EXTENSION_UPDATE_CHECK_DEADLINE_MS = 2 * 60_000;
 const EXTENSION_ARCHIVE_UPLOAD_LIMIT = '10mb';
 const MAX_EXTENSION_BATCH_SIZE = 100;
+const MAX_EXTENSION_SOURCE_DIGEST_BYTES = 256;
+
+const hasControlCharacter = (value: string): boolean =>
+  Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+  });
+
+const parseOptionalSourceDigest = (
+  value: unknown,
+  res: Response,
+): string | undefined | null => {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'string' ||
+    value.trim().length === 0 ||
+    Buffer.byteLength(value, 'utf8') > MAX_EXTENSION_SOURCE_DIGEST_BYTES ||
+    hasControlCharacter(value)
+  ) {
+    res.status(400).json({
+      error:
+        '`sourceDigest` must be a non-empty string without control characters',
+    });
+    return null;
+  }
+  return value;
+};
+
+const parseSuppressGlobalFallback = (
+  req: Request,
+  res: Response,
+  safeBody: SafeBody,
+  allowQuery: boolean,
+): boolean | undefined | null => {
+  const bodyValue = safeBody(req)['suppressGlobalFallback'];
+  if (bodyValue !== undefined && typeof bodyValue !== 'boolean') {
+    res
+      .status(400)
+      .json({ error: '`suppressGlobalFallback` must be a boolean' });
+    return null;
+  }
+  if (!allowQuery) {
+    return bodyValue;
+  }
+  const rawQuery = req.query['suppressGlobalFallback'];
+  if (rawQuery === undefined) {
+    return bodyValue;
+  }
+  if (rawQuery !== 'true' && rawQuery !== 'false') {
+    res
+      .status(400)
+      .json({ error: '`suppressGlobalFallback` must be a boolean' });
+    return null;
+  }
+  const queryValue = rawQuery === 'true';
+  if (bodyValue !== undefined && bodyValue !== queryValue) {
+    res.status(400).json({
+      error: '`suppressGlobalFallback` query and body values must match',
+    });
+    return null;
+  }
+  return queryValue;
+};
 
 const extensionArchiveBodyParser = express.raw({
   type: 'application/octet-stream',
   limit: EXTENSION_ARCHIVE_UPLOAD_LIMIT,
 });
+
+// Snapshot the exact bytes we verify. The caller can move or replace the
+// upload while preparation runs, and extraction opens its input by name.
+async function snapshotLocalZip(
+  source: string,
+  digest: string,
+  destination: string,
+  signal: AbortSignal,
+) {
+  const file = await fs.open(
+    source,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+  );
+  try {
+    const stat = await file.stat();
+    if (
+      !stat.isFile() ||
+      !stat.size ||
+      stat.size > MANAGED_PACKAGE_MAX_ARCHIVE_BYTES ||
+      (await fs.realpath(source)) !== source
+    ) {
+      throw new Error('Invalid local extension archive.');
+    }
+    const current = await fs.stat(source);
+    if (current.dev !== stat.dev || current.ino !== stat.ino) {
+      throw new Error('Local extension archive changed during staging.');
+    }
+    const hash = crypto.createHash('sha256');
+    const stream = file.createReadStream({
+      autoClose: false,
+      end: stat.size - 1,
+    });
+    const output = await fs.open(destination, 'wx', 0o600);
+    try {
+      for await (const chunk of stream) {
+        hash.update(chunk);
+        await output.writeFile(chunk, { signal });
+      }
+    } finally {
+      await output.close();
+    }
+    if (stream.bytesRead !== stat.size || hash.digest('hex') !== digest) {
+      throw new Error('Local extension archive digest did not match.');
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+const assertDaemonExtensionInstallSource = (
+  installMetadata: ExtensionInstallMetadata,
+  source: string,
+  ref: string | undefined,
+  autoUpdate: boolean | undefined,
+): void => {
+  if (installMetadata.type === 'local') {
+    if (!path.isAbsolute(source)) {
+      throw new Error(
+        'Local extension sources must be absolute daemon-host paths; relative paths are not supported over the daemon endpoint.',
+      );
+    }
+    if (ref || autoUpdate) {
+      throw new Error(
+        '`ref` and `autoUpdate` are not applicable for local extensions.',
+      );
+    }
+    return;
+  }
+  if (
+    installMetadata.type === 'git' ||
+    installMetadata.type === 'github-release' ||
+    installMetadata.type === 'npm'
+  ) {
+    return;
+  }
+  throw new Error(
+    'Only GitHub, Git, npm, and absolute local path extension installs are supported over the daemon endpoint.',
+  );
+};
 
 const parseExtensionArchiveFilename = (
   value: unknown,
@@ -260,11 +432,6 @@ const parseExtensionInstallSource = (
     }
     return { source };
   }
-  const hasControlCharacter = (value: string): boolean =>
-    Array.from(value).some((character) => {
-      const code = character.charCodeAt(0);
-      return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
-    });
   if (hasControlCharacter(source)) {
     res.status(400).json({ error: '`source` credentials are invalid' });
     return null;
@@ -309,9 +476,7 @@ const validateExtensionSourceMetadata = (
   const parsed = parsePotentialSourceUrl(installMetadata.source);
   return (
     !!parsed &&
-    (installMetadata.networkPolicy === 'public'
-      ? parsed.protocol === 'https:'
-      : parsed.protocol === 'https:' || parsed.protocol === 'ssh:') &&
+    parsed.protocol === 'https:' &&
     !isBlockedAuthProviderHost(parsed.hostname)
   );
 };
@@ -335,6 +500,131 @@ const findLoadedExtension = (
   );
 };
 
+const parseExtensionSkillStates = (
+  req: Request,
+  res: Response,
+): Array<{ name: string; state: 'enabled' | 'disabled' }> | undefined => {
+  const rawBody: unknown = req.body;
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    res.status(400).json({
+      error: 'Extension state update must be an object',
+      code: 'invalid_extension_skill_states',
+    });
+    return undefined;
+  }
+  const body = rawBody as Record<string, unknown>;
+  if (Object.keys(body).some((key) => key !== 'skills')) {
+    res.status(400).json({
+      error: 'Only the skills resource group is supported',
+      code: 'unsupported_extension_state_group',
+    });
+    return undefined;
+  }
+  const skills = body['skills'];
+  if (
+    !Array.isArray(skills) ||
+    skills.length < 1 ||
+    skills.length > MAX_EXTENSION_BATCH_SIZE
+  ) {
+    res.status(400).json({
+      error: `\`skills\` must contain between 1 and ${MAX_EXTENSION_BATCH_SIZE} states`,
+      code: 'invalid_extension_skill_states',
+    });
+    return undefined;
+  }
+  const updates: Array<{ name: string; state: 'enabled' | 'disabled' }> = [];
+  const names = new Set<string>();
+  for (const raw of skills as unknown[]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      res.status(400).json({ error: 'Invalid skill state' });
+      return undefined;
+    }
+    const item = raw as Record<string, unknown>;
+    const name = typeof item['name'] === 'string' ? item['name'].trim() : '';
+    const state = item['state'];
+    try {
+      validateSkillName(name);
+      if (name.length > MAX_SKILL_NAME_LENGTH) {
+        throw new Error(
+          `Skill name exceeds ${MAX_SKILL_NAME_LENGTH} characters`,
+        );
+      }
+      if (state !== 'enabled' && state !== 'disabled') {
+        throw new Error('Skill state must be enabled or disabled');
+      }
+      const normalized = name.toLowerCase();
+      if (names.has(normalized))
+        throw new Error(`Duplicate skill name "${name}"`);
+      names.add(normalized);
+      updates.push({ name, state });
+    } catch (error) {
+      res.status(400).json({
+        error: getErrorMessage(error),
+        code: 'invalid_extension_skill_states',
+      });
+      return undefined;
+    }
+  }
+  return updates;
+};
+
+const buildExtensionSkillStates = (
+  manager: ExtensionManager,
+  extension: Extension,
+  snapshot: ExtensionStoreSnapshot,
+  runtime: WorkspaceRuntime,
+): NonNullable<ExtensionMutationEvent['resourceStates']>['skills'] => {
+  const settings = resolveSkillSettings(
+    loadSettings(runtime.workspaceCwd, {
+      consumeCorruptionEnvVars: false,
+      skipLoadEnvironment: true,
+      skipWorkspaceSettings: !runtime.trusted,
+      workspaceTrusted: runtime.trusted,
+      preserveInvalidWorkspaceSettings: true,
+    }),
+  );
+  const parentEnabled =
+    extension.isActive &&
+    manager.getExtensionActivationFromSnapshot(
+      extension.id,
+      snapshot,
+      runtime.workspaceCwd,
+    ).effective === 'enabled';
+  return (extension.skills ?? []).map((skill) => {
+    // The registry identity this skill will have once registered. The store
+    // and the manifest defaults below keep using the authored name.
+    const registryName = qualifySkillName(extension.name, skill.name);
+    const internal = manager.getExtensionSkillState(
+      extension.id,
+      skill.name,
+      runtime.workspaceCwd,
+      snapshot,
+    );
+    const disablement = lookupSkillDisablement(settings.disablements, {
+      name: registryName,
+      authoredName: skill.name,
+    });
+    const disabledReason = !parentEnabled
+      ? 'inactive_extension'
+      : (disablement?.reason ??
+        // A grant matches the registry identity only, so a legacy bare
+        // `skills.enabled` entry no longer opts an extension skill in.
+        (!settings.enabledNames.has(registryName.trim().toLowerCase()) &&
+        !(internal.workspaceEnabled ?? internal.defaultEnabled)
+          ? 'default'
+          : undefined));
+    return {
+      name: skill.name,
+      ...internal,
+      effectiveEnabled: !disabledReason,
+      ...(disabledReason ? { disabledReason } : {}),
+      ...(parentEnabled && disablement?.lockedScope
+        ? { lockedScope: disablement.lockedScope }
+        : {}),
+    };
+  });
+};
+
 interface RegisterWorkspaceExtensionRoutesDeps {
   boundWorkspace: string;
   bridge: AcpSessionBridge;
@@ -345,9 +635,19 @@ interface RegisterWorkspaceExtensionRoutesDeps {
   maxExtensionOperationHistory?: number;
   isWorkspaceTrusted?: () => boolean;
   captureGenerationAssertion?: () => (() => void) | undefined;
+  /**
+   * The primary runtime's resolved environment, forwarded to the primary
+   * workspace's controller so its telemetry consent and proxy reads resolve
+   * against that runtime instead of the daemon's shared `process.env`.
+   */
+  env?: Readonly<NodeJS.ProcessEnv>;
   // Enables V2 workspace projection and targeted reconciliation routes.
   workspaceRegistry?: WorkspaceRegistry;
   conversationRuntimeActivity?: ConversationRuntimeActivityGate;
+  /** Run one reconciliation pass immediately (used when the 30s lazy timer triggers first load). */
+  runInitialReconcile?: boolean;
+  /** Register the reconciler stop hook (and optional manual trigger) with the caller instead of overwriting `app.locals`. */
+  onReconcilerStop?: (stop: () => void, reconcileNow: () => void) => void;
 }
 
 /**
@@ -364,7 +664,7 @@ type ResolveController = (
 export function registerWorkspaceExtensionRoutes(
   app: Application,
   deps: RegisterWorkspaceExtensionRoutesDeps,
-): void {
+): () => Promise<void> {
   const {
     boundWorkspace,
     bridge,
@@ -394,6 +694,18 @@ export function registerWorkspaceExtensionRoutes(
       ...(ws === boundWorkspace && deps.captureGenerationAssertion
         ? { captureGenerationAssertion: deps.captureGenerationAssertion }
         : {}),
+      // `deps.env` is the PRIMARY runtime's environment. Restricting it to the
+      // primary controller is a construction-time guard, not the whole
+      // scoping: that one controller also builds managers for OTHER hosted
+      // workspaces (`createExtensionManager(runtime.workspaceCwd, …)`), and it
+      // re-checks per manager, applying the env only when `workspaceDir ===
+      // boundWorkspace`. A secondary workspace therefore never resolves
+      // anything from the primary's env: its proxy comes from its own settings
+      // alone, and its consent from its own settings plus a daemon-wide
+      // ambient opt-out — an ambient opt-IN is not its choice and is refused
+      // (see `consentEnv` in `workspace-extensions-controller.ts`). It does
+      // not get its own runtime env either, which is not visible from here.
+      ...(ws === boundWorkspace && deps.env ? { env: deps.env } : {}),
       ...(maxExtensionOperationHistory === undefined
         ? {}
         : { maxExtensionOperationHistory }),
@@ -565,11 +877,54 @@ export function registerWorkspaceExtensionRoutes(
     };
   };
   const appliedGenerationByWorkspaceId = new Map<string, number>();
+  const appliedManifestRevisionByWorkspaceId = new Map<string, string | null>();
+  const manifestStateByWorkspaceId = new Map<
+    string,
+    { revision: string | null; bump: number }
+  >();
+  const desiredWorkspaceState = (
+    runtime: WorkspaceRuntime,
+    storeGeneration: number,
+  ): {
+    desiredGeneration: number;
+    desiredManifestRevision: string | null;
+    storeGeneration: number;
+  } => {
+    const revision = getWorkspaceManifestRevision(
+      runtime.workspaceCwd,
+      runtime.trusted,
+    );
+    const prev = manifestStateByWorkspaceId.get(runtime.workspaceId);
+    let bump = prev?.bump ?? 0;
+    if (!prev) {
+      const initialApplied = appliedGenerationByWorkspaceId.has(
+        runtime.workspaceId,
+      )
+        ? (appliedManifestRevisionByWorkspaceId.get(runtime.workspaceId) ??
+          null)
+        : revision;
+      if (initialApplied !== revision) bump += 1;
+      manifestStateByWorkspaceId.set(runtime.workspaceId, { revision, bump });
+    } else if (prev.revision !== revision) {
+      bump += 1;
+      manifestStateByWorkspaceId.set(runtime.workspaceId, { revision, bump });
+    }
+    return {
+      desiredGeneration: storeGeneration + bump,
+      desiredManifestRevision: revision,
+      storeGeneration,
+    };
+  };
   const onRuntimeReconciled = (
     runtime: WorkspaceRuntime,
-    generation: number,
+    desiredGeneration: number,
+    desiredManifestRevision: string | null,
   ): void => {
-    appliedGenerationByWorkspaceId.set(runtime.workspaceId, generation);
+    appliedGenerationByWorkspaceId.set(runtime.workspaceId, desiredGeneration);
+    appliedManifestRevisionByWorkspaceId.set(
+      runtime.workspaceId,
+      desiredManifestRevision,
+    );
   };
   const globalReconciliationOptions = () =>
     workspaceRegistry
@@ -577,14 +932,7 @@ export function registerWorkspaceExtensionRoutes(
           refreshRuntimes: () => workspaceRegistry.listAll(),
           reserveRuntimeReconciliation,
           onRuntimeReconciled,
-        }
-      : {};
-  const workspaceReconciliationOptions = () =>
-    workspaceRegistry
-      ? {
-          refreshRuntimes: [workspaceRegistry.primary],
-          reserveRuntimeReconciliation,
-          onRuntimeReconciled,
+          captureDesiredState: desiredWorkspaceState,
         }
       : {};
   const mutationClientBridges = (
@@ -600,8 +948,9 @@ export function registerWorkspaceExtensionRoutes(
   if (workspaceRegistry) {
     let observedGeneration: number | undefined;
     let reconciling = false;
+    let stopped = false;
     const reconcileExternalGeneration = async (): Promise<void> => {
-      if (reconciling) return;
+      if (stopped || reconciling) return;
       reconciling = true;
       try {
         const manager = primaryController.createExtensionManager(
@@ -612,10 +961,16 @@ export function registerWorkspaceExtensionRoutes(
           .generation;
         const pendingRuntimes = workspaceRegistry
           .listAll()
+          .map((runtime) => ({
+            runtime,
+            desired: desiredWorkspaceState(runtime, generation),
+          }))
           .filter(
-            (runtime) =>
+            ({ runtime, desired }) =>
               (appliedGenerationByWorkspaceId.get(runtime.workspaceId) ?? 0) !==
-              generation,
+                desired.desiredGeneration ||
+              (appliedManifestRevisionByWorkspaceId.get(runtime.workspaceId) ??
+                null) !== desired.desiredManifestRevision,
           );
         if (generation === observedGeneration && pendingRuntimes.length === 0)
           return;
@@ -625,7 +980,7 @@ export function registerWorkspaceExtensionRoutes(
           runtimeReconciliationQueue.run(
             async () =>
               await Promise.allSettled(
-                runtimes.map(async (runtime) => {
+                runtimes.map(async ({ runtime }) => {
                   runtime.workspaceService.invalidateWorkspaceSkillsStatus();
                   try {
                     const result =
@@ -645,12 +1000,16 @@ export function registerWorkspaceExtensionRoutes(
           ? await deps.conversationRuntimeActivity.run(reconcile)
           : await reconcile();
         results.forEach((result, index) => {
+          const entry = runtimes[index]!;
           if (result.status === 'fulfilled') {
-            const workspaceId = runtimes[index]!.workspaceId;
-            appliedGenerationByWorkspaceId.set(workspaceId, generation);
+            onRuntimeReconciled(
+              entry.runtime,
+              entry.desired.desiredGeneration,
+              entry.desired.desiredManifestRevision,
+            );
           } else {
             writeStderrLine(
-              `qwen serve: extension generation reconciliation failed for workspace ${runtimes[index]!.workspaceId}: ${redactUrlCredentials(
+              `qwen serve: extension generation reconciliation failed for workspace ${entry.runtime.workspaceId}: ${redactUrlCredentials(
                 result.reason instanceof Error
                   ? result.reason.message
                   : String(result.reason),
@@ -679,12 +1038,31 @@ export function registerWorkspaceExtensionRoutes(
       30_000,
     );
     generationPoller.unref();
-    (
-      app.locals as { stopExtensionGenerationReconciler?: () => void }
-    ).stopExtensionGenerationReconciler = () => clearInterval(generationPoller);
+    const stopReconciler = () => {
+      stopped = true;
+      clearInterval(generationPoller);
+    };
+    if (deps.onReconcilerStop) {
+      deps.onReconcilerStop(stopReconciler, () => {
+        void reconcileExternalGeneration();
+      });
+    } else {
+      (
+        app.locals as { stopExtensionGenerationReconciler?: () => void }
+      ).stopExtensionGenerationReconciler = stopReconciler;
+    }
+    if (deps.runInitialReconcile) {
+      void reconcileExternalGeneration();
+    }
   }
 
-  const registerFor = (base: string, resolve: ResolveController): void => {
+  const registerFor = (base: string, resolve: ResolveController) => {
+    const stopPreparation = registerManagedPackagePreparation(
+      app,
+      base,
+      resolve,
+      mutate,
+    );
     // GET {base} — read-only installed extension status.
     app.get(base, async (req, res) => {
       const assertGenerationOpen = deps.captureGenerationAssertion?.();
@@ -697,6 +1075,43 @@ export function registerWorkspaceExtensionRoutes(
         res.status(200).json(status);
       } catch (err) {
         sendBridgeError(res, err, { route: `GET ${base}` });
+      }
+    });
+
+    app.get(`${base}/summary`, async (req, res) => {
+      const assertGenerationOpen = deps.captureGenerationAssertion?.();
+      const ctrl = resolve(req, res, false);
+      if (!ctrl) return;
+      try {
+        assertGenerationOpen?.();
+        const status = await ctrl.buildLocalExtensionSummaries();
+        assertGenerationOpen?.();
+        res.status(200).json(status);
+      } catch (err) {
+        sendBridgeError(res, err, { route: `GET ${base}/summary` });
+      }
+    });
+
+    app.get(`${base}/:name/details`, async (req, res) => {
+      const assertGenerationOpen = deps.captureGenerationAssertion?.();
+      const ctrl = resolve(req, res, false);
+      if (!ctrl) return;
+      try {
+        assertGenerationOpen?.();
+        const extension = await ctrl.buildLocalExtensionDetails(
+          req.params['name']!,
+        );
+        assertGenerationOpen?.();
+        if (!extension) {
+          res.status(404).json({
+            error: 'Extension not found',
+            code: 'extension_not_found',
+          });
+          return;
+        }
+        res.status(200).json(extension);
+      } catch (err) {
+        sendBridgeError(res, err, { route: `GET ${base}/:name/details` });
       }
     });
 
@@ -1073,25 +1488,16 @@ export function registerWorkspaceExtensionRoutes(
           return;
         }
         const localSource =
-          /^[A-Za-z]:[\\/]/.test(sourceValue) ||
-          sourceValue.startsWith('/') ||
-          sourceValue.startsWith('.');
+          isPortableAbsolutePath(sourceValue) || sourceValue.startsWith('.');
         if (localSource) {
           try {
-            const metadata = await parseInstallSource(sourceValue, {
-              networkPolicy: 'public',
-            });
-            if (
-              metadata.type !== 'git' &&
-              metadata.type !== 'github-release' &&
-              metadata.type !== 'npm'
-            ) {
-              res.status(400).json({
-                error:
-                  'Only GitHub, Git, and npm extension installs are supported over the daemon endpoint.',
-              });
-              return;
-            }
+            const metadata = await parseInstallSource(sourceValue);
+            assertDaemonExtensionInstallSource(
+              metadata,
+              sourceValue,
+              refValue,
+              autoUpdateValue,
+            );
           } catch (error) {
             const message =
               error instanceof Error ? error.message : 'Invalid install source';
@@ -1106,7 +1512,8 @@ export function registerWorkspaceExtensionRoutes(
             return;
           }
         }
-        const npmSource = sourceValue.startsWith('@');
+        const npmSource =
+          sourceValue.startsWith('@') || isNpmPackage(sourceValue);
         const remoteSource =
           npmSource ||
           sourceValue.startsWith('https://') ||
@@ -1140,19 +1547,14 @@ export function registerWorkspaceExtensionRoutes(
           res,
           async (extensionManager, _signal, context, operationId) => {
             const prepared = await context!.prepare(async (signal) => {
-              const installMetadata = await parseInstallSource(sourceValue, {
-                networkPolicy: 'public',
-              });
+              const installMetadata = await parseInstallSource(sourceValue);
 
-              if (
-                installMetadata.type !== 'git' &&
-                installMetadata.type !== 'github-release' &&
-                installMetadata.type !== 'npm'
-              ) {
-                throw new Error(
-                  'Only GitHub, Git, and npm extension installs are supported over the daemon endpoint.',
-                );
-              }
+              assertDaemonExtensionInstallSource(
+                installMetadata,
+                sourceValue,
+                refValue,
+                autoUpdateValue,
+              );
               if (
                 gitCredential &&
                 installMetadata.type !== 'git' &&
@@ -1300,6 +1702,10 @@ export function registerWorkspaceExtensionRoutes(
               await ctrl.preparationQueue.run(task, {
                 signal: deadline.signal,
               }),
+            // These routes update the workspace-selected copy, so they must
+            // not report the state of a shadowed global primary that the
+            // update routes cannot reach.
+            extensionManager.getLoadedExtensions(),
           );
           const states = updateStates;
           res.status(200).json({ states });
@@ -1316,6 +1722,8 @@ export function registerWorkspaceExtensionRoutes(
       const ctrl = resolve(req, res, true);
       if (!ctrl) return;
       try {
+        const input = parseRefreshSessionIds(req.body, res, bridge);
+        if (!input) return;
         if (
           !ctrl.validateExtensionMutationClient(req, res, {
             requireClientId: false,
@@ -1326,7 +1734,9 @@ export function registerWorkspaceExtensionRoutes(
         const releaseOperationSlot = ctrl.acquireOperationSlot(res);
         if (!releaseOperationSlot) return;
         try {
-          const result = await ctrl.refreshExtensionsForAllSessions();
+          const result = await ctrl.refreshExtensionsForAllSessions(
+            input.sessionIds,
+          );
           res.status(200).json(result);
         } finally {
           releaseOperationSlot();
@@ -1378,9 +1788,7 @@ export function registerWorkspaceExtensionRoutes(
               return { status: 'enabled', name: extension.name };
             },
             {
-              ...(scope === SettingScope.User
-                ? globalReconciliationOptions()
-                : workspaceReconciliationOptions()),
+              skipRefresh: true,
             },
           );
         } catch (err) {
@@ -1431,9 +1839,7 @@ export function registerWorkspaceExtensionRoutes(
               return { status: 'disabled', name: extension.name };
             },
             {
-              ...(scope === SettingScope.User
-                ? globalReconciliationOptions()
-                : workspaceReconciliationOptions()),
+              skipRefresh: true,
             },
           );
         } catch (err) {
@@ -1586,10 +1992,11 @@ export function registerWorkspaceExtensionRoutes(
         sendBridgeError(res, err, { route: `DELETE ${base}/:name` });
       }
     });
+    return stopPreparation;
   };
 
   // Legacy singular routes bound to the primary workspace (behavior unchanged).
-  registerFor('/workspace/extensions', (_req, res, requireTrust) => {
+  const resolvePrimary: ResolveController = (_req, res, requireTrust) => {
     try {
       deps.captureGenerationAssertion?.()?.();
     } catch (error) {
@@ -1601,7 +2008,8 @@ export function registerWorkspaceExtensionRoutes(
       return null;
     }
     return primaryController;
-  });
+  };
+  const stopPreparation = registerFor('/workspace/extensions', resolvePrimary);
 
   const extensionById = (
     manager: ExtensionManager,
@@ -1666,12 +2074,17 @@ export function registerWorkspaceExtensionRoutes(
       context?: ExtensionOperationContext,
     ) => Promise<ExtensionMutationEvent>,
     options: {
+      // Also selects the bridges the mutation client id is validated against,
+      // so it stays load-bearing on routes that pass `skipRefresh: true`.
       refreshRuntimes?:
         | readonly WorkspaceRuntime[]
         | (() => readonly WorkspaceRuntime[]);
       skipRefresh?: boolean;
+      skillsOnly?: boolean;
+      sessionIds?: readonly string[];
       deadlineMs?: number;
       assertGenerationOpen?: () => void;
+      targetRuntime?: WorkspaceRuntime;
     } = {},
   ): void => {
     if (
@@ -1682,6 +2095,19 @@ export function registerWorkspaceExtensionRoutes(
     ) {
       return;
     }
+    const rawWait = req.query['waitForTurnDrainMs'];
+    if (
+      rawWait !== undefined &&
+      (typeof rawWait !== 'string' ||
+        !/^\d{1,6}$/.test(rawWait) ||
+        Number(rawWait) > 300_000)
+    ) {
+      res.status(400).json({
+        code: 'invalid_turn_drain_wait',
+        error: 'waitForTurnDrainMs must be an integer between 0 and 300000',
+      });
+      return;
+    }
     primaryController.runQueuedExtensionMutation(
       operation,
       failureContext,
@@ -1689,8 +2115,45 @@ export function registerWorkspaceExtensionRoutes(
       run,
       {
         manager,
+        waitForTurnDrainMs: Number(rawWait ?? 0),
         operationBasePath: '/extensions/operations',
-        onRuntimeReconciled,
+        onRuntimeReconciled: (
+          runtime,
+          desiredGeneration,
+          desiredManifestRevision,
+          storeGeneration,
+        ) => {
+          const applied = appliedGenerationByWorkspaceId.get(
+            runtime.workspaceId,
+          );
+          // A skill refresh cannot certify an earlier failed full refresh; it
+          // may only certify its own single store-generation advance over a
+          // fully applied runtime, or a runtime already at the desired
+          // generation.
+          if (
+            options.skillsOnly &&
+            applied !== desiredGeneration - 1 &&
+            applied !== desiredGeneration
+          )
+            return;
+          const appliedRevision =
+            appliedManifestRevisionByWorkspaceId.get(runtime.workspaceId) ??
+            null;
+          // A skills-only refresh applies the store generation but not the
+          // manifest revision. Do not fold a pending manifest bump into the
+          // applied generation, or desired/applied generations become equal
+          // while the declaration is still unapplied.
+          const certifiedGeneration =
+            options.skillsOnly && appliedRevision !== desiredManifestRevision
+              ? storeGeneration
+              : desiredGeneration;
+          onRuntimeReconciled(
+            runtime,
+            certifiedGeneration,
+            options.skillsOnly ? appliedRevision : desiredManifestRevision,
+          );
+        },
+        captureDesiredState: desiredWorkspaceState,
         reserveRuntimeReconciliation,
         ...options,
       },
@@ -1699,15 +2162,18 @@ export function registerWorkspaceExtensionRoutes(
 
   app.get('/extensions', async (_req, res) => {
     try {
+      // Catalog-scoped and single-use: the manifest-only catalog never
+      // touches the manager's cache or fingerprint baseline, so nothing here
+      // may read skills/commands/agents/hooks off the returned entries.
       const manager = primaryController.createExtensionManager(
         boundWorkspace,
         true,
       );
-      const snapshot = await manager.refreshCacheWithSnapshot();
+      const { snapshot, extensions } = await manager.refreshCatalogSnapshot();
       res.status(200).json({
         v: 1,
         generation: snapshot.generation,
-        extensions: manager.getLoadedExtensions().map((extension) => {
+        extensions: extensions.map((extension) => {
           const policy = snapshot.extensions[extension.id];
           return {
             id: extension.id,
@@ -1784,6 +2250,7 @@ export function registerWorkspaceExtensionRoutes(
         };
       },
       {
+        skipRefresh: true,
         ...(workspaceRegistry
           ? { refreshRuntimes: () => workspaceRegistry.listAll() }
           : {}),
@@ -1828,6 +2295,7 @@ export function registerWorkspaceExtensionRoutes(
           };
         },
         {
+          skipRefresh: true,
           ...(workspaceRegistry
             ? { refreshRuntimes: () => workspaceRegistry.listAll() }
             : {}),
@@ -1845,6 +2313,8 @@ export function registerWorkspaceExtensionRoutes(
     const allowPreRelease = body['allowPreRelease'];
     const registry = body['registry'];
     const credentialPersistence = body['credentialPersistence'];
+    const sourceDigest = parseOptionalSourceDigest(body['sourceDigest'], res);
+    if (sourceDigest === null) return;
     if (typeof source !== 'string' || !source) {
       res.status(400).json({ error: 'Missing or invalid source' });
       return;
@@ -1906,16 +2376,64 @@ export function registerWorkspaceExtensionRoutes(
       return;
     }
     const activationRecord = activation as Record<string, unknown>;
+    const versioned = activationRecord['versioned'];
+    const declarationOwnedParam = activationRecord['declarationOwned'];
+    if (versioned !== undefined && typeof versioned !== 'boolean') {
+      res
+        .status(400)
+        .json({ error: '`activation.versioned` must be a boolean' });
+      return;
+    }
+    if (
+      declarationOwnedParam !== undefined &&
+      typeof declarationOwnedParam !== 'boolean'
+    ) {
+      res
+        .status(400)
+        .json({ error: '`activation.declarationOwned` must be a boolean' });
+      return;
+    }
+    if (
+      versioned === true &&
+      declarationOwnedParam !== false &&
+      gitCredential !== undefined
+    ) {
+      res.status(400).json({
+        error:
+          '`activation.declarationOwned` is not supported for credentialed Git install sources',
+      });
+      return;
+    }
     let initialActivation:
       | { scope: 'user' }
-      | { scope: 'workspace'; workspacePath: string };
+      | {
+          scope: 'workspace';
+          workspacePath: string;
+          versioned?: true;
+          declarationOwned?: boolean;
+        };
+    let targetRuntime: WorkspaceRuntime | undefined;
     if (activationRecord['scope'] === 'user') {
+      if (versioned !== undefined || declarationOwnedParam !== undefined) {
+        res.status(400).json({
+          error:
+            '`activation.versioned` and `declarationOwned` require workspace scope',
+        });
+        return;
+      }
       initialActivation = { scope: 'user' };
     } else if (
       activationRecord['scope'] === 'workspace' &&
       typeof activationRecord['workspaceId'] === 'string' &&
       workspaceRegistry
     ) {
+      if (versioned !== true && declarationOwnedParam !== undefined) {
+        res.status(400).json({
+          error:
+            '`activation.declarationOwned` requires `activation.versioned: true`',
+        });
+        return;
+      }
       const runtime = workspaceRegistry.getByWorkspaceId(
         activationRecord['workspaceId'],
       );
@@ -1927,16 +2445,35 @@ export function registerWorkspaceExtensionRoutes(
         return;
       }
       if (!requireTrustedWorkspaceRuntime(runtime, res)) return;
-      initialActivation = {
-        scope: 'workspace',
-        workspacePath: runtime.workspaceCwd,
-      };
+      if (versioned === true && runtime.routeFileSystemFactory.sshWorkspace) {
+        res.status(501).json({
+          code: 'ssh_workspace_operation_unsupported',
+          error: 'Versioned extension installs do not support SSH workspaces.',
+        });
+        return;
+      }
+      targetRuntime = runtime;
+      initialActivation =
+        versioned === true
+          ? {
+              scope: 'workspace',
+              workspacePath: runtime.workspaceCwd,
+              versioned: true,
+              declarationOwned: declarationOwnedParam !== false,
+            }
+          : {
+              scope: 'workspace',
+              workspacePath: runtime.workspaceCwd,
+            };
     } else {
       res.status(400).json({ error: 'Invalid initial activation' });
       return;
     }
+    const versionedRuntime = versioned === true ? targetRuntime : undefined;
+    const installWorkspaceCwd =
+      versionedRuntime?.workspaceCwd ?? boundWorkspace;
     const manager = primaryController.createExtensionManager(
-      boundWorkspace,
+      installWorkspaceCwd,
       true,
     );
     sendOperation(
@@ -1948,18 +2485,13 @@ export function registerWorkspaceExtensionRoutes(
       gitCredential?.persistence === 'one_time' ? {} : { source: sourceValue },
       async (extensionManager, _signal, context) => {
         const prepared = await context!.prepare(async (signal) => {
-          const metadata = await parseInstallSource(sourceValue, {
-            networkPolicy: 'public',
-          });
-          if (
-            metadata.type !== 'git' &&
-            metadata.type !== 'github-release' &&
-            metadata.type !== 'npm'
-          ) {
-            throw new Error(
-              'Only GitHub, Git, and npm extension installs are supported over the daemon endpoint.',
-            );
-          }
+          const metadata = await parseInstallSource(sourceValue);
+          assertDaemonExtensionInstallSource(
+            metadata,
+            sourceValue,
+            typeof ref === 'string' ? ref : undefined,
+            typeof autoUpdate === 'boolean' ? autoUpdate : undefined,
+          );
           if (
             gitCredential &&
             metadata.type !== 'git' &&
@@ -1991,9 +2523,10 @@ export function registerWorkspaceExtensionRoutes(
               ...(typeof allowPreRelease === 'boolean'
                 ? { allowPreRelease }
                 : {}),
+              ...(sourceDigest !== undefined ? { sourceDigest } : {}),
             },
             requestConsent: () => Promise.resolve(),
-            cwd: boundWorkspace,
+            cwd: installWorkspaceCwd,
             initialActivation,
             signal,
             ...(gitCredential ? { gitCredential } : {}),
@@ -2012,8 +2545,18 @@ export function registerWorkspaceExtensionRoutes(
             ...(gitCredential?.persistence === 'one_time'
               ? {}
               : { source: sourceValue }),
+            extensionId: committed.identity.id,
             name: committed.identity.name,
             version: committed.version,
+            ...(committed.versionKey
+              ? { versionKey: committed.versionKey }
+              : {}),
+            ...(committed.versionSlot
+              ? { versionSlot: committed.versionSlot }
+              : {}),
+            ...(committed.sourceDigest
+              ? { sourceDigest: committed.sourceDigest }
+              : {}),
             ...(gitCredential
               ? {
                   credentialPersistence: gitCredential.persistence,
@@ -2029,6 +2572,115 @@ export function registerWorkspaceExtensionRoutes(
       },
       {
         deadlineMs: EXTENSION_PREPARE_DEADLINE_MS,
+        ...(versionedRuntime
+          ? {
+              targetRuntime: versionedRuntime,
+              assertGenerationOpen: () => {
+                if (
+                  workspaceRegistry?.getByWorkspaceId(
+                    versionedRuntime.workspaceId,
+                  ) !== versionedRuntime
+                ) {
+                  throw new WorkspaceGenerationClosedError();
+                }
+                versionedRuntime.generationGuard?.assertOpen();
+              },
+            }
+          : {}),
+        ...(workspaceRegistry
+          ? {
+              refreshRuntimes: versionedRuntime
+                ? [versionedRuntime]
+                : () => workspaceRegistry.listAll(),
+            }
+          : {}),
+      },
+    );
+  });
+
+  app.post('/extensions/prune', mutate({ strict: true }), (req, res) => {
+    const body = safeBody(req);
+    const dryRun = body['dryRun'];
+    const missingWorkspaces = body['missingWorkspaces'];
+    const pruneDisabled = body['pruneDisabled'];
+    if (dryRun !== undefined && typeof dryRun !== 'boolean') {
+      res.status(400).json({ error: '`dryRun` must be a boolean' });
+      return;
+    }
+    if (
+      missingWorkspaces !== undefined &&
+      typeof missingWorkspaces !== 'boolean'
+    ) {
+      res.status(400).json({ error: '`missingWorkspaces` must be a boolean' });
+      return;
+    }
+    if (pruneDisabled !== undefined && typeof pruneDisabled !== 'boolean') {
+      res.status(400).json({ error: '`pruneDisabled` must be a boolean' });
+      return;
+    }
+    const manager = primaryController.createExtensionManager(
+      boundWorkspace,
+      true,
+    );
+    sendOperation(
+      req,
+      res,
+      'POST /extensions/prune',
+      manager,
+      'prune',
+      {},
+      async (extensionManager, _signal, context) => {
+        const additionalProtectedIds = new Set<string>();
+        for (const runtime of workspaceRegistry?.listAll() ?? []) {
+          if (!runtime.trusted || runtime.routeFileSystemFactory.sshWorkspace) {
+            continue;
+          }
+          const { manifest } = readWorkspaceExtensionsManifest(
+            runtime.workspaceCwd,
+          );
+          for (const id of collectDeclaredExtensionIds(
+            manifest,
+            (name, declaration) =>
+              resolveDeclaredExtensionId(
+                name,
+                declaration,
+                runtime.workspaceCwd,
+              ),
+          ) ?? []) {
+            additionalProtectedIds.add(id);
+          }
+        }
+        const committed = await context!.commit(async (onCommitted) => {
+          const result = await extensionManager.pruneUnusedVersions(
+            {
+              dryRun: dryRun === true,
+              ...(missingWorkspaces === true
+                ? { pruneMissingWorkspaces: true }
+                : {}),
+              ...(pruneDisabled === true ? { pruneDisabled: true } : {}),
+            },
+            additionalProtectedIds,
+          );
+          onCommitted(result.snapshot.generation);
+          return {
+            generation: result.snapshot.generation,
+            result,
+            ...(result.warnings ? { warnings: result.warnings } : {}),
+          };
+        });
+        return {
+          status: 'pruned',
+          dryRun: dryRun === true,
+          removedWorkspaceRefs: committed.result.removedWorkspaceRefs,
+          pruned: committed.result.pruned.map((item) => ({
+            extensionId: item.id,
+            name: item.name,
+            versionSlot: item.versionSlot,
+          })),
+        };
+      },
+      {
+        skipRefresh: true,
         ...(workspaceRegistry
           ? { refreshRuntimes: () => workspaceRegistry.listAll() }
           : {}),
@@ -2059,12 +2711,122 @@ export function registerWorkspaceExtensionRoutes(
             },
             signal,
             async (task) => await context!.prepare(async () => await task()),
+            // Same contract as the workspace route: `/extensions/:id/update`
+            // resolves through `getLoadedExtensions()`, so the reported state
+            // has to describe that same copy.
+            extensionManager.getLoadedExtensions(),
           );
           return { status: 'checked', states };
         },
         {
           skipRefresh: true,
           deadlineMs: EXTENSION_UPDATE_CHECK_DEADLINE_MS,
+        },
+      );
+    },
+  );
+
+  app.post(
+    '/extensions/:extensionId/update-local',
+    mutate({ strict: true }),
+    (req, res) => {
+      const extensionId = parseExtensionId(req, res);
+      if (!extensionId) return;
+      const { workspaceId, source, consent, expectedVersion, version } =
+        safeBody(req);
+      const runtime =
+        typeof workspaceId === 'string'
+          ? workspaceRegistry?.getByWorkspaceId(workspaceId)
+          : undefined;
+      if (
+        !runtime ||
+        typeof expectedVersion !== 'string' ||
+        !expectedVersion ||
+        typeof version !== 'string' ||
+        !version ||
+        expectedVersion === version ||
+        consent !== true
+      ) {
+        res.status(400).json({ code: 'invalid_local_extension_update' });
+        return;
+      }
+      if (!requireTrustedWorkspaceRuntime(runtime, res)) return;
+      const digest =
+        typeof source === 'string' &&
+        path.isAbsolute(source) &&
+        isWithinRoot(source, runtime.workspaceCwd) &&
+        /^([a-f0-9]{64})[.]zip$/.exec(path.basename(source))?.[1];
+      if (!digest || typeof source !== 'string') {
+        res.status(400).json({ code: 'invalid_local_extension_archive' });
+        return;
+      }
+      sendOperation(
+        req,
+        res,
+        'POST /extensions/:extensionId/update-local',
+        primaryController.createExtensionManager(runtime.workspaceCwd, true),
+        'update',
+        { name: extensionId },
+        async (manager, _signal, context) => {
+          const extension = extensionById(manager, extensionId);
+          if (
+            !extension ||
+            extension.installMetadata?.type !== 'local' ||
+            extension.version !== expectedVersion
+          ) {
+            throw new Error(
+              'Installed local extension does not match the expected version.',
+            );
+          }
+          let staged:
+            | Awaited<ReturnType<ExtensionManager['prepareLocalArchiveUpdate']>>
+            | undefined;
+          try {
+            const prepared = await context!.prepare(async (signal) => {
+              const directory = await fs.mkdtemp(
+                path.join(os.tmpdir(), 'qwen-extension-update-'),
+              );
+              try {
+                const archivePath = path.join(directory, 'archive.zip');
+                await snapshotLocalZip(source, digest, archivePath, signal);
+                staged = await manager.prepareLocalArchiveUpdate({
+                  extension,
+                  archivePath,
+                  archiveSha256: digest,
+                  signal,
+                });
+                return staged;
+              } finally {
+                await fs.rm(directory, { recursive: true, force: true });
+              }
+            });
+            if (
+              prepared.identity.name !== extension.name ||
+              prepared.identity.id !== extensionId ||
+              prepared.version !== version
+            ) {
+              throw new Error(
+                'Candidate extension does not match the requested identity.',
+              );
+            }
+            const committed = await context!.commit(
+              async (onCommitted) =>
+                await manager.commitPreparedExtension(prepared, onCommitted),
+            );
+            return {
+              status: 'updated',
+              name: extension.name,
+              updated: true,
+              version: committed.version,
+            };
+          } finally {
+            if (staged) await manager.disposePreparedExtension(staged);
+          }
+        },
+        {
+          deadlineMs: EXTENSION_PREPARE_DEADLINE_MS,
+          assertGenerationOpen: () => runtime.generationGuard?.assertOpen(),
+          refreshRuntimes: () => workspaceRegistry?.listAll() ?? [],
         },
       );
     },
@@ -2211,18 +2973,34 @@ export function registerWorkspaceExtensionRoutes(
           runtime.workspaceCwd,
           runtime.trusted,
         );
-        const snapshot = await manager.refreshCacheWithSnapshot();
+        const { snapshot, extensions: catalog } =
+          await manager.refreshCatalogSnapshot();
         runtime.generationGuard?.assertOpen();
-        const extensions = manager.getLoadedExtensions().map((extension) => {
-          const activation = manager.getExtensionActivationFromSnapshot(
-            extension.id,
-            snapshot,
-            runtime.workspaceCwd,
-          );
+        const canonicalWorkspace = canonicalizeWorkspacePath(
+          runtime.workspaceCwd,
+        );
+        const extensions = catalog.map((extension) => {
+          const activation =
+            manager.getExtensionActivationForIdentityFromSnapshot(
+              { id: extension.id, name: extension.name },
+              snapshot,
+              runtime.workspaceCwd,
+            );
+          const policy = snapshot.extensions[extension.id];
+          const versionSlot = extension.versionSlot ?? policy?.versionSlot;
+          const versionKey = extension.installMetadata?.versionKey;
+          const sourceDigest =
+            policy?.workspaceSourceDigests?.[canonicalWorkspace] ??
+            (!versionSlot
+              ? extension.installMetadata?.sourceDigest
+              : undefined);
           return {
             extensionId: extension.id,
             name: extension.name,
             version: extension.version,
+            ...(versionKey ? { versionKey } : {}),
+            ...(versionSlot ? { versionSlot } : {}),
+            ...(sourceDigest ? { sourceDigest } : {}),
             defaultActivation: activation.default,
             workspaceActivation:
               activation.workspace === 'inherit' ? null : activation.workspace,
@@ -2230,14 +3008,20 @@ export function registerWorkspaceExtensionRoutes(
             activationSource: activation.source,
           };
         });
+        const { desiredGeneration, desiredManifestRevision } =
+          desiredWorkspaceState(runtime, snapshot.generation);
         res.status(200).json({
           v: 1,
           workspaceId: runtime.workspaceId,
           workspaceCwd: runtime.workspaceCwd,
           trusted: runtime.trusted,
-          desiredGeneration: snapshot.generation,
+          desiredGeneration,
           appliedGeneration:
             appliedGenerationByWorkspaceId.get(runtime.workspaceId) ?? 0,
+          desiredManifestRevision,
+          appliedManifestRevision:
+            appliedManifestRevisionByWorkspaceId.get(runtime.workspaceId) ??
+            null,
           extensions,
         });
       } catch (error) {
@@ -2246,6 +3030,119 @@ export function registerWorkspaceExtensionRoutes(
         });
       }
     });
+
+    app.put(
+      '/workspaces/:workspace/extensions/:extensionId/state',
+      mutate({ strict: true }),
+      (req, res) => {
+        const runtime = resolveWorkspaceRuntimeFromParam(registry, req, res);
+        if (!runtime || !requireTrustedWorkspaceRuntime(runtime, res)) return;
+        const extensionId = parseExtensionId(req, res);
+        if (!extensionId) return;
+        const updates = parseExtensionSkillStates(req, res);
+        if (!updates) return;
+        try {
+          const assertGenerationOpen = () =>
+            runtime.generationGuard?.assertOpen();
+          assertGenerationOpen();
+          const manager = primaryController.createExtensionManager(
+            runtime.workspaceCwd,
+            true,
+          );
+          sendOperation(
+            req,
+            res,
+            'PUT /workspaces/:workspace/extensions/:extensionId/state',
+            manager,
+            'set_extension_state',
+            { name: extensionId },
+            async (extensionManager, _signal, context) => {
+              const snapshot = await context!.commit(
+                async (onCommitted) =>
+                  await extensionManager.setExtensionSkillStates(
+                    extensionId,
+                    runtime.workspaceCwd,
+                    updates,
+                    onCommitted,
+                    assertGenerationOpen,
+                  ),
+              );
+              const extension = extensionById(extensionManager, extensionId)!;
+              const states = new Map(
+                buildExtensionSkillStates(
+                  extensionManager,
+                  extension,
+                  snapshot,
+                  runtime,
+                ).map((skill) => [skill.name.trim().toLowerCase(), skill]),
+              );
+              return {
+                status: 'updated',
+                name: extension.name,
+                resourceStates: {
+                  skills: updates.map(
+                    ({ name }) => states.get(name.toLowerCase())!,
+                  ),
+                },
+              };
+            },
+            {
+              refreshRuntimes: [runtime],
+              skillsOnly: true,
+              assertGenerationOpen,
+            },
+          );
+        } catch (error) {
+          sendBridgeError(res, error, {
+            route: 'PUT /workspaces/:workspace/extensions/:extensionId/state',
+          });
+        }
+      },
+    );
+
+    app.get(
+      '/workspaces/:workspace/extensions/:extensionId/state',
+      async (req, res) => {
+        const runtime = resolveWorkspaceRuntimeFromParam(registry, req, res);
+        if (!runtime) return;
+        const extensionId = parseExtensionId(req, res);
+        if (!extensionId) return;
+        try {
+          runtime.generationGuard?.assertOpen();
+          const manager = primaryController.createExtensionManager(
+            runtime.workspaceCwd,
+            runtime.trusted,
+          );
+          const snapshot = await manager.refreshCacheWithSnapshot();
+          runtime.generationGuard?.assertOpen();
+          const extension = extensionById(manager, extensionId);
+          if (!extension) {
+            res.status(404).json({
+              error: `Extension "${extensionId}" not found`,
+              code: 'extension_not_found',
+            });
+            return;
+          }
+          res.status(200).json({
+            v: 1,
+            workspaceId: runtime.workspaceId,
+            workspaceCwd: runtime.workspaceCwd,
+            extensionId,
+            name: extension.name,
+            skills: buildExtensionSkillStates(
+              manager,
+              extension,
+              snapshot,
+              runtime,
+            ),
+          });
+        } catch (error) {
+          sendBridgeError(res, error, {
+            route: 'GET /workspaces/:workspace/extensions/:extensionId/state',
+          });
+        }
+      },
+    );
 
     app.put(
       '/workspaces/:workspace/extensions/activation',
@@ -2257,6 +3154,19 @@ export function registerWorkspaceExtensionRoutes(
         if (!names) return;
         const state = parseWorkspaceBatchActivationState(req, res);
         if (!state) return;
+        const suppressGlobalFallback = parseSuppressGlobalFallback(
+          req,
+          res,
+          safeBody,
+          false,
+        );
+        if (suppressGlobalFallback === null) return;
+        if (suppressGlobalFallback === true && state !== 'inherit') {
+          res.status(400).json({
+            error: '`suppressGlobalFallback` requires `state: "inherit"`',
+          });
+          return;
+        }
         const manager = primaryController.createExtensionManager(
           runtime.workspaceCwd,
           true,
@@ -2276,25 +3186,39 @@ export function registerWorkspaceExtensionRoutes(
                   runtime.workspaceCwd,
                   state,
                   onCommitted,
+                  ...(suppressGlobalFallback
+                    ? [{ suppressGlobalFallback: true }]
+                    : []),
                 ),
             );
             return {
               status: 'updated',
               updated: snapshot.updated,
-              results: names.map((name) => ({
-                name,
-                workspaceActivation: state === 'inherit' ? null : state,
-                effectiveActivation:
+              results: names.map((name) => {
+                const activation =
                   extensionManager.getExtensionActivationForNameFromSnapshot(
                     name,
                     snapshot,
                     runtime.workspaceCwd,
-                  ).effective,
-              })),
+                  );
+                return {
+                  name,
+                  workspaceActivation:
+                    suppressGlobalFallback === true &&
+                    activation.workspace !== 'inherit'
+                      ? activation.workspace
+                      : state === 'inherit'
+                        ? null
+                        : state,
+                  effectiveActivation: activation.effective,
+                };
+              }),
             };
           },
           {
+            skipRefresh: true,
             refreshRuntimes: [runtime],
+            targetRuntime: runtime,
             assertGenerationOpen: () => runtime.generationGuard?.assertOpen(),
           },
         );
@@ -2342,7 +3266,9 @@ export function registerWorkspaceExtensionRoutes(
             };
           },
           {
+            skipRefresh: true,
             refreshRuntimes: [runtime],
+            targetRuntime: runtime,
             assertGenerationOpen: () => runtime.generationGuard?.assertOpen(),
           },
         );
@@ -2357,6 +3283,13 @@ export function registerWorkspaceExtensionRoutes(
         if (!runtime || !requireTrustedWorkspaceRuntime(runtime, res)) return;
         const extensionId = parseExtensionId(req, res);
         if (!extensionId) return;
+        const suppressGlobalFallback = parseSuppressGlobalFallback(
+          req,
+          res,
+          safeBody,
+          true,
+        );
+        if (suppressGlobalFallback === null) return;
         const manager = primaryController.createExtensionManager(
           runtime.workspaceCwd,
           true,
@@ -2379,6 +3312,9 @@ export function registerWorkspaceExtensionRoutes(
                   extensionId,
                   runtime.workspaceCwd,
                   onCommitted,
+                  ...(suppressGlobalFallback
+                    ? [{ suppressGlobalFallback: true }]
+                    : []),
                 ),
             );
             const activation =
@@ -2390,7 +3326,9 @@ export function registerWorkspaceExtensionRoutes(
             return { status: activation.effective, name: extension.name };
           },
           {
+            skipRefresh: true,
             refreshRuntimes: [runtime],
+            targetRuntime: runtime,
             assertGenerationOpen: () => runtime.generationGuard?.assertOpen(),
           },
         );
@@ -2403,6 +3341,16 @@ export function registerWorkspaceExtensionRoutes(
       (req, res) => {
         const runtime = resolveWorkspaceRuntimeFromParam(registry, req, res);
         if (!runtime || !requireTrustedWorkspaceRuntime(runtime, res)) return;
+        let input: { sessionIds?: string[] } | undefined;
+        try {
+          input = parseRefreshSessionIds(req.body, res, runtime.bridge);
+        } catch (error) {
+          sendBridgeError(res, error, {
+            route: 'POST /workspaces/:workspace/extensions/refresh',
+          });
+          return;
+        }
+        if (!input) return;
         const manager = primaryController.createExtensionManager(
           runtime.workspaceCwd,
           true,
@@ -2417,10 +3365,14 @@ export function registerWorkspaceExtensionRoutes(
           async () => ({ status: 'refreshed' }),
           {
             refreshRuntimes: [runtime],
+            ...(input.sessionIds !== undefined
+              ? { sessionIds: input.sessionIds }
+              : {}),
             assertGenerationOpen: () => runtime.generationGuard?.assertOpen(),
           },
         );
       },
     );
   }
+  return stopPreparation;
 }

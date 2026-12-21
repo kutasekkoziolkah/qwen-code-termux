@@ -8,20 +8,27 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Part, PartListUnion } from '@google/genai';
 import type { Config, Extension } from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { shouldRunVisionBridge } from '@qwen-code/qwen-code-core/services/visionBridge/vision-bridge-service.js';
 import {
-  getErrorMessage,
-  isNodeError,
-  Storage,
-  isSubpath,
-  unescapePath,
-  readManyFiles,
-  shouldRunVisionBridge,
   emptyMcpResourceText,
   formatMcpResourceContents,
   summarizeMcpResource,
-  SessionService,
-  SessionReferenceService,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/mcp-resource-content.js';
+import { readManyFiles } from '@qwen-code/qwen-code-core/tools/readManyFiles.js';
+import {
+  getErrorMessage,
+  isNodeError,
+} from '@qwen-code/qwen-code-core/utils/errors.js';
+import {
+  isSubpath,
+  unescapePath,
+} from '@qwen-code/qwen-code-core/utils/paths.js';
+import { normalizeSessionIdForLookup } from '../../config/session-id.js';
+import {
+  createSessionReferencePart,
+  resolveSessionReferences,
+} from '../../runtime/session-references.js';
 import type {
   HistoryItemToolGroup,
   HistoryItemWithoutId,
@@ -34,7 +41,11 @@ import {
   matchExtensionByRef,
   buildExtensionRef,
 } from './extension-mention-ref.js';
-import { parseSessionRef, buildSessionRef } from './session-mention-ref.js';
+import {
+  parseSessionRef,
+  buildSessionRef,
+  SESSION_MENTION_PREFIX,
+} from './session-mention-ref.js';
 import {
   buildExtensionMentionContext,
   EXTENSION_CONTEXT_BUDGET,
@@ -53,6 +64,7 @@ export interface ResolveAtCommandParams {
   onDebugMessage: (message: string) => void;
   messageId: number;
   signal: AbortSignal;
+  skipSessionReferences?: boolean;
 }
 
 interface HandleAtCommandParams extends ResolveAtCommandParams {
@@ -85,7 +97,10 @@ interface AtCommandPart {
  * Parses a query string to find all '@<path>' commands and text segments.
  * Handles \ escaped spaces within paths.
  */
-function parseAllAtCommands(query: string): AtCommandPart[] {
+function parseAllAtCommands(
+  query: string,
+  splitAdjacentSessionReferences = false,
+): AtCommandPart[] {
   const parts: AtCommandPart[] = [];
   let currentIndex = 0;
 
@@ -121,14 +136,47 @@ function parseAllAtCommands(query: string): AtCommandPart[] {
     }
 
     // Parse @path
+    //
+    // A URL ref (`@https://…`) is delimited differently from a filesystem
+    // path. The punctuation terminators below exist to stop a path at a
+    // sentence boundary ("see file.txt, then…"), but `?`, `&`, `,` and `;`
+    // are structural in a URL — a presigned OSS/S3 link carries its signature
+    // in the query string, so terminating at `?` would silently drop it and
+    // the request would fail with HTTP 403.
+    //
+    // Instead a URL runs to the first character RFC 3986 does not permit
+    // unencoded. That covers whitespace and also CJK prose written with no
+    // space ("@https://host/a.mp4。分析一下"), which a whitespace-only rule
+    // would swallow into the URL.
+    const isUrlRef = /^https?:\/\//i.test(query.slice(atIndex + 1));
+    const isSessionRef =
+      splitAdjacentSessionReferences &&
+      query.startsWith(SESSION_MENTION_PREFIX, atIndex + 1);
+    // unreserved / gen-delims / sub-delims / pct-encoding, per RFC 3986.
+    const NON_URL_CHAR = /[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]/;
     let pathEndIndex = atIndex + 1;
     let inEscape = false;
     while (pathEndIndex < query.length) {
-      const char = query[pathEndIndex];
+      const char = query[pathEndIndex]!;
       if (inEscape) {
         inEscape = false;
+        if (
+          isSessionRef &&
+          /\s/.test(char) &&
+          query[pathEndIndex + 1] === '@'
+        ) {
+          pathEndIndex++;
+        }
       } else if (char === '\\') {
         inEscape = true;
+      } else if (isUrlRef) {
+        if (NON_URL_CHAR.test(char)) break;
+      } else if (
+        isSessionRef &&
+        char === '@' &&
+        query.startsWith(SESSION_MENTION_PREFIX, pathEndIndex + 1)
+      ) {
+        break;
       } else if (/[,\s;!?()[\]{}]/.test(char)) {
         // Path ends at first whitespace or punctuation not escaped
         break;
@@ -143,7 +191,18 @@ function parseAllAtCommands(query: string): AtCommandPart[] {
       }
       pathEndIndex++;
     }
-    const rawAtPath = query.substring(atIndex, pathEndIndex);
+    let rawAtPath = query.substring(atIndex, pathEndIndex);
+    if (isUrlRef) {
+      // `.`/`,`/`;`/`!`/`?` are legal URL characters but are usually prose
+      // when they land at the very end ("@https://host/a.mp4. Explain it").
+      // Trimmed after the scan rather than treated as terminators, so they
+      // can never cut a URL short mid-query. Brackets and parens are left
+      // alone: they appear balanced inside real URLs, and a wrapped URL still
+      // yields a named error rather than a silently mangled request.
+      const trimmed = rawAtPath.replace(/[.,;:!?]+$/, '');
+      pathEndIndex = atIndex + trimmed.length;
+      rawAtPath = trimmed;
+    }
     // unescapePath expects the @ symbol to be present, and will handle it.
     const atPath = unescapePath(rawAtPath);
     parts.push({ type: 'atPath', content: atPath });
@@ -156,7 +215,7 @@ function parseAllAtCommands(query: string): AtCommandPart[] {
 }
 
 export function extractAtPathCommands(query: string): string[] {
-  return parseAllAtCommands(query).flatMap((part) =>
+  return parseAllAtCommands(query, true).flatMap((part) =>
     part.type === 'atPath' && part.content !== '@'
       ? [part.content.substring(1)]
       : [],
@@ -198,6 +257,7 @@ export async function resolveAtCommandQuery({
   onDebugMessage,
   messageId: userMessageTimestamp,
   signal,
+  skipSessionReferences,
 }: ResolveAtCommandParams): Promise<ResolveAtCommandResult> {
   const commandParts = parseAllAtCommands(query);
   const atPathCommandParts = commandParts.filter(
@@ -272,12 +332,23 @@ export async function resolveAtCommandQuery({
     extension: Extension;
   }> = [];
 
-  // Session references (`@session:<id|title>`) collected during the loop and
-  // resolved after it. Each resolves to a slimmed, read-only block of a prior
-  // session's history injected as reference context (never a fork/resume).
+  // Session references resolve to identifiers for the turn-scoped read tool.
   const sessionMentions: Array<{
     originalAtPath: string;
     ref: { id?: string; title?: string };
+  }> = [];
+
+  // URL media references (`@https://…`) collected during the loop and
+  // localized (downloaded → recognized → promoted into the omni object
+  // store) after it. Only active when omni delivery is on; otherwise URL
+  // tokens keep today's fall-through behavior (left as text).
+  const urlMediaRefs: Array<{ originalAtPath: string; url: string }> = [];
+  /** `@`-referenced media whose bytes are gone but whose memory survives:
+   * re-anchored to a session handle so recall stays reachable. */
+  const rememberedMediaRefs: Array<{
+    originalAtPath: string;
+    pathName: string;
+    annotation: string;
   }> = [];
 
   for (const atPathPart of atPathCommandParts) {
@@ -291,6 +362,23 @@ export async function resolveAtCommandQuery({
     }
 
     const pathName = originalAtPath.substring(1);
+
+    // URL media reference (`@https://…`): detected BEFORE every other
+    // parser — a URL can't be an extension/session/MCP ref, and without
+    // this branch it would fall through to filesystem resolution where the
+    // ENOENT skip silently drops it. Only intercepted when omni delivery
+    // is active; otherwise preserve the legacy text fall-through.
+    if (/^https?:\/\//i.test(pathName) && config.isOmniEnabled?.()) {
+      const omni = await import('@qwen-code/qwen-code-core/omni');
+      if (omni.isOmniDeliveryActive(config) && omni.parseHttpUrlRef(pathName)) {
+        if (!urlMediaRefs.some((r) => r.url === pathName)) {
+          urlMediaRefs.push({ originalAtPath, url: pathName });
+        }
+        // Keep the URL verbatim in the text sent to the model.
+        atPathToResolvedSpecMap.set(originalAtPath, pathName);
+        continue;
+      }
+    }
 
     // Extension reference (`@ext:<name>`): detected BEFORE MCP/filesystem
     // resolution. Only matches when the path starts with `ext:` and the name
@@ -317,11 +405,12 @@ export async function resolveAtCommandQuery({
     // Session reference (`@session:<id|title>`): detected BEFORE MCP and
     // filesystem resolution so the ':' in the token isn't mistaken for a path
     // or intercepted by an MCP server literally named "session". Resolution
-    // (load + slim) happens after the loop; here we only collect and normalize
+    // uses workspace metadata after the loop; here we collect and normalize
     // escaped title delimiters in the prompt text.
     const sessionRef = parseSessionRef(pathName);
     if (sessionRef) {
       if (
+        !skipSessionReferences &&
         !sessionMentions.some(
           (m) =>
             (m.ref.id ?? m.ref.title) === (sessionRef.id ?? sessionRef.title),
@@ -470,9 +559,43 @@ export async function resolveAtCommandQuery({
       }
     }
     if (!resolvedSuccessfully && sawNotFound) {
-      onDebugMessage(
-        `Path ${pathName} not found. Path ${pathName} will be skipped.`,
-      );
+      // The bytes are gone, but media memory may still hold everything
+      // that was ever derived from them (transcripts, keyframes, the
+      // processing history). A handle is normally minted only at delivery,
+      // which needs the bytes — so that knowledge used to be unreachable
+      // for good. The user's own `@`-reference is the same authorization a
+      // delivery carries, so re-anchor from the recorded identity and hand
+      // the model a handle it can recall with (design M §9.2.1).
+      let reanchored = false;
+      if (config.isOmniEnabled?.()) {
+        const { reanchorRememberedMedia } = await import(
+          '@qwen-code/qwen-code-core/omni'
+        );
+        for (const dir of config.getWorkspaceContext().getDirectories()) {
+          const anchor = await reanchorRememberedMedia(
+            config,
+            path.resolve(dir, pathName),
+          );
+          if (!anchor) continue;
+          rememberedMediaRefs.push({
+            originalAtPath,
+            pathName,
+            annotation: anchor.annotation,
+          });
+          atPathToResolvedSpecMap.set(originalAtPath, pathName);
+          onDebugMessage(
+            `Path ${pathName} is gone but remembered; re-anchored as ` +
+              `${anchor.resourceId} (bytes unavailable).`,
+          );
+          reanchored = true;
+          break;
+        }
+      }
+      if (!reanchored) {
+        onDebugMessage(
+          `Path ${pathName} not found. Path ${pathName} will be skipped.`,
+        );
+      }
     }
     if (!resolvedSuccessfully && deferredIgnoreReason) {
       ignoredByReason[deferredIgnoreReason].push(pathName);
@@ -546,6 +669,214 @@ export async function resolveAtCommandQuery({
     ),
   );
 
+  // URL media localization: download → recognize → promote into the omni
+  // object store → upload → fileData part. Sequential (media downloads can
+  // be large; parallel GiB transfers would contend), failure-isolated per
+  // URL (an error card is shown and the turn continues — mirroring the MCP
+  // resource block's Promise.allSettled semantics).
+  const urlMediaParts: Part[] = [];
+  const urlMediaDisplays: IndividualToolCallDisplay[] = [];
+  const urlMediaLabels: string[] = [];
+  if (urlMediaRefs.length > 0) {
+    const core = await import('@qwen-code/qwen-code-core/omni');
+    for (let i = 0; i < urlMediaRefs.length; i++) {
+      const ref = urlMediaRefs[i];
+      const callId = `client-url-media-${userMessageTimestamp}-${i}`;
+      const hostLabel = (() => {
+        try {
+          return new URL(ref.url).hostname;
+        } catch {
+          return 'invalid-url';
+        }
+      })();
+      let tempPartPath: string | undefined;
+      try {
+        const store = new core.OmniObjectStore(config.storage.getQwenDir());
+        const downloadsDir = path.join(store.getOmniRootDir(), 'downloads');
+        const downloaded = await core.downloadMediaUrl({
+          url: ref.url,
+          downloadsDir,
+          maxBytes: core.effectiveMaxDownloadFileBytes(config),
+          signal,
+        });
+        tempPartPath = downloaded.partPath;
+        // Full local-file pipeline on the downloaded bytes: sniff/probe/
+        // hash again (the design requires re-recognition from the local
+        // file — never trust transfer-time observations), guard, store,
+        // upload. Displays and error messages need a stable name; use the
+        // URL basename.
+        const urlBase = path.basename(new URL(ref.url).pathname) || hostLabel;
+        // Per-modality gate, mirroring the local-file path in fileUtils:
+        // media the active model cannot consume must not be stored and
+        // uploaded — the fileData part would only be replaced by an
+        // unsupported-modality placeholder in the converter, after paying
+        // for the upload. (The download itself is unavoidable: modality
+        // is only knowable from the bytes.) A null sniff falls through to
+        // the pipeline, whose recognition failure names the problem.
+        const modalities =
+          config.getContentGeneratorConfig?.()?.modalities ?? {};
+        const sniffedModality = await core.sniffFileModality(
+          downloaded.partPath,
+        );
+        if (sniffedModality && !modalities[sniffedModality]) {
+          urlMediaDisplays.push({
+            callId,
+            name: 'Fetch Media URL',
+            description: `Download ${ref.url}`,
+            status: ToolCallStatus.Error,
+            resultDisplay: `Skipped ${urlBase}: the active model does not accept ${sniffedModality} input.`,
+            confirmationDetails: undefined,
+          });
+          continue;
+        }
+        const delivery = await core.processMediaForOmniDelivery(
+          downloaded.partPath,
+          config,
+          // displayName: guard/error messages must name the URL's file, not
+          // the opaque staging path the download landed under. sourceUrl:
+          // the staging path is deleted in the finally below, so memory
+          // must anchor this media's identity to the object store and
+          // record the URL as its source — a handle bound to the staging
+          // path would resolve to ENOENT for the rest of the session.
+          { signal, displayName: urlBase, sourceUrl: ref.url },
+        );
+        // §6.2/D8 ordering contract documented on buildTranscriptParts.
+        const transcriptParts = core.buildTranscriptParts(
+          urlBase,
+          delivery.transcripts,
+        );
+        // Additional media Parts (multi-output fixed policies): follow the
+        // primary media slot in every branch below.
+        const additionalParts = core.buildAdditionalMediaParts(
+          urlBase,
+          delivery.additionalMedia,
+        );
+        // Session resource handle (memory design M §5.2): leads the part
+        // group in every branch below, exactly as readMediaViaOmniDelivery
+        // does it. Without this, URL-delivered media accrues memory records
+        // and an issued registry binding that the model is never told about
+        // — active recall rejects the unknown handle and the passive
+        // selector finds no handles to consult, so the session can never
+        // recall what it just spent an upload collecting. Placed FIRST so
+        // the disclosure keeps its D8 adjacency to the media part.
+        const handleParts = delivery.resourceId
+          ? [
+              {
+                text: core.formatResourceHandleText(
+                  urlBase,
+                  delivery.resourceId,
+                ),
+              },
+            ]
+          : [];
+        if (delivery.omission) {
+          // Explicit omission (policy design §10.2): the media is withheld
+          // and the omission notice text stands in its place — mirroring
+          // readMediaViaOmniDelivery. Not an error: the fetch succeeded;
+          // the transport guard's verdict is the content.
+          urlMediaParts.push(...handleParts);
+          urlMediaParts.push({
+            text: core.formatOmissionText(urlBase, delivery.omission.reason),
+          });
+          urlMediaParts.push(...additionalParts);
+          urlMediaParts.push(...transcriptParts);
+          urlMediaLabels.push(ref.url);
+          urlMediaDisplays.push({
+            callId,
+            name: 'Fetch Media URL',
+            description: `Downloaded ${ref.url}`,
+            status: ToolCallStatus.Success,
+            resultDisplay: `Media omitted by the omni transport guard: ${urlBase}`,
+            confirmationDetails: undefined,
+          });
+          continue;
+        }
+        if (!delivery.fileUri && transcriptParts.length > 0) {
+          // Pure-transcript delivery (§6.2): the policies replaced the
+          // media with text-only deliverables — no media Part is emitted
+          // for the primary (additional deliverables, if any, still are).
+          // The primary disclosure (chained prior lossy steps, decision
+          // D8) still renders: the transcript was derived through them.
+          urlMediaParts.push(...handleParts);
+          if (delivery.disclosure) {
+            urlMediaParts.push({
+              text: core.formatDisclosureText(urlBase, delivery.disclosure),
+            });
+          }
+          urlMediaParts.push(...additionalParts);
+          urlMediaParts.push(...transcriptParts);
+          urlMediaLabels.push(ref.url);
+          urlMediaDisplays.push({
+            callId,
+            name: 'Fetch Media URL',
+            description: `Downloaded ${ref.url}`,
+            status: ToolCallStatus.Success,
+            resultDisplay: `Localized ${urlBase} and delivered as transcript (omni policy).`,
+            confirmationDetails: undefined,
+          });
+          continue;
+        }
+        urlMediaParts.push(...handleParts);
+        // Disclosure IMMEDIATELY before its media part (decision D8):
+        // provider converters that relocate media move the pair together.
+        if (delivery.disclosure) {
+          urlMediaParts.push({
+            text: core.formatDisclosureText(urlBase, delivery.disclosure),
+          });
+        }
+        urlMediaParts.push({
+          fileData: {
+            fileUri: delivery.fileUri,
+            mimeType: delivery.mimeType,
+            displayName: urlBase,
+          },
+        });
+        urlMediaParts.push(...additionalParts);
+        urlMediaParts.push(...transcriptParts);
+        urlMediaLabels.push(ref.url);
+        urlMediaDisplays.push({
+          callId,
+          name: 'Fetch Media URL',
+          description: `Downloaded ${ref.url}`,
+          status: ToolCallStatus.Success,
+          resultDisplay: `Localized ${urlBase} (${delivery.recognized.modality}, ${(delivery.recognized.sizeBytes / 1024 / 1024).toFixed(1)}MB) and delivered via omni upload${delivery.degraded ? ' (degraded by media policy)' : ''}.`,
+          confirmationDetails: undefined,
+        });
+      } catch (error) {
+        if (signal.aborted) {
+          // User cancelled mid-download: end the turn quietly instead of
+          // throwing — resolveAtCommandQuery has no throw contract, and a
+          // rejection here would surface as an unhandled-rejection banner
+          // (cancelOngoingRequest already handles the UI reset).
+          if (tempPartPath) {
+            await fs.rm(tempPartPath, { force: true }).catch(() => {});
+          }
+          return {
+            processedQuery: null,
+            shouldProceed: false,
+            toolDisplays: [...urlMediaDisplays],
+            filesRead: urlMediaLabels,
+            // No chat-recording entry for a user-cancelled resolution.
+          };
+        }
+        const reason = getErrorMessage(error);
+        onDebugMessage(`Failed to localize media URL ${ref.url}: ${reason}`);
+        urlMediaDisplays.push({
+          callId,
+          name: 'Fetch Media URL',
+          description: `Download ${ref.url}`,
+          status: ToolCallStatus.Error,
+          resultDisplay: `Failed to fetch media from ${hostLabel}: ${reason}`,
+          confirmationDetails: undefined,
+        });
+      } finally {
+        if (tempPartPath) {
+          await fs.rm(tempPartPath, { force: true }).catch(() => {});
+        }
+      }
+    }
+  }
+
   const resourceParts: Part[] = [];
   const resourceDisplays: IndividualToolCallDisplay[] = [];
   const resourceLabels: string[] = [];
@@ -606,7 +937,11 @@ export async function resolveAtCommandQuery({
     mcpResourceRefs.length === 0 &&
     mcpServerMentions.length === 0 &&
     extensionMentions.length === 0 &&
-    sessionMentions.length === 0
+    sessionMentions.length === 0 &&
+    // URL media refs count as content too: without this, a URL-only prompt
+    // would run the whole download→upload pipeline and then discard the
+    // delivered parts (and their display cards) via this early return.
+    urlMediaRefs.length === 0
   ) {
     onDebugMessage('No valid file paths found in @ commands to read.');
     if (initialQueryText === '@' && query.trim() === '@') {
@@ -680,149 +1015,46 @@ export async function resolveAtCommandQuery({
     });
   }
 
-  // Resolve session references: load + deterministically slim a prior session
-  // and inject it as a read-only reference block. A miss (not-found / ambiguous
-  // title) surfaces an error card and leaves the `@session:` token as literal
-  // text (already retained above), never aborting the turn.
-  const resolvedSessionIds = new Set<string>();
+  const ambiguousReferences = new Set<string>();
+  const references = sessionMentions.length
+    ? await resolveSessionReferences(
+        sessionMentions.map(({ originalAtPath }) => originalAtPath.slice(1)),
+        config,
+        signal,
+        (token, ambiguous) => {
+          if (ambiguous) ambiguousReferences.add(token);
+        },
+      )
+    : [];
+  const displayedSessionIds = new Set<string>();
   for (let i = 0; i < sessionMentions.length; i++) {
     const { originalAtPath, ref } = sessionMentions[i];
-    const callId = `client-session-${userMessageTimestamp}-${i}`;
-
-    let sessionId = ref.id;
-    if (!sessionId && ref.title) {
-      let matches: Array<{ sessionId: string }> = [];
-      try {
-        matches = await new SessionService(
-          config.getProjectRoot(),
-        ).findSessionsByTitle(ref.title);
-      } catch (error: unknown) {
-        const reason = `Could not look up sessions matching "@${originalAtPath.substring(1)}" (${getErrorMessage(error)}); try a session id instead.`;
-        onDebugMessage(reason);
-        scopedMentionEntries.push({
-          originalAtPath,
-          part: { text: '' },
-          label: buildSessionRef(ref.title ?? originalAtPath),
-          display: {
-            callId,
-            name: 'Referenced Session',
-            description: `Reference session "${ref.title ?? ''}"`,
-            status: ToolCallStatus.Error,
-            resultDisplay: reason,
-            confirmationDetails: undefined,
-          },
-        });
-        continue;
-      }
-      if (matches.length === 1) {
-        sessionId = matches[0].sessionId;
-      } else {
-        const reason =
-          matches.length === 0
-            ? `No session matches "@${originalAtPath.substring(1)}".`
-            : `"@${originalAtPath.substring(1)}" is ambiguous (${matches.length} matches); use the picker or a session id.`;
-        onDebugMessage(reason);
-        scopedMentionEntries.push({
-          originalAtPath,
-          part: { text: '' },
-          label: buildSessionRef(ref.title),
-          display: {
-            callId,
-            name: 'Referenced Session',
-            description: `Reference session "${ref.title}"`,
-            status: ToolCallStatus.Error,
-            resultDisplay: reason,
-            confirmationDetails: undefined,
-          },
-        });
-        continue;
-      }
+    const reference = references.find((candidate) =>
+      ref.id
+        ? candidate.session_id === normalizeSessionIdForLookup(ref.id)
+        : candidate.title?.toLowerCase() === ref.title?.toLowerCase(),
+    );
+    if (reference) {
+      if (displayedSessionIds.has(reference.session_id)) continue;
+      displayedSessionIds.add(reference.session_id);
     }
-
-    if (!sessionId) {
-      const reason = `Session reference "@${originalAtPath.substring(1)}" could not be resolved.`;
-      onDebugMessage(reason);
-      scopedMentionEntries.push({
-        originalAtPath,
-        part: { text: '' },
-        label: buildSessionRef(ref.title ?? ref.id ?? originalAtPath),
-        display: {
-          callId,
-          name: 'Referenced Session',
-          description: `Reference session "${ref.title ?? ref.id ?? ''}"`,
-          status: ToolCallStatus.Error,
-          resultDisplay: reason,
-          confirmationDetails: undefined,
-        },
-      });
-      continue;
-    }
-
-    // Cross-form dedup: a UUID ref and a title ref may resolve to the
-    // same session — skip if already injected.
-    if (resolvedSessionIds.has(sessionId)) {
-      onDebugMessage(
-        `Session reference "@${originalAtPath.substring(1)}" resolves to session ${sessionId}, which was already referenced; skipping duplicate.`,
-      );
-      continue;
-    }
-    resolvedSessionIds.add(sessionId);
-
-    let resolved;
-    try {
-      resolved = await new SessionReferenceService(
-        config.getProjectRoot(),
-      ).resolve(sessionId, ref.title ? { title: ref.title } : {});
-    } catch (error: unknown) {
-      const reason = `Failed to load session "${sessionId}" (${getErrorMessage(error)}); the transcript may be corrupted or unreadable.`;
-      onDebugMessage(reason);
-      scopedMentionEntries.push({
-        originalAtPath,
-        part: { text: '' },
-        label: buildSessionRef(sessionId),
-        display: {
-          callId,
-          name: 'Referenced Session',
-          description: `Reference session ${sessionId}`,
-          status: ToolCallStatus.Error,
-          resultDisplay: reason,
-          confirmationDetails: undefined,
-        },
-      });
-      continue;
-    }
-
-    if ('notFound' in resolved) {
-      const reason = `Session "${sessionId}" not found in this project.`;
-      onDebugMessage(reason);
-      scopedMentionEntries.push({
-        originalAtPath,
-        part: { text: '' },
-        label: buildSessionRef(sessionId),
-        display: {
-          callId,
-          name: 'Referenced Session',
-          description: `Reference session ${sessionId}`,
-          status: ToolCallStatus.Error,
-          resultDisplay: reason,
-          confirmationDetails: undefined,
-        },
-      });
-      continue;
-    }
-
+    const reason = reference
+      ? undefined
+      : ambiguousReferences.has(originalAtPath.slice(1))
+        ? `"${originalAtPath}" is ambiguous; use the picker or a session id.`
+        : `Session reference "${originalAtPath}" is unavailable in this project.`;
+    if (reason) onDebugMessage(reason);
+    const label = reference?.session_id ?? ref.id ?? ref.title!;
     scopedMentionEntries.push({
       originalAtPath,
-      part: { text: resolved.text },
-      label: buildSessionRef(sessionId),
+      part: { text: '' },
+      label: buildSessionRef(label),
       display: {
-        callId,
+        callId: `client-session-${userMessageTimestamp}-${i}`,
         name: 'Referenced Session',
-        description: `Referenced session "${resolved.meta.title}"${
-          resolved.truncated ? ' (truncated)' : ''
-        }`,
-        status: ToolCallStatus.Success,
-        resultDisplay: undefined,
+        description: `Reference session "${ref.title ?? label}"`,
+        status: reason ? ToolCallStatus.Error : ToolCallStatus.Success,
+        resultDisplay: reason,
         confirmationDetails: undefined,
       },
     });
@@ -951,6 +1183,7 @@ export async function resolveAtCommandQuery({
         ...scopedMentionLabels,
         ...contentLabelsForDisplay,
         ...resourceLabels,
+        ...urlMediaLabels,
       ];
       return {
         processedQuery: null,
@@ -958,6 +1191,7 @@ export async function resolveAtCommandQuery({
         toolDisplays: [
           ...scopedMentionDisplays,
           ...resourceDisplays,
+          ...urlMediaDisplays,
           errorToolCallDisplay,
         ],
         filesRead: labelsOnError,
@@ -975,16 +1209,33 @@ export async function resolveAtCommandQuery({
   // its content block via the "--- Content from ... ---" delimiter labels (and
   // the verbatim `@server:uri` / `@path` left in the prompt text), not by
   // positional alignment, so grouping is safe.
+  // Re-anchored media: a handle annotation plus an explicit note that the
+  // bytes are gone, so the model recalls instead of trying to read.
+  const rememberedMediaParts: Part[] = rememberedMediaRefs.flatMap((ref) => [
+    { text: ref.annotation },
+    {
+      text:
+        `【媒体缺失】${ref.pathName}：文件已不在磁盘上，无法投递画面/音频。` +
+        `其处理记忆仍可用——用上面的句柄调用 omni_recall_media_memory 取回。`,
+    },
+  ]);
   const processedQueryParts: PartListUnion = [
     { text: initialQueryText },
+    ...(references.length > 0
+      ? [createSessionReferencePart(config, references)]
+      : []),
     ...scopedMentionParts,
     ...fileParts,
     ...resourceParts,
+    ...urlMediaParts,
+    ...rememberedMediaParts,
   ];
   const allLabels = [
     ...scopedMentionLabels,
     ...contentLabelsForDisplay,
     ...resourceLabels,
+    ...urlMediaLabels,
+    ...rememberedMediaRefs.map((ref) => `${ref.pathName} (记忆)`),
   ];
 
   return {
@@ -994,6 +1245,7 @@ export async function resolveAtCommandQuery({
       ...scopedMentionDisplays,
       ...fileDisplays,
       ...resourceDisplays,
+      ...urlMediaDisplays,
     ],
     filesRead: allLabels,
     recording: {

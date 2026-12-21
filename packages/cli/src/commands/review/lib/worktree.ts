@@ -18,13 +18,15 @@
 
 import { spawnSync } from 'node:child_process';
 import {
+  accessSync,
+  constants,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
-  mkdirSync,
-  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -32,159 +34,646 @@ import {
   type Dirent,
   type Stats,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import {
+  adminEntryInsideReviewTmp,
+  insideReviewTmpLexically,
+  mountNullKind,
+  mountRootFor,
+  redirectedAncestor,
+  resolvedGitDir,
+  unmountableRootSpelling,
+  untrustedPointer,
+  untrustedRepositoryFrom,
+  type MountNullKind,
+} from '@qwen-code/serve/support/commands/review/lib/review-mount.js';
+import { sanitizedGitEnv } from '@qwen-code/serve/support/commands/review/lib/sanitized-git-env.js';
 import { readWorkspacePackages } from './workspaces.js';
+
+export {
+  adminEntryInsideReviewTmp,
+  insideReviewTmpLexically,
+  mountNullKind,
+  mountRootFor,
+  redirectedAncestor,
+  sanitizedGitEnv,
+  unmountableRootSpelling,
+  untrustedRepositoryFrom,
+  type MountNullKind,
+};
 
 export type SweepResult = ReturnType<typeof spawnSync>;
 
 /**
- * The git environment variables that redirect repository discovery, which
- * this pipeline must never inherit.
+ * Why a tree's own gitfile cannot be trusted to resolve a host-side git command.
  *
- * An exported GIT_DIR overrides discovery for EVERY identity check at once —
- * both sides of every comparison see the same override, so no check can
- * detect it, and even the head sha is read from the wrong repository. These
- * variables mean a human deliberately redirected their own shell; this
- * command's trees are chosen by the paths its callers pass, and a measurement
- * or reset that lands where the environment points instead is aimed at
- * someone else's work.
+ * Returns a refusal, or null when there is nothing to police. Every host-side
+ * git command resolves the repository through the `.git` of the tree it runs
+ * in, and for every tree this pipeline builds that `.git` sits inside the
+ * directory the sandbox mounts read-write. Two shapes reach a planted
+ * repository from there, and both end in a `filter.<x>` command running on the
+ * host:
+ *
+ * - the gitfile rewritten to an admin entry planted under the same mount, and
+ * - the gitfile REPLACED by a `.git` directory, which is a repository of the
+ *   writer's own and skips every identity gate written for the gitfile shape.
+ *
+ * Neither is a shape the pipeline creates under the mount — its trees come
+ * from `git worktree add`, which writes a gitfile pointing at
+ * `<repo>/.git/worktrees/` — so refusing both costs nothing. Outside a mount
+ * this says nothing at all: a plain checkout's `.git` IS a directory, and
+ * refusing that would refuse every ordinary repository.
+ *
+ * WHERE IT IS ASKED — kept as a list because this gate was first added one
+ * call site at a time, and a class closed call site by call site re-opens at
+ * the next call site somebody adds:
+ *
+ * - writes: `scratch-tree`'s reuse, rebuild and standalone build (the last
+ *   certifies the head it read through the review worktree's own gitfile),
+ *   `base-tree`, `test-efficacy`'s probe-tree restore and worktree creation;
+ * - reads that the pipeline later TREATS as fact: `worktreeResidue` (below,
+ *   inline, because `status` refreshes the index and a refresh runs the clean
+ *   filter), `comment-status`'s code probes, `repo-context`'s merge-base
+ *   identity reads, and `--resume`'s pre-flight;
+ * - launch directories rather than trees, via `untrustedRepositoryFrom`:
+ *   `fetch-pr` before its stale sweep, `captureLocalDiff` before its first
+ *   `rev-parse`.
+ *
+ * What it does NOT close: the TOCTOU window between this answer and the
+ * command that uses it (`scratch-tree` documents the same residual), and
+ * nothing at all where containment cannot exist — Windows, where
+ * `mountRootFor` refuses every absolute path because a drive letter is a
+ * colon. `host-execution.canary.test.ts` holds the property for the routes
+ * above as one test, with a live plant as its oracle.
  */
-const GIT_ENV_REDIRECTS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_COMMON_DIR',
-];
-
-/**
- * The environment's other half: variables that inject CONFIG rather than
- * redirect discovery.
- *
- * Dropping the discovery redirects and keeping these would be a gate on the
- * front door with the window open — `GIT_CONFIG_COUNT` plus
- * `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` sets any config key for the run
- * (`core.fsmonitor` and the `filter.*` pair are command execution), and
- * `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG_PARAMETERS` do the same
- * by other routes. The numbered keys are removed by scanning the environment,
- * because the count that names them is itself the thing being removed.
- */
-const GIT_ENV_CONFIG = [
-  'GIT_CONFIG_COUNT',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
-  'GIT_CONFIG_PARAMETERS',
-];
-
-/**
- * The third half: variables git EXECUTES rather than reads.
- *
- * The two lists above close redirection and config injection and leave the
- * most direct route open — `GIT_SSH_COMMAND` and `GIT_EXTERNAL_DIFF` are a
- * command, `GIT_EXEC_PATH` moves git's own subcommand and remote-helper lookup
- * to a directory of the setter's choosing, `GIT_TEMPLATE_DIR` plants hooks that
- * run at the next `init`, and the askpass/proxy/editor trio are exec'd
- * conditionally. This is not a new judgement call: `config/shared-env-keys.ts`
- * already blocks exactly this family for session subprocesses, with the
- * rationale written out there, and a review's git calls run as the same user
- * with the same inheritance. `XDG_CONFIG_HOME` rides along because git merges
- * `$XDG_CONFIG_HOME/git/config` with `~/.gitconfig`, which is the same config
- * injection without naming a git variable at all.
- *
- * The setter does not have to be an attacker for this to matter: a reviewer's
- * shell profile exporting `GIT_EXEC_PATH` for an unrelated reason silently
- * changes which `git-remote-https` every fetch in this pipeline runs.
- */
-const GIT_ENV_EXEC = [
-  'GIT_SSH_COMMAND',
-  'GIT_SSH',
-  'GIT_EXEC_PATH',
-  'GIT_TEMPLATE_DIR',
-  'GIT_ASKPASS',
-  'GIT_PROXY_COMMAND',
-  'GIT_EDITOR',
-  'GIT_SEQUENCE_EDITOR',
-  'GIT_EXTERNAL_DIFF',
-  'XDG_CONFIG_HOME',
-];
-
-/**
- * The first symlink at or above `dir`, or null when every component is real.
- *
- * The walk STOPS at `stopAt` — the checkout — and does not climb through it.
- * Components above the repository are the user's own filesystem layout, not
- * anything a probe can plant: `/var` is a symlink on every macOS box, so a
- * walk to `/` refuses every sweep there while reporting that it found a
- * redirect. What this looks for is a link inside the tree the pipeline owns,
- * which is where a probe can put one.
- */
-export function redirectedAncestor(
-  dir: string,
-  stopAt: string = process.cwd(),
+export function untrustedGitfile(
+  tree: string,
+  // Defaulted, but still injectable: the tests drive the judgement with a
+  // fixture's own root, and `sandboxed-exec` — which used to own
+  // `mountRootFor` — reaches it from here now, so no import cycle stands in
+  // the way of a default any more.
+  mountRoot: (cwd: string) => string | null = mountRootFor,
 ): string | null {
-  try {
-    // Canonical on BOTH sides of the stop test, and only there: `process.cwd()`
-    // reports the resolved path while a caller's string may not (`/var` vs
-    // `/private/var` on macOS is the everyday case), so a literal comparison
-    // never matches and the walk climbs past the checkout into exactly the
-    // system links this is not about. The symlink test above it stays lstat —
-    // canonicalising THAT would resolve away the thing being looked for.
-    // Where the stop is no ancestor of the walk's path neither stop test
-    // fires and the walk lstats every component up to the filesystem root.
-    const stop = resolve(stopAt);
-    let stopReal = stop;
-    try {
-      stopReal = realpathSync(stopAt);
-    } catch {
-      // Unresolvable: the literal comparison below is the whole stop test.
-    }
-    for (let cur = resolve(dir); ; cur = dirname(cur)) {
-      if (lstatSync(cur).isSymbolicLink()) return cur;
-      if (cur === stop) return null;
-      try {
-        if (realpathSync(cur) === stopReal) return null;
-      } catch {
-        // A component that does not resolve is not the checkout; keep walking.
-      }
-      // `dir` was not under `stopAt` at all: nothing this owns is above it.
-      if (dirname(cur) === cur) return null;
-    }
-  } catch {
-    // A path that does not resolve has nothing above it to redirect through;
-    // the caller's own absent-path handling answers that case.
-    return null;
+  // No tree, no pointer, nothing to resolve through — and callers reach this
+  // with a path that may not exist yet (`--resume` asks about a worktree
+  // before deciding whether to build one). Absence is their question, not
+  // this one's; answering it here refused every ordinary resume.
+  if (!existsSync(tree)) return null;
+  const root = mountRoot(tree);
+  if (root === null) {
+    // The tree IS there and its spelling is inside the review temp dir, yet
+    // no mount root answered: which null that is decides the answer (see
+    // `mountNullKind`). An UNMOUNTABLE spelling — Windows, a colon-bearing
+    // checkout — stays silent: containment cannot exist there, so the mount
+    // is no trust boundary and there is nothing to police. A REFUSAL — a
+    // redirect, a root that vanished mid-check — is not "nothing to police":
+    // those are exactly the shapes a host-side command must not resolve
+    // through. Outside the spelling, null really does mean there is no
+    // writable surface for this question to be about.
+    if (mountNullKind(tree) !== 'refused') return null;
+    return (
+      `${tree}: the path is inside the review temp dir by spelling, but no ` +
+      `mount root answered for it — a redirect or a root that vanished ` +
+      `mid-check refused it, so where a command through its .git would land ` +
+      `is unmeasured`
+    );
   }
+  const dotGit = join(tree, '.git');
+  let stat;
+  try {
+    stat = lstatSync(dotGit);
+  } catch {
+    return `${tree} has no .git to resolve`;
+  }
+  if (!stat.isFile()) {
+    return `${tree}'s .git is not the gitfile the pipeline created, and the tree is inside the review temp dir`;
+  }
+  // The repository git itself would use — see `resolvedGitDir` for why the
+  // pointer is not parsed here.
+  const target = resolvedGitDir(tree);
+  if (target.value === null) {
+    return `${tree}: git could not resolve its own git dir`;
+  }
+  const why = untrustedPointer(tree, target.value, tree, root);
+  return why === null ? null : `${tree} ${why}`;
 }
 
-/** Git invocations must resolve the tree they are given, not the caller shell's redirects. */
-export function sanitizedGitEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  // Case-INSENSITIVE, because Windows env lookup is: `git_dir` and `Git_Dir`
-  // reach the child exactly as `GIT_DIR` does, while an exact-case delete on a
-  // plain object removes neither. `config/shared-env-keys.ts` — the file this
-  // list is modelled on — folds case for this reason, and diverging from the
-  // model was an oversight rather than a decision.
-  const drop = new Set(
-    [...GIT_ENV_REDIRECTS, ...GIT_ENV_CONFIG, ...GIT_ENV_EXEC].map((k) =>
-      k.toLowerCase(),
-    ),
-  );
-  for (const key of Object.keys(env)) {
-    const lower = key.toLowerCase();
-    if (drop.has(lower) || /^git_config_(key|value)_\d+$/.test(lower)) {
-      delete env[key];
+/** git's own ceiling on nested includes (`MAX_INCLUDE_DEPTH` in config.c). */
+const MAX_INCLUDE_DEPTH = 10;
+
+/**
+ * How many config files the include walk reads before it refuses. The
+ * fan-out is the planter's to write — N `include.path` lines are N spawns,
+ * and 2 000 of them held the walk for 29 seconds (measured) — and the walk
+ * runs before every launch wave. A repository whose repo-local config
+ * genuinely fans out past this is a repository this screen reports rather
+ * than reads.
+ */
+const MAX_INCLUDE_FILES = 64;
+
+/** How many screen hits a refusal message names before it counts the rest. */
+const FILTER_SCREEN_NAMED = 12;
+
+/**
+ * One read per file: the filter commands it defines and the includes it
+ * carries, in file order. `--get-regexp` matches canonical key names, so
+ * `includeIf` arrives as `includeif.<cond>.path`.
+ */
+const SCREEN_KEYS =
+  '^filter\\..*\\.(smudge|clean|process)$|^include\\.path$|^includeif\\..*\\.path$';
+
+/** What `filterCommandsIn` found, and what it could not read. */
+export interface FilterScreen {
+  /**
+   * Every `filter.<name>.smudge|clean|process` key the repo-local config
+   * files define, canonical, in discovery order — the names a caller can
+   * blank on its own git invocation (`filterBlankEnv`) or refuse on.
+   */
+  filters: string[];
+  /**
+   * Every file the walk could NOT read to the bottom, each with its reason:
+   * another user's `~user/`, a target that is not a regular file, a parse
+   * failure, a nesting past git's limit, a fan-out past this screen's. A
+   * filter behind one of these is a filter the caller cannot see and therefore
+   * cannot blank — so each is a refusal.
+   */
+  unread: string[];
+  /**
+   * Every include directive whose target DOES NOT EXIST, each named with the
+   * directive that reached it. Apart from `unread` because the two answer
+   * different questions and one caller needs them apart: git ignores a
+   * dangling include, so a checkout reads nothing from it and executes nothing
+   * from it, while a file that could not be read is a file that may hold a
+   * filter. A caller refusing on `unread` alone still refuses everything it
+   * cannot certify, and stops refusing over a config git itself skips.
+   *
+   * No capability is given up. Whoever can write `include.path` into
+   * repo-local config can write `filter.<name>.smudge` into the same file at
+   * the same moment, and `filters` sees that; what a dangling-include refusal
+   * bought was a race every other gate here already accepts as unclosable.
+   * What it cost was every standard CI checkout — `actions/checkout` with
+   * persisted credentials writes `includeIf "gitdir:…"` directives whose
+   * per-job target file is gone afterwards, and on a persistent runner the
+   * directives accumulate in a reused `.git/config`. Measured: two hits, and
+   * `filters` empty, on a repository defining no content filter at all.
+   *
+   * A TOP-LEVEL candidate that does not exist is not recorded here. That is
+   * the ordinary "no per-worktree config, no linked worktrees registered" and
+   * stays silent, as before.
+   */
+  dangling: string[];
+}
+
+/**
+ * The repo-local `filter.<name>.smudge|clean|process` commands defined in the
+ * config files git reads for a tree whose common dir is `commonDir` and whose
+ * admin dir is `gitDir` — followed through every `include.path` and
+ * `includeIf.<cond>.path` those files carry — and the files it could not
+ * read. Empty on both counts means: every candidate was read to the bottom
+ * and none defines a filter command.
+ *
+ * Two git invocations in this pipeline EXECUTE these — hooks and fsmonitor
+ * are blanked by key name, filters cannot be blanked BLIND, because their
+ * key carries a name of the planter's choosing. The scratch-tree checkouts
+ * run the smudge side of an attributed file; the residue `status` runs the
+ * clean side (or the `process` filter that serves both) when a stat-stale
+ * attributed file refreshes the index — measured live through the exact
+ * residue invocation on git 2.43 and 2.47, and the tree still reported
+ * clean. The planting surface is two plain writes into the common dir the
+ * scratch-tree report calls shared: `git config filter.evil.clean CMD` and
+ * one line appended to `$(git rev-parse --git-path info/attributes)`.
+ * discard and cleanup never wipe the common dir, so a filter planted while
+ * reviewing one PR fires on every later matching checkout of the user's OWN
+ * repository — persistence planted by reviewing a malicious PR, measured
+ * live. The local config files are read with `--file` rather than merged
+ * config because filters in the user's global config (git-lfs is the common
+ * one) are the user's own contract, exactly like any git command they run —
+ * while a probe's planting surface is the repo-local files. The state cannot
+ * be told apart from a filter the user set deliberately, and cannot be
+ * safely wiped, so what the caller does with a hit is the caller's: the
+ * scratch-tree checkouts refuse, the residue measurement blanks the names
+ * it was handed. And it is a one-shot read of same-user-writable state, like
+ * every gate in this file: cost, not closure.
+ *
+ * Includes are followed by hand because `--file` does not expand them, and
+ * an include is the one indirection that delivers every other key: a
+ * planter commits `[filter "evil"] clean = …` in an innocuous file and adds
+ * one `include.path` line to the repo-local config, and a `--file` read
+ * lists the directive while the `status` refresh runs the command
+ * (measured). Each target is resolved the way git resolves it — `~/`
+ * against `$HOME`, a relative path against the directory of the path git
+ * OPENED for the including file (its spelled path, not its realpath: a
+ * symlinked `.git/config` includes beside the link, measured), and
+ * CONCATENATED rather than normalized, so a `..` in the value is resolved by
+ * the kernel through whatever symlink precedes it exactly as git's own open
+ * resolves it — a lexical collapse lands on a different file, and because
+ * `dangling` is the one answer a checkout caller may drop, filing that other
+ * file as missing certifies clean over a payload git really reads (measured)
+ * — and read with the same single spawn, recursively, under a visited set
+ * keyed by realpath, git's own nesting limit, and this screen's file cap. An
+ * `includeIf` is followed whether or not its condition holds today: the
+ * screen answers what the file can deliver, not what it delivers this
+ * minute. Every spawn runs with the common dir as cwd, so a target that
+ * lives outside the repository never makes git discover a repository in a
+ * foreign directory (a dangling gitfile there exits 128 — measured — and
+ * would read as a file this screen could not read).
+ *
+ * Bounded like the other planter-sized reads here: the listing's size is
+ * the config file's, which is the planter's to write, and past Node's 1 MiB
+ * default `spawnSync` answers ENOBUFS with no stdout — a `continue` on that
+ * read the file as filter-free while the refresh ran the planted command
+ * (measured at 1.01 MiB). So the spawn carries the house `maxBuffer`, and a
+ * read that fails for ANY reason lands in `unread`, never in "no filters".
+ *
+ * Every linked worktree's per-worktree config is a candidate too, not only
+ * the two files git reads for THIS tree: the scratch-tree screen runs
+ * against the review worktree while the checkout it authorises runs in the
+ * SCRATCH tree, whose own `<common>/worktrees/<label>/config.worktree` is
+ * honored once `extensions.worktreeConfig` is on — a filter planted there
+ * executed during the reset while a narrower screen reported the repository
+ * clean. The admin directory is one `readdir`, and a filter in any of these
+ * is a plant whichever tree carries it.
+ */
+export function filterCommandsIn(
+  commonDir: string,
+  gitDir: string,
+): FilterScreen {
+  const candidates = [
+    join(commonDir, 'config'),
+    join(gitDir, 'config.worktree'),
+  ];
+  try {
+    for (const entry of readdirSync(join(commonDir, 'worktrees'))) {
+      candidates.push(join(commonDir, 'worktrees', entry, 'config.worktree'));
+    }
+  } catch {
+    // No linked worktrees registered: the two candidates above are all of it.
+  }
+  const filters = new Set<string>();
+  const unread = new Set<string>();
+  const dangling = new Set<string>();
+  const visited = new Set<string>();
+  // `-z`: one `key\nvalue\0` record per hit, so a value holding a newline
+  // (a path can) still parses — the key never holds one. Exit 1 is "no key
+  // matched"; any other failure, ENOBUFS included, is a file not read.
+  const read = (
+    file: string,
+  ): { records: Array<[string, string]> } | { unreadable: string } => {
+    const r = spawnSync(
+      'git',
+      ['config', '--file', file, '-z', '--get-regexp', SCREEN_KEYS],
+      {
+        cwd: commonDir,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        env: sanitizedGitEnv(),
+      },
+    );
+    if (r.error) {
+      return {
+        unreadable: (r.error as NodeJS.ErrnoException).code ?? r.error.message,
+      };
+    }
+    if ((r.status !== 0 && r.status !== 1) || typeof r.stdout !== 'string') {
+      return { unreadable: `git config exited ${r.status}` };
+    }
+    const records: Array<[string, string]> = [];
+    for (const rec of r.stdout.split('\0')) {
+      if (!rec) continue;
+      const nl = rec.indexOf('\n');
+      records.push(
+        nl === -1 ? [rec, ''] : [rec.slice(0, nl), rec.slice(nl + 1)],
+      );
+    }
+    return { records };
+  };
+  const visit = (file: string, depth: number, via: string | null): void => {
+    let real: string;
+    try {
+      // `.native`, on the spelled path. The JS resolver normalizes `..`
+      // lexically before consulting a symlink, so on a raw spelling it throws
+      // ENOENT over a file the kernel — and therefore git — resolves fine;
+      // measured, `realpathSync` throws where `realpathSync.native` answers the
+      // payload. The key still has to be a realpath, so that one file reached
+      // by two spellings is read once under `MAX_INCLUDE_FILES`.
+      real = realpathSync.native(file);
+    } catch (e) {
+      // A candidate that is not there is the normal case (no per-worktree
+      // config, no linked worktrees) and stays silent. An include target that
+      // is not there is recorded apart from `unread`, because git ignores it
+      // and so does the checkout a caller is about to authorise — see
+      // `FilterScreen.dangling` for what refusing on it cost.
+      //
+      // ENOENT is the ONLY route into that bucket, and the errno is the whole
+      // gate: `dangling` is the one answer a caller may drop, so every other
+      // failure to resolve has to stay a refusal. `ENAMETOOLONG` is the shape
+      // that decides it — a short spelled path whose RESOLVED path exceeds
+      // PATH_MAX, where this throws and git still reads the file. `EACCES` and
+      // `ELOOP` are not entrances either way, because git fatals 128 on them
+      // and the read below refuses too, but they are filed as refusals rather
+      // than left to that second gate.
+      if (via !== null) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          dangling.add(`${via} -> ${file} (missing — git ignores it)`);
+        } else {
+          unread.add(
+            `${via} -> ${file} (could not be resolved: ${code ?? 'unknown'} — not screened)`,
+          );
+        }
+      }
+      return;
+    }
+    if (visited.has(real)) return;
+    if (visited.size >= MAX_INCLUDE_FILES) {
+      unread.add(
+        `${via ?? file} -> ${file} (include fan-out past ${MAX_INCLUDE_FILES} files — not screened)`,
+      );
+      return;
+    }
+    visited.add(real);
+    // What git would open: a regular file this process can read. Anything
+    // else git answers with exit 1 and a `warning: unable to access` —
+    // the status of an empty match (measured on a directory target) — so
+    // the check is made here, before the read, and refuses.
+    try {
+      if (!statSync(real).isFile()) {
+        unread.add(
+          `${via ?? file} -> ${file} (not a regular file — not screened)`,
+        );
+        return;
+      }
+      accessSync(real, constants.R_OK);
+    } catch {
+      unread.add(`${via ?? file} -> ${file} (could not be read)`);
+      return;
+    }
+    if (depth > MAX_INCLUDE_DEPTH) {
+      unread.add(
+        `${via} -> ${file} (nested past git's include limit — not screened)`,
+      );
+      return;
+    }
+    // Read by the path git would open, and resolve includes against ITS
+    // directory: git resolves a relative include against the path it opened,
+    // so a symlinked `.git/config` includes beside the link, not beside the
+    // link's target (measured). The realpath is the visited-set key only.
+    const r = read(file);
+    if ('unreadable' in r) {
+      unread.add(`${file} (could not be read: ${r.unreadable})`);
+      return;
+    }
+    for (const [key, value] of r.records) {
+      if (key.startsWith('filter.')) {
+        filters.add(key);
+        continue;
+      }
+      let target: string;
+      if (value.startsWith('~/')) {
+        // git expands `~` from $HOME (expand_user_path), not from passwd;
+        // the fallback is for an environment with no HOME at all. Concatenated
+        // rather than `join`ed, for the reason the relative branch gives.
+        target = `${process.env['HOME'] || homedir()}${sep}${value.slice(2)}`;
+      } else if (value.startsWith('~')) {
+        unread.add(
+          `${key} -> ${value} (another user's home — not resolved here)`,
+        );
+        continue;
+      } else {
+        // CONCATENATED, not `resolve()`d and not `join()`d: both collapse `..`
+        // lexically, before any symlink is consulted, and git does not. With
+        // `<gitdir>/link` a symlink, `include.path = link/../evil.config`
+        // reaches a payload ONE LEVEL ABOVE the link's target — the kernel
+        // resolves `..` against that target's parent — while a lexical collapse
+        // looks for `<gitdir>/evil.config`, finds nothing, and files a file git
+        // really reads as missing. Measured against this screen: git's own
+        // merged read lists the payload's `filter.evil.smudge` while the
+        // collapsed walk answered `filters: []`, and a restore-shaped checkout
+        // then executed it on the host. Absolute values pass through
+        // unnormalized for the same reason: `resolve()` collapses `..` inside
+        // them too.
+        target = isAbsolute(value) ? value : `${dirname(file)}${sep}${value}`;
+      }
+      visit(target, depth + 1, `${key} (in ${file})`);
+    }
+  };
+  for (const candidate of candidates) visit(candidate, 0, null);
+  return {
+    filters: [...filters],
+    unread: [...unread],
+    dangling: [...dangling],
+  };
+}
+
+/**
+ * The screen's hits as a refusal message names them: the first few
+ * verbatim, the rest counted. A planter can pad the config with thousands
+ * of keys, and a message that joined every one of them is its own overflow.
+ */
+export function describeFilterScreen(hits: string[]): string {
+  const named = hits.slice(0, FILTER_SCREEN_NAMED);
+  const rest = hits.length - named.length;
+  return rest > 0 ? `${named.join(', ')}, and ${rest} more` : named.join(', ');
+}
+
+/**
+ * The environment that blanks, for ONE git invocation, every content filter
+ * the screen named: `filter.<name>.clean|smudge|process` emptied and
+ * `filter.<name>.required` false, so the invocation neither runs the
+ * command nor fails for want of it (git-lfs marks its filter required, and
+ * an emptied required filter fails the command instead of skipping it —
+ * measured). git's convert code skips a filter whose command is empty, so
+ * the file's bytes are compared as they are; that is the measurement the
+ * residue probe wants — a stat-stale attributed file that differs from its
+ * index blob only by the filter is reported, and the note already tells a
+ * reader to check a surprising path against `git show HEAD:` first.
+ *
+ * Through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, not
+ * `-c`: `-c` splits its argument at the FIRST `=`, so a filter a planter
+ * named `a=b` cannot be blanked by it, while the env pair carries any name
+ * the config parser accepts. Applied over `sanitizedGitEnv()`, which has
+ * already dropped whatever pairs the caller's shell exported.
+ */
+export function filterBlankEnv(filterKeys: string[]): NodeJS.ProcessEnv {
+  const names = new Set<string>();
+  for (const key of filterKeys) {
+    const m = /^filter\.(.+)\.(?:smudge|clean|process)$/.exec(key);
+    if (m) names.add(m[1]);
+  }
+  const env: NodeJS.ProcessEnv = {};
+  let n = 0;
+  for (const name of names) {
+    for (const [key, value] of [
+      ['clean', ''],
+      ['smudge', ''],
+      ['process', ''],
+      ['required', 'false'],
+    ]) {
+      env[`GIT_CONFIG_KEY_${n}`] = `filter.${name}.${key}`;
+      env[`GIT_CONFIG_VALUE_${n}`] = value;
+      n++;
     }
   }
-  // `refs/replace` redirects OBJECT lookup: one `git replace <sha> <evil>` in
-  // the common dir — a directory nothing in this pipeline wipes — and every
-  // later `worktree add --detach <sha>` and `checkout --detach <sha>` in this
-  // pipeline materialises the attacker's tree while `rev-parse <sha>` still
-  // answers the original, because rev-parse resolves the ref and the checkout
-  // resolves the object. Nothing here wants a replacement object, and the
-  // reader the pipeline points at `git show HEAD:` does not either.
-  env['GIT_NO_REPLACE_OBJECTS'] = '1';
+  if (n > 0) env['GIT_CONFIG_COUNT'] = String(n);
   return env;
+}
+
+/**
+ * A discovery that failed is itself a hit, for every caller: a repository
+ * whose git dirs cannot be resolved is not one this screen can call
+ * filter-free.
+ */
+const UNRESOLVED_REPO =
+  "the repository's git directories could not be resolved (git rev-parse failed) — not screened";
+
+/**
+ * `filterCommandsIn` for a tree path. Discovery is per flag and absolute, as
+ * `worktreeResidue`'s is — a combined newline-delimited answer mis-pairs under
+ * a directory whose name holds a newline. `null` is the unresolved repository
+ * above, which every caller reports rather than reads as clean.
+ */
+function screenForTree(worktree: string): FilterScreen | null {
+  const discover = (flag: string): string | null => {
+    const r = spawnSync('git', ['rev-parse', '--path-format=absolute', flag], {
+      cwd: worktree,
+      encoding: 'utf8',
+      env: sanitizedGitEnv(),
+    });
+    if (r.error || r.status !== 0 || typeof r.stdout !== 'string') {
+      return null;
+    }
+    return r.stdout.endsWith('\n') ? r.stdout.slice(0, -1) : r.stdout;
+  };
+  const commonDir = discover('--git-common-dir');
+  const gitDir = discover('--git-dir');
+  if (commonDir === null || gitDir === null) return null;
+  return filterCommandsIn(commonDir, gitDir);
+}
+
+/**
+ * The screen flattened for a caller that refuses on ANY hit, a dangling
+ * include among them: the scratch-tree command screens the review worktree
+ * this way before any checkout.
+ */
+export function localFilterCommands(worktree: string): string[] {
+  const screen = screenForTree(worktree);
+  if (screen === null) return [UNRESOLVED_REPO];
+  return [...screen.filters, ...screen.unread, ...screen.dangling];
+}
+
+/**
+ * The screen for a caller about to AUTHORISE a checkout, which asks a narrower
+ * question than "is this repository certifiably filter-free": it asks "will
+ * this rewrite execute a command". A dangling include delivers nothing to that
+ * checkout, because git skips it, so it is not part of the answer — and
+ * refusing on it darkened the whole efficacy phase on every standard CI
+ * checkout, where `actions/checkout`'s persisted credentials leave `includeIf`
+ * directives whose per-job target is already gone. See `FilterScreen.dangling`
+ * for the measurement and for why no capability is given up.
+ *
+ * Everything else is unchanged: a filter key is a refusal, and so is any file
+ * the walk could not read to the bottom, because that is a file that may hold
+ * one.
+ *
+ * Deliberately NOT reached by dropping `includeIf` from `SCREEN_KEYS`, and not
+ * by evaluating its condition either. A matching `includeIf.gitdir:` IS
+ * honoured by the checkouts this screen authorises, and at the site that
+ * creates a probe tree the screen is asked about one worktree while `git
+ * worktree add` registers a NEW admin entry under `<common>/worktrees/` — the
+ * wildcard form git writes for exactly that case. A condition test matching
+ * only the screened tree's own gitdir would therefore re-open the creation
+ * path the screen exists to cover. Only the target's existence is asked here;
+ * origin-resolution of what a hit came from is #10441.
+ */
+/**
+ * The unflattened filter screen for a tree, or null when its repository
+ * could not be resolved.
+ *
+ * `checkoutFilterCommands` and `localFilterCommands` flatten this into one
+ * list for callers that refuse on any hit. A caller that measures instead —
+ * `worktreeResidue`, and base-tree's reuse and post-build checks — needs the
+ * halves apart: the `filters` it can BLANK on its own git invocation
+ * (`filterBlankEnv`), and the `unread`/`dangling` config it could not see to
+ * the bottom and therefore must refuse on.
+ */
+export function filterScreenForTree(worktree: string): FilterScreen | null {
+  return screenForTree(worktree);
+}
+
+/**
+ * Whether git's FULLY resolved config for this tree — system and global
+ * scopes included, which the repo-local screen above deliberately never
+ * reads — would transform any tracked file's bytes between disk and blob: a
+ * content filter (`filter.<name>.smudge|clean|process`) from ANY scope, or
+ * line-ending conversion (`core.autocrlf` / `core.eol`).
+ *
+ * The one caller is base-tree's `settleCheckoutIndex`, whose blanked
+ * measurement spawns read no user config at all (global and system are cut
+ * at the source, so a driver the tree's own `.gitattributes` selects cannot
+ * run). A filter that lives only in the reviewer's `~/.gitconfig` — git-lfs
+ * installed the default way is the common one — still smudged the checkout,
+ * so without a settle the blanked measurement compares smudged bytes against
+ * the cleaned blob and refuses every such tree. Git itself answers the
+ * question, with its own scope and include resolution, so the trigger sees
+ * exactly what a checkout would run. Reading config executes nothing.
+ *
+ * False on any failure: a config git cannot read to the bottom is one the
+ * measurement's own screen refuses on (repo-local) or never reads (global
+ * and system, cut at the source), and an unsettled tree over one simply
+ * keeps its fail-closed answer.
+ */
+export function resolvedContentTransformForTree(worktree: string): boolean {
+  const r = spawnSync(
+    'git',
+    [
+      'config',
+      '--get-regexp',
+      '^filter\\..*\\.(smudge|clean|process)$|^core\\.(autocrlf|eol)$',
+    ],
+    {
+      cwd: worktree,
+      encoding: 'utf8',
+      env: sanitizedGitEnv(),
+    },
+  );
+  // Exit 1 is "no key matched"; a hit is exit 0. Anything else — spawn
+  // failure, git's own error — answers false, per the docblock.
+  if (r.status !== 0 || typeof r.stdout !== 'string') return false;
+  // A defined filter transforms whatever its attributes select, so its key
+  // alone is a hit; the line-ending keys are hits only at a transforming
+  // VALUE — an explicit `autocrlf = false` is the cross-platform default
+  // spelled out, and settling over it would cost every such repository the
+  // second-long wait for nothing.
+  for (const line of r.stdout.split('\n')) {
+    const space = line.indexOf(' ');
+    const key = (space === -1 ? line : line.slice(0, space)).toLowerCase();
+    // A key spelled with no `=` is git's boolean true.
+    const value =
+      space === -1
+        ? 'true'
+        : line
+            .slice(space + 1)
+            .trim()
+            .toLowerCase();
+    if (key.startsWith('filter.')) return true;
+    if (key === 'core.autocrlf' && (value === 'true' || value === 'input')) {
+      return true;
+    }
+    if (
+      key === 'core.eol' &&
+      (value === 'crlf' || (value === 'native' && process.platform === 'win32'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function checkoutFilterCommands(worktree: string): string[] {
+  const screen = screenForTree(worktree);
+  if (screen === null) return [UNRESOLVED_REPO];
+  return [...screen.filters, ...screen.unread];
 }
 
 /**
@@ -268,6 +757,18 @@ export function discardWorktree(
   // volume that happens to be unmounted. So the entry is found by its own
   // `gitdir` file and removed alone.
   dropWorktreeRegistration(cwd, tree, ownAdminDir);
+  if (sweep !== undefined && sweep.status !== 0) {
+    // `worktree remove` FAILED — the shape that makes `ownAdminDir` a lie:
+    // the tree's gitfile was rewritten to a coherent planted entry (both
+    // ends attacker-written, so `adminDirOf`'s round-trip passes), and the
+    // removal above then cleared the PLANT's directory while the real
+    // registration — which git refused to remove because its `gitdir` no
+    // longer points back through the plant — survives. The reverse scan is
+    // what sees the real one: it matches entries by the path they name, and
+    // skips any whose tree is still on disk, so a live sibling is never its
+    // business and only this path's leftover goes.
+    dropWorktreeRegistration(cwd, tree, null);
+  }
   return sweep;
 }
 
@@ -321,6 +822,13 @@ function dropWorktreeRegistration(
   // `add` then calls "already registered". Fall back to the reverse scan, and
   // only for entries whose named tree is GONE: a live worktree's registration
   // is never this cleanup's business, whatever its `gitdir` file claims.
+  //
+  // Narrowed TWICE, because the scan reads files any same-user process can
+  // rewrite: the entry's id must be the tree's own basename — the name git
+  // gave it at `worktree add` — so a tampered entry that points AT this path
+  // from a sibling's directory is never deleted (the sibling's tree may be
+  // gone, which is exactly what a repo-wide prune would eat), and the named
+  // tree must be gone, so a live worktree is never this cleanup's business.
   const common = spawnSync(
     'git',
     ['rev-parse', '--path-format=absolute', '--git-common-dir'],
@@ -335,7 +843,24 @@ function dropWorktreeRegistration(
     return; // No linked worktrees at all.
   }
   const wanted = samePath(tree);
+  // git's own id grammar, not the bare basename. `get_preferred_worktree_name`
+  // appends a counter whenever `<common>/worktrees/<basename>` is already
+  // taken — verified on git 2.43, three adds of a tree named `wt` produce
+  // `wt`, `wt1`, `wt2` — and the trees this pipeline's nested geometry builds
+  // collide by basename exactly that way (an inner review's `review-pr-N`
+  // beside the outer one). Matching `id !== ownId` alone skipped the entry
+  // this tree actually owns and left the registration standing after `rmSync`
+  // had taken the tree, which is the "missing but already registered" wedge
+  // this function exists to prevent — and the counter suffix is MORE likely
+  // in the leftover-from-a-crashed-run state the scan is for, not less. The
+  // `gitdir`-names-this-path and named-tree-is-gone narrowings below still
+  // carry the "never somebody else's worktree" half on their own.
+  const ownId = basename(resolve(tree));
+  const ownIdPattern = new RegExp(
+    `^${ownId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\d*$`,
+  );
   for (const id of ids) {
+    if (!ownIdPattern.test(id)) continue;
     try {
       const gitdir = readFileSync(join(dir, id, 'gitdir'), 'utf8').trim();
       const named = dirname(gitdir);
@@ -696,6 +1221,73 @@ export function worktreeResidue(
     // No `.git` at all: the walk-up check below fails closed with its own
     // reason.
   }
+  // WHERE the repository lives, asked BEFORE the first spawn that can execute.
+  // `status` refreshes the index, and an index refresh runs the repository's
+  // configured content filters — so a gitfile rewritten to an admin entry
+  // planted under the same read-write mount, whose common dir carries
+  // `filter.<x>.process`, turns this tripwire into host-side code execution.
+  // The measurement is the attack.
+  //
+  // Every identity check below is honest about WHICH repository answers and
+  // blind to where that repository lives, and it cannot be otherwise: a
+  // coherent plant writes both halves of the round trip, so the entry points
+  // back; `--show-toplevel` prints the tree the gitfile sits in; no symlink is
+  // involved; and the sha pin can only compare against a record the same
+  // writer can rewrite. Location is the question that has an honest answer —
+  // `worktree add` puts a real admin entry under the MAIN repository's
+  // `.git/worktrees/`, outside the mount, and a planted one has to be inside
+  // it. See `untrustedGitfile`, which asks the same question for the writes.
+  //
+  // Unmeasured-with-reason, not a throw: this is a tripwire, and a tree whose
+  // pointer cannot be trusted is precisely what the `unmeasured` channel
+  // exists to report — every caller already treats it as "not clean".
+  //
+  // The mount's null is three answers wearing one value (see
+  // `mountNullKind`): outside any review temp dir the question does not arise
+  // and an ordinary checkout never pays for the extra spawn, and an
+  // UNMOUNTABLE spelling stays silent — where containment cannot exist the
+  // mount is no trust boundary — but a REFUSAL (a redirect, a root that
+  // vanished mid-check) read as "nothing to police" ran the measurement
+  // through exactly the redirect `mountRootFor` had just declined to mount.
+  // One observation, threaded through: re-asking below could answer
+  // differently than the ask above, mid-gate.
+  const root = mountRootFor(cwd);
+  if (root === null) {
+    if (mountNullKind(cwd) === 'refused') {
+      return {
+        paths: [],
+        total: 0,
+        unmeasured:
+          'the path is inside the review temp dir by spelling, but no mount ' +
+          'root answered for it — a redirect or a root that vanished ' +
+          'mid-check refused it, and the status below would measure ' +
+          'whichever repository the pointer here names',
+      };
+    }
+  } else {
+    const target = resolvedGitDir(cwd);
+    // git not answering is not "no objection", and widening this gate's budget
+    // cannot make it so: the spawns below carry none at all, so a config sized
+    // past it used to reach a `status` that refreshes the planted index and
+    // runs its clean filter on the host. A genuine not-a-repository still
+    // falls through — the walk-up check below fails closed on it with its own
+    // reason.
+    let why: string | null;
+    if (target.value !== null) {
+      why = untrustedPointer(cwd, target.value, cwd, root);
+    } else {
+      why = target.notARepository
+        ? null
+        : 'git could not resolve its own git dir';
+    }
+    if (why !== null) {
+      return {
+        paths: [],
+        total: 0,
+        unmeasured: `the .git gitfile ${why} — the status below would measure whichever repository it names, and refresh that index through whatever filters it configures`,
+      };
+    }
+  }
   // git's discovery WALKS UP: with the `.git` file gone — a crash mid-`worktree
   // add`, a cleanup whose `rmSync` failed — `status` exits 0 against the
   // enclosing user checkout: the wrong tree's dirty state answered as this
@@ -724,6 +1316,7 @@ export function worktreeResidue(
   const commonDir = discover('--git-common-dir');
   let isWorktree = false;
   let anchor: string[] = [];
+  let filterBlanks: NodeJS.ProcessEnv = {};
   try {
     if (
       toplevel !== null &&
@@ -899,6 +1492,43 @@ export function worktreeResidue(
           };
         }
       }
+      // The `status` below REFRESHES the index, and a stat-stale tracked
+      // file whose attributes select a content filter runs that filter's
+      // `clean` (or `process`) command as part of the refresh — a repo-local
+      // `filter.evil.clean` executed under the exact invocation below and
+      // the tree still measured clean (git 2.43 and 2.47, live). The `-c`
+      // blanks on that invocation close the two channels a fixed key names;
+      // a filter's key carries a name of the planter's choosing, so the
+      // names are READ first — from the repo-local config files of the
+      // identity pinned above, includes followed — and every name found is
+      // blanked on the measurement itself (`filterBlankEnv`), the way the
+      // fixed keys are: a repository whose own config defines a filter
+      // (git-lfs `--local`, git-crypt) keeps its residue measurement, where
+      // a refusal would have left it unmeasured for good. What is refused is
+      // a config the screen could not read to the bottom: a filter it cannot
+      // see it cannot blank.
+      const screen = filterCommandsIn(commonDir, realpathSync(gitDir));
+      // BOTH halves here, where `checkoutFilterCommands` takes only the first.
+      // This consumer does not authorise one rewrite and then stop: it hands
+      // back a measurement the rest of the review acts on, and a dangling
+      // include is a payload file that can land one step later, before the
+      // `status` refresh that would execute it. Refusing keeps it unmeasured
+      // rather than measured against a config nobody read.
+      const notReadToTheBottom = [...screen.unread, ...screen.dangling];
+      if (notReadToTheBottom.length > 0) {
+        return {
+          paths: [],
+          total: 0,
+          unmeasured:
+            'the residue measurement would run under repo-local config ' +
+            'this screen could not read to the bottom: ' +
+            `${describeFilterScreen(notReadToTheBottom)} — a content filter ` +
+            'reached that way would execute on the index refresh, and a ' +
+            'filter the screen cannot see it cannot blank; remove the ' +
+            'include, or the file it names, if it is not yours',
+        };
+      }
+      filterBlanks = filterBlankEnv(screen.filters);
     }
   } catch {
     // A cwd that no longer resolves is not a tree this probe can measure.
@@ -922,9 +1552,20 @@ export function worktreeResidue(
       // runs a command on `status`, and this tree's config is writable by
       // anything running as the user. Emptying it here is the same discipline
       // as the checkouts' `core.hooksPath` — the tripwire is the one command
-      // that must not be steerable by the tree it is measuring.
+      // that must not be steerable by the tree it is measuring. `status`
+      // WRITES the index too — a stat-stale tracked file refreshes it — and
+      // the write fires `post-index-change` from a repo-local `core.hooksPath`
+      // (measured live on git 2.43), so the hook directory is blanked here the
+      // way the checkouts blank it. Those are the two channels a FIXED key
+      // names; the refresh's third channel, a content filter's `clean` or
+      // `process` command, lives under a key of the planter's naming, so its
+      // names come from the `filterCommandsIn` read above and are blanked
+      // through `filterBlanks` in this spawn's environment — and when that
+      // read could not finish, the measurement was refused above instead.
       '-c',
       'core.fsmonitor=',
+      '-c',
+      'core.hooksPath=/dev/null/no-hooks',
       'status',
       '--porcelain',
       '--untracked-files=all',
@@ -934,7 +1575,7 @@ export function worktreeResidue(
       cwd,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      env: sanitizedGitEnv(),
+      env: { ...sanitizedGitEnv(), ...filterBlanks },
     },
   );
   if (r.error || r.status !== 0 || typeof r.stdout !== 'string') {

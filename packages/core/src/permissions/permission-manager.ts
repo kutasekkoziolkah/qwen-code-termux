@@ -4,29 +4,45 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import os from 'node:os';
+import path from 'node:path';
+import { getTurnSkillSourcePath } from '../skills/turn-skill-snapshot.js';
+import {
+  partitionDataSinkHeredocs,
+  trimBashSpaces,
+  type DataSinkHeredocPartition,
+} from './heredoc-partition.js';
 import {
   parseRules,
   parseRule,
   matchesRule,
+  hasAmbiguousMcpGrant,
   resolveToolName,
   splitCompoundCommand,
   SHELL_TOOL_NAMES,
   toolMatchesRuleToolName,
+  warnDroppedPermissionRule,
 } from './rule-parser.js';
-import type { PathMatchContext } from './rule-parser.js';
+import type { McpToolIdentity, PathMatchContext } from './rule-parser.js';
+import type { ToolRegistry } from '../tools/tool-registry.js';
 import { extractShellOperationsAcrossCommand } from './shell-semantics.js';
 import type { ShellOperation } from './shell-semantics.js';
 import {
+  classifyShellCommandSafetyInDirectory,
   isShellCommandReadOnlyAST,
   isShellCommandReadOnlyASTInDirectory,
 } from '../utils/shellAstParser.js';
-import { normalizeMonitorCommand } from '../utils/shell-utils.js';
+import {
+  getShellConfiguration,
+  normalizeMonitorCommand,
+} from '../utils/shell-utils.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import {
   findDangerousAllowRules,
   isDangerousAllowRule,
 } from './dangerousRules.js';
 import { ToolNames } from '../tools/tool-names.js';
+import { ToolMode } from '../tools/code-mode.js';
 import type {
   PermissionCheckContext,
   PermissionDecision,
@@ -46,9 +62,9 @@ const debugLogger = createDebugLogger('PERMISSIONS');
  *   request.
  * - `deferred`: registered but hidden from the eager model request — the
  *   same treatment `shouldDefer` tools get. The tool stays listed in
- *   `/tools`, discoverable and loadable via ToolSearch, and a call to it
+ *   `/tools`, discoverable via ToolSearch, callable through ToolCall, and a call to it
  *   goes through the normal approval flow. This is what happens to
- *   built-in tools not covered by an active `permissions.allow` registry
+ *   built-in tools not named in an active `settings.tools.eager`
  *   allowlist: their schemas stay out of the eager request (#9827) without
  *   the tools silently disappearing from the session (#10075).
  * - `disabled`: not registered at all (whole-tool deny rule, or unlisted in
@@ -68,6 +84,99 @@ const DECISION_PRIORITY: Readonly<Record<PermissionDecision, number>> = {
   allow: 0,
 };
 
+const VIRTUAL_SHELL_OP_TOOL_SET: Readonly<
+  Record<ShellOperation['virtualTool'], true>
+> = {
+  read_file: true,
+  list_directory: true,
+  edit: true,
+  write_file: true,
+  web_fetch: true,
+  grep_search: true,
+};
+
+const VIRTUAL_SHELL_OP_TOOLS = Object.keys(
+  VIRTUAL_SHELL_OP_TOOL_SET,
+) as ReadonlyArray<ShellOperation['virtualTool']>;
+
+const MAX_HEREDOC_PARTITION_CACHE_ENTRIES = 2;
+const MAX_BODY_SPLIT_DEPTH = 16;
+
+interface HeredocPartitionCacheEntry {
+  command: string;
+  partition: DataSinkHeredocPartition | null;
+  outerVirtualOps?: ShellOperation[];
+  bodyVirtualOps?: ShellOperation[];
+  bodySegments?: string[];
+  bodySplitTruncated?: boolean;
+}
+
+/**
+ * Split a command for `Bash(...)` rule matching, recognising a trailing Bash
+ * comment when it is safe to do so (#11815).
+ *
+ * The fast path needs one property, not string equality: a `#` recognised
+ * here must still begin a comment in the text the shell executes. Equality is
+ * unachievable — `ShellTool.execute()` splices attribution trailers into a
+ * quoted `git commit -m` / `gh pr create --body` argument after this decision,
+ * and `cmd`/PowerShell execution prepends an `applyUtf8Prefix()` encoding
+ * prefix. The property survives the trailer splice only because both
+ * rewriters trim a trailing unquoted comment first, so the splice lands ahead
+ * of the `#`; a rewriter that spliced after it would insert a newline that
+ * ends the comment and revives the tail.
+ *
+ * `monitor` is excluded because its scanned string is not an invocation at
+ * all: `normalizePermissionContext()` substitutes the quote-stripped
+ * `normalizeMonitorCommand().safetyCommand` reconstruction while monitor
+ * spawns `spawnCommand`, so a `#` that the spawned shell sees inside the
+ * wrapper's inner quotes would be scanned here as an unquoted comment start
+ * and swallow a separator the spawned command really executes. Monitor
+ * therefore keeps the conservative splitter, and stays covered by `Bash(...)`
+ * rules through it.
+ */
+function splitCommandForRules(command: string, toolName: string): string[] {
+  if (
+    toolName !== 'run_shell_command' ||
+    getShellConfiguration().shell !== 'bash' ||
+    command.includes('\n') ||
+    command.includes('\r')
+  ) {
+    return splitCompoundCommand(command);
+  }
+
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === '\\' || ch === '$' || ch === '`' || ';&|(){}<>'.includes(ch)) {
+      return splitCompoundCommand(command);
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    } else if (
+      ch === '#' &&
+      !inSingle &&
+      !inDouble &&
+      // Bash only treats ASCII space and tab as word boundaries here. A line
+      // whose first non-whitespace character is `#` is deliberately not
+      // collapsed — at index 0 or behind leading spaces/tabs, and regardless
+      // of any later `#` in the comment text: the collapsed segment would
+      // start with `#`, so no `Bash(...)` rule could match it any more and an
+      // explicit user rule would silently stop applying. Testing the line
+      // rather than this `#` is what makes a second word-start `#` on an
+      // otherwise comment-only line split conservatively too.
+      (command[i - 1] === ' ' || command[i - 1] === '\t') &&
+      !command.trimStart().startsWith('#')
+    ) {
+      return [command];
+    }
+  }
+
+  return splitCompoundCommand(command);
+}
+
 /**
  * Minimal interface for the parts of Config used by PermissionManager.
  * Keeps the dependency explicit and avoids a circular import on the
@@ -78,6 +187,9 @@ const DECISION_PRIORITY: Readonly<Record<PermissionDecision, number>> = {
  * PermissionManager therefore only needs these three getters.
  */
 export interface PermissionManagerConfig {
+  getToolRegistry?(): Pick<ToolRegistry, 'getMcpToolIdentities'>;
+  getShellExecutionSandbox?(): unknown;
+  getToolMode?(): ToolMode;
   /** Merged allow-rules (settings + coreTools + allowedTools). */
   getPermissionsAllow(): string[] | undefined;
   /** Merged ask-rules (settings only). */
@@ -88,6 +200,12 @@ export interface PermissionManagerConfig {
   getProjectRoot?(): string;
   /** Current working directory (for resolving path patterns). */
   getCwd?(): string;
+  /**
+   * Live folder trust. Read on every permission decision for the session
+   * allow rules a project skill granted (`trustGated`): those apply only
+   * while the folder is explicitly trusted. Absent denies repository grants.
+   */
+  isExplicitlyTrustedFolder?(): boolean;
   /**
    * Returns the current approval mode (plan/default/auto-edit/yolo).
    * Used by `getDefaultMode()` to determine the fallback when no rule matches.
@@ -108,17 +226,18 @@ export interface PermissionManagerConfig {
   getCoreTools?(): string[] | undefined;
 
   /**
-   * Returns the allow rules sourced from `settings.permissions.allow` only
-   * (NOT `--allowed-tools`, the SDK `allowedTools` param, or the legacy
-   * `tools.allowed` key — those stay pure auto-approval grants).
+   * Returns the tool names from `settings.tools.eager`, the dedicated
+   * eager-schema allowlist.
    *
-   * When this list contains at least one valid rule, the registry-level
-   * allowlist activates: built-in tools not covered by ANY in-force allow
-   * rule are demoted to deferred — registered and callable, but hidden
-   * from the eager model request so their schemas are not sent (#9827,
-   * #10075).
+   * When this list is present, even if explicitly empty, eager-by-default
+   * built-in tools NOT named in it are demoted to deferred. Tools already
+   * deferred by default stay deferred even when named; `tools.visible`
+   * promotes those tools at startup. `undefined` means no restriction.
+   *
+   * This is deliberately a separate key from `permissions.allow`, which is
+   * pure auto-approval and never affects registration (#10075).
    */
-  getRegistryAllowList?(): string[] | undefined;
+  getEagerTools?(): readonly string[] | undefined;
 }
 
 /**
@@ -153,12 +272,23 @@ export class PermissionManager {
     deny: [],
   };
 
+  private readonly autoRuleOwners = new Set<object>();
   /**
-   * Allow rules temporarily removed while the user is in AUTO mode.
+   * Bounded 2-entry cache for pure data-sink heredoc partitioning and derived
+   * body analyses shared across `hasRelevantRules`, `evaluate`,
+   * `findMatchingDenyRule`, and `hasMatchingAskRule`.
+   */
+  private readonly heredocPartitionCache = new Map<
+    string,
+    HeredocPartitionCacheEntry
+  >();
+
+  /**
+   * Allow rules temporarily removed while any AUTO owner is active.
    * Populated by `stripDangerousRulesForAutoMode` (called from
    * `Config.setApprovalMode` on AUTO entry) and drained by
-   * `restoreDangerousRules` (called on AUTO exit). `undefined` means
-   * "not currently in AUTO mode" — distinct from "no rules stripped".
+   * `restoreDangerousRules` (after the last AUTO owner exits). `undefined` means
+   * "no AUTO owner remains" — distinct from "no rules stripped".
    */
   private strippedAllowRules?: {
     persistent: PermissionRule[];
@@ -173,61 +303,27 @@ export class PermissionManager {
   private coreToolsAllowList: Set<string> | null = null;
 
   /**
-   * Whether the `permissions.allow` registry allowlist is active.
+   * Canonical tool names from the `settings.tools.eager` allowlist, or
+   * `null` when the setting is absent (the default — every tool keeps its
+   * normal registration). An empty array is NOT null: it is an active
+   * allowlist naming nothing, which defers every non-exempt tool.
    *
-   * Snapshotted once in `initialize()`: the allowlist activates only when
-   * `settings.permissions.allow` (exposed via `getRegistryAllowList()`)
-   * contains at least one VALID rule. Pure auto-approval sources —
-   * `--allowed-tools`, the SDK `allowedTools` param, the legacy
-   * `tools.allowed` key — deliberately do NOT activate it; they keep their
-   * documented "bypass the confirmation dialog" semantics (#9827).
+   * Matching goes through `toolMatchesRuleToolName`, the same helper the
+   * permission rules use, so aliases (`ListFiles`) and meta-categories
+   * (`Read` covers grep/glob/..., `Bash` covers `monitor`) behave exactly
+   * as they do in a rule — one less thing for users to learn.
    *
-   * Activation is not re-evaluated later: rules granted mid-session
-   * ("Always allow", skill `allowedTools`, `/permissions` writes) extend
-   * allowlist MEMBERSHIP but must never activate the allowlist under a
-   * running session, or approving one tool would suddenly
-   * permission-error every tool not on the list. Registry composition is
-   * a startup decision, consistent with the "Requires restart" semantics
-   * of the other tool-availability settings.
-   */
-  private permissionsAllowListActive = false;
-
-  /**
-   * Frozen snapshot of the allow rules in force at startup, captured at
-   * the end of `initialize()`.
+   * Snapshotted once in `initialize()`. Membership decides only whether a
+   * tool's schema rides in the EAGER model request; an omitted tool is
+   * `deferred`, never `disabled`, so nothing loses capability (#9827,
+   * #10075). Registry composition is a startup decision, consistent with
+   * the "Requires restart" semantics of the other tool-availability
+   * settings.
    *
-   * Registry membership must be monotonic within a session: activation and
-   * registration are snapshotted at startup ("Requires restart"), so
-   * REMOVING an allow rule mid-session — `/permissions` →
-   * `removePersistentRule`, or a `qwen serve` settings edit →
-   * `syncLivePermissionManagers` — must not hard-block a tool that was
-   * legitimately registered (it is still listed in `/tools` and its schema
-   * is still sent to the model; blocking every call with EXECUTION_DENIED
-   * until restart contradicts the restart-scoped contract). Removals take
-   * effect at restart; membership is the union of this frozen startup set
-   * and the live rule set, so mid-session GRANTS still extend coverage
-   * (#9827).
+   * Permission rules deliberately do NOT feed this set: `permissions.allow`
+   * is pure auto-approval and cannot demote, hide, or remove a tool.
    */
-  private startupAllowRules: PermissionRule[] = [];
-
-  /**
-   * Frozen snapshot of the ask rules in force at startup.
-   *
-   * Ask rules count toward registry-allowlist membership: a tool the user
-   * configured to always be prompted for must stay usable, so "always ask"
-   * must not silently become "unregistered" whenever an allowlist is
-   * active (#9827). Membership is monotonic within the session for the
-   * same reason as `startupAllowRules`: removing an ask rule mid-session
-   * must not deregister a tool that was legitimately registered.
-   */
-  private startupAskRules: PermissionRule[] = [];
-
-  /**
-   * Set once the restart caveat for session allow-rule grants under an
-   * active registry allowlist has been logged, so repeated skill
-   * `allowedTools` grants do not pile identical warnings into the log.
-   */
-  private sessionGrantAllowlistCaveatLogged = false;
+  private eagerToolAllowList: string[] | null = null;
 
   constructor(private readonly config: PermissionManagerConfig) {}
 
@@ -265,26 +361,53 @@ export class PermissionManager {
       this.stripDangerousRulesForAutoMode();
     }
 
-    // Snapshot the `permissions.allow` registry allowlist activation.
-    // Only `settings.permissions.allow` rules activate it (see the
-    // `permissionsAllowListActive` field). Requiring at least one VALID
-    // rule keeps a malformed entry from gating the entire toolset.
-    this.permissionsAllowListActive = parseRules(
-      this.config.getRegistryAllowList?.() ?? [],
-    ).some((rule) => !rule.invalid);
-
-    // Freeze the startup allow-rule set AFTER the AUTO-mode strip above so
-    // stripped (stashed) rules count toward membership too. Registry
-    // membership is the union of this frozen set and the live rule set —
-    // monotonic within the session, removals take effect at restart (see
-    // `startupAllowRules`, #9827).
-    this.startupAllowRules = this.getEffectiveAllowRules();
-
-    // Ask rules count toward membership too (see
-    // `isCoveredByAllowOrAskRule`); freeze them for the same
-    // restart-scoped monotonicity. AUTO mode only strips allow rules, so
-    // the live ask set is never stashed.
-    this.startupAskRules = this.getEffectiveAskRules();
+    // Snapshot the `settings.tools.eager` allowlist. Only an ARRAY
+    // activates it: `undefined`, `null`, or any non-array value means no
+    // restriction, while an explicitly empty array is an active allowlist
+    // that names nothing and therefore defers every non-exempt tool.
+    // `tools.core` differs: its empty list is treated as unset.
+    //
+    // Entries are parsed with the same rule parser the permission rules
+    // use so alias forms (`ListFiles`) and stray specifiers
+    // (`Bash(npm test)`) normalise to a canonical tool name; the eager
+    // gate is tool-level, not invocation-level. Empty/whitespace-only and
+    // malformed entries are dropped, which can leave an active allowlist
+    // matching nothing — deferring more than intended is recoverable
+    // (ToolSearch still reaches every tool), whereas silently ignoring a
+    // configured list would resend exactly the schemas the user asked to
+    // keep out (#9827). Dropped entries are warned on the console because
+    // the debug log file is off in default runs.
+    const rawEagerTools = this.config.getEagerTools?.();
+    if (Array.isArray(rawEagerTools)) {
+      const canonicalNames: string[] = [];
+      const droppedEntries: string[] = [];
+      for (const entry of rawEagerTools) {
+        if (typeof entry !== 'string' || entry.trim() === '') {
+          droppedEntries.push(JSON.stringify(entry));
+          continue;
+        }
+        const rule = parseRule(entry);
+        if (rule.invalid) {
+          droppedEntries.push(JSON.stringify(entry));
+          continue;
+        }
+        canonicalNames.push(rule.toolName);
+      }
+      if (droppedEntries.length > 0) {
+        // eslint-disable-next-line no-console -- operator-facing breadcrumb; the debug log file is off in default runs, where this reshaping would otherwise be invisible
+        console.warn(
+          `tools.eager: ignoring ${droppedEntries.length} unusable entr${
+            droppedEntries.length === 1 ? 'y' : 'ies'
+          } (${droppedEntries.join(', ')}). ` +
+            `The allowlist stays active with ${canonicalNames.length} entr${
+              canonicalNames.length === 1 ? 'y' : 'ies'
+            }, so every other non-exempt tool is deferred to tool_search.`,
+        );
+      }
+      this.eagerToolAllowList = canonicalNames;
+    } else {
+      this.eagerToolAllowList = null;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -301,6 +424,30 @@ export class PermissionManager {
     ctx = this.normalizePermissionContext(ctx);
     const { command, toolName } = ctx;
 
+    const isShellTool = command !== undefined && SHELL_TOOL_NAMES.has(toolName);
+    const pathCtx: PathMatchContext | undefined =
+      isShellTool && this.config.getProjectRoot && this.config.getCwd
+        ? {
+            projectRoot: this.config.getProjectRoot(),
+            cwd: ctx.cwd ?? this.config.getCwd(),
+          }
+        : undefined;
+    // Virtual-op extraction must stay anchored to `pathCtx?.cwd ?? process.cwd()`
+    // (matching `evaluateSingle` and `matchesRule`) so relative path rules stay
+    // aligned when `PermissionManagerConfig` omits `getProjectRoot`/`getCwd`.
+    const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    const cwdForPartition =
+      pathCtx?.cwd ?? ctx.cwd ?? this.config.getCwd?.() ?? process.cwd();
+    const heredocEntry = isShellTool
+      ? this.getHeredocPartitionEntry(
+          command,
+          toolName,
+          cwdForPartition,
+          cwdForOps,
+        )
+      : undefined;
+    const partition = heredocEntry?.partition ?? null;
+
     // ── Cross-command virtual-op pass (shell tools only) ─────────────────
     // Run the compound-aware extractor on the FULL original command before
     // splitting. This is the single source of truth for cd tracking and
@@ -313,16 +460,11 @@ export class PermissionManager {
     // 'default' here means "shell semantics have no opinion" and we still
     // need to consult Bash rules below.
     let virtualDecision: PermissionDecision = 'default';
-    if (command !== undefined && SHELL_TOOL_NAMES.has(toolName)) {
-      const pathCtx: PathMatchContext | undefined =
-        this.config.getProjectRoot && this.config.getCwd
-          ? {
-              projectRoot: this.config.getProjectRoot(),
-              cwd: ctx.cwd ?? this.config.getCwd(),
-            }
-          : undefined;
-      const cwd = pathCtx?.cwd ?? process.cwd();
-      const ops = extractShellOperationsAcrossCommand(command, cwd);
+    if (isShellTool && this.hasVirtualOpRules()) {
+      const ops =
+        partition && heredocEntry
+          ? this.getOuterVirtualOps(heredocEntry, cwdForOps)
+          : extractShellOperationsAcrossCommand(command, cwdForOps);
       virtualDecision = this.evaluateShellVirtualOps(ops, pathCtx);
       // deny short-circuits — most restrictive verdict possible.
       if (virtualDecision === 'deny') return 'deny';
@@ -332,8 +474,51 @@ export class PermissionManager {
     // sub-command independently against Bash(...) patterns, returning the
     // most restrictive result. Priority: deny > ask > allow.
     let bashDecision: PermissionDecision;
-    if (command !== undefined) {
-      const subCommands = splitCompoundCommand(command);
+    if (partition && heredocEntry) {
+      if (partition.outerCommands.length > 1) {
+        bashDecision = await this.evaluateCompoundCommand(
+          { ...ctx, command: partition.outerWithoutBodies },
+          partition.outerCommands,
+        );
+      } else {
+        bashDecision = this.evaluateSingle({
+          ...ctx,
+          command: partition.outerCommands[0]!,
+        });
+        if (bashDecision === 'default') {
+          bashDecision = await this.resolveDefaultPermission(
+            partition.outerWithoutBodies,
+            ctx.cwd ?? this.config.getCwd?.(),
+          );
+        }
+      }
+
+      // Prefix allow rules (e.g. `Bash(cat *)`) match only the outer header;
+      // floor partitioned heredocs at `ask` unless a tool-wide allow rule
+      // (`Bash` / `Bash(*)`) matches.
+      if (
+        bashDecision === 'allow' &&
+        !this.hasMatchingToolWideAllowRule(toolName, ctx.mcpIdentity)
+      ) {
+        bashDecision = 'ask';
+      }
+
+      if (bashDecision !== 'deny') {
+        const bodyDecision = this.evaluateHeredocBodiesRestrictive(
+          ctx,
+          heredocEntry,
+          cwdForOps,
+          pathCtx,
+        );
+        if (
+          bodyDecision !== 'default' &&
+          DECISION_PRIORITY[bodyDecision] > DECISION_PRIORITY[bashDecision]
+        ) {
+          bashDecision = bodyDecision;
+        }
+      }
+    } else if (command !== undefined) {
+      const subCommands = splitCommandForRules(command, toolName);
       if (subCommands.length > 1) {
         bashDecision = await this.evaluateCompoundCommand(ctx, subCommands);
       } else {
@@ -369,6 +554,20 @@ export class PermissionManager {
     return bashDecision;
   }
 
+  private isMcpAllowAmbiguous(
+    pattern: string,
+    identity: McpToolIdentity | undefined,
+  ): boolean {
+    if (identity === undefined) return false;
+    const registry = this.config.getToolRegistry?.();
+    if (registry === undefined) return false;
+    return hasAmbiguousMcpGrant(
+      pattern,
+      identity,
+      registry.getMcpToolIdentities(),
+    );
+  }
+
   /**
    * Evaluate a single (non-compound) context against all rules.
    *
@@ -380,18 +579,8 @@ export class PermissionManager {
    *      to match equivalent shell commands (e.g. `cat` → Read, `curl` → WebFetch).
    */
   private evaluateSingle(ctx: PermissionCheckContext): PermissionDecision {
-    const {
-      toolName,
-      toolAliases,
-      command,
-      cwd,
-      filePath,
-      domain,
-      specifier,
-      toolParams,
-    } = ctx;
+    const { toolName, mcpIdentity, command, cwd } = ctx;
 
-    // Build path context for resolving relative path patterns
     const pathCtx: PathMatchContext | undefined =
       this.config.getProjectRoot && this.config.getCwd
         ? {
@@ -400,16 +589,7 @@ export class PermissionManager {
           }
         : undefined;
 
-    const matchArgs = [
-      toolName,
-      command,
-      filePath,
-      domain,
-      pathCtx,
-      specifier,
-      toolParams,
-      toolAliases,
-    ] as const;
+    const matches = this.createRuleMatcher(ctx, pathCtx);
 
     // Compute the base decision from explicit Bash/file/domain rules.
     // Using an IIFE to keep the priority-cascade logic clean.
@@ -421,21 +601,26 @@ export class PermissionManager {
         ...this.sessionRules.deny,
         ...this.persistentRules.deny,
       ]) {
-        if (matchesRule(rule, ...matchArgs, 'canonical')) return 'deny';
+        if (matches(rule, true)) return 'deny';
       }
       // Priority 2: ask rules
       for (const rule of [
         ...this.sessionRules.ask,
         ...this.persistentRules.ask,
       ]) {
-        if (matchesRule(rule, ...matchArgs, 'canonical')) return 'ask';
+        if (matches(rule, true)) return 'ask';
       }
       // Priority 3: allow rules
       for (const rule of [
-        ...this.sessionRules.allow,
+        ...this.activeSessionAllowRules(),
         ...this.persistentRules.allow,
       ]) {
-        if (matchesRule(rule, ...matchArgs)) return 'allow';
+        if (
+          matches(rule) &&
+          !this.isMcpAllowAmbiguous(rule.toolName, mcpIdentity)
+        ) {
+          return 'allow';
+        }
       }
       return 'default';
     })();
@@ -451,7 +636,11 @@ export class PermissionManager {
     // must never downgrade an explicit 'allow' decision from a Bash rule.
     // Example: `git status` has no file ops; an allow rule for `Bash(git *)`
     // should return 'allow', not be downgraded to 'default'.
-    if (SHELL_TOOL_NAMES.has(toolName) && command !== undefined) {
+    if (
+      SHELL_TOOL_NAMES.has(toolName) &&
+      command !== undefined &&
+      this.hasVirtualOpRules()
+    ) {
       const cwd = pathCtx?.cwd ?? process.cwd();
       // Use the compound-aware extractor here too so a single
       // `evaluateSingle` call on a segment like
@@ -472,6 +661,45 @@ export class PermissionManager {
     }
 
     return baseDecision;
+  }
+
+  private createRuleMatcher(
+    ctx: PermissionCheckContext,
+    pathCtx: PathMatchContext | undefined,
+  ): (rule: PermissionRule, restrictive?: boolean) => boolean {
+    const {
+      toolName,
+      command,
+      filePath,
+      domain,
+      specifier,
+      toolParams,
+      toolAliases,
+      mcpIdentity,
+    } = ctx;
+    const sourcePath =
+      filePath &&
+      getTurnSkillSourcePath(
+        path.resolve(pathCtx?.cwd ?? process.cwd(), filePath),
+      );
+    const filePaths = sourcePath ? [filePath, sourcePath] : [filePath];
+    return (rule, restrictive = false) =>
+      filePaths.some((permissionPath) =>
+        matchesRule(
+          rule,
+          toolName,
+          command,
+          permissionPath,
+          domain,
+          pathCtx,
+          specifier,
+          toolParams,
+          toolAliases,
+          restrictive ? 'canonical' : 'lexical',
+          mcpIdentity,
+          restrictive,
+        ),
+      );
   }
 
   /**
@@ -567,6 +795,7 @@ export class PermissionManager {
     const changesDirectory = subCommands.some((command) =>
       /^\s*(?:cd|pushd)(?:\s|$)/.test(command),
     );
+    let fullCommandDefaultDecision: 'allow' | 'ask' | undefined;
 
     for (const subCmd of subCommands) {
       const subCtx: PermissionCheckContext = {
@@ -576,14 +805,29 @@ export class PermissionManager {
       const rawDecision = this.evaluateSingle(subCtx);
 
       // Resolve 'default' to actual permission using AST analysis
-      // (same logic as ShellToolInvocation.getDefaultPermission)
-      const decision: ResolvedDecision =
-        rawDecision === 'default'
-          ? await this.resolveDefaultPermission(
-              changesDirectory ? ctx.command! : subCmd,
-              ctx.cwd ?? this.config.getCwd?.(),
-            )
-          : (rawDecision as ResolvedDecision);
+      // (same logic as ShellToolInvocation.getDefaultPermission).
+      // Memoize the full-command AST parse when `changesDirectory` is true, and
+      // skip further AST calls once `mostRestrictive` is already `'ask'` since
+      // `resolveDefaultPermission` can only ever return `'allow' | 'ask'`.
+      let decision: ResolvedDecision;
+      if (rawDecision === 'default') {
+        if (mostRestrictive === 'ask') {
+          decision = 'ask';
+        } else if (changesDirectory) {
+          fullCommandDefaultDecision ??= await this.resolveDefaultPermission(
+            ctx.command!,
+            ctx.cwd ?? this.config.getCwd?.(),
+          );
+          decision = fullCommandDefaultDecision;
+        } else {
+          decision = await this.resolveDefaultPermission(
+            subCmd,
+            ctx.cwd ?? this.config.getCwd?.(),
+          );
+        }
+      } else {
+        decision = rawDecision as ResolvedDecision;
+      }
 
       if (PRIORITY[decision] > PRIORITY[mostRestrictive]) {
         mostRestrictive = decision;
@@ -596,6 +840,332 @@ export class PermissionManager {
     }
 
     return mostRestrictive;
+  }
+
+  private getHeredocPartitionEntry(
+    command: string,
+    toolName: string,
+    cwdForPartition: string,
+    cwdForOps: string,
+  ): HeredocPartitionCacheEntry {
+    if (
+      toolName !== 'run_shell_command' ||
+      !command.includes('<<') ||
+      !command.includes('\n')
+    ) {
+      return { command, partition: null };
+    }
+    const shell = getShellConfiguration().shell;
+    const envHome =
+      process.env['HOME'] === undefined ? '\x01UNSET' : process.env['HOME'];
+    const cacheKey = `${shell}\0${toolName}\0${os.homedir()}\0${envHome}\0${cwdForPartition}\0${cwdForOps}\0${command}`;
+    const cached = this.heredocPartitionCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const partition = partitionDataSinkHeredocs(
+      command,
+      toolName,
+      cwdForPartition,
+    );
+    if (partition === null) {
+      return { command, partition: null };
+    }
+    const entry: HeredocPartitionCacheEntry = { command, partition };
+    if (
+      this.heredocPartitionCache.size >= MAX_HEREDOC_PARTITION_CACHE_ENTRIES
+    ) {
+      const oldestKey = this.heredocPartitionCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.heredocPartitionCache.delete(oldestKey);
+      }
+    }
+    this.heredocPartitionCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  private getOuterVirtualOps(
+    entry: HeredocPartitionCacheEntry,
+    cwd: string,
+  ): ShellOperation[] {
+    if (entry.outerVirtualOps === undefined) {
+      if (!entry.partition) {
+        entry.outerVirtualOps = [];
+      } else {
+        // Union the full-command walk (fast ~0.2 ms via `stripHeredocBodies`,
+        // preserving exact `origin/main` parity even when a body contains
+        // whitespace-padded pseudo-delimiters) with `outerWithoutBodies` (which
+        // tracks real Bash closure for trailing outer commands).
+        const combined = [
+          ...extractShellOperationsAcrossCommand(entry.command, cwd),
+          ...extractShellOperationsAcrossCommand(
+            entry.partition.outerWithoutBodies,
+            cwd,
+          ),
+        ];
+        const seen = new Set<string>();
+        const deduped: ShellOperation[] = [];
+        for (const op of combined) {
+          const key = `${op.virtualTool}\0${op.filePath ?? ''}\0${op.domain ?? ''}\0${op.cwdUnknown ? '1' : '0'}\0${op.pathMayDependOnCwd ? '1' : '0'}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            deduped.push(op);
+          }
+        }
+        entry.outerVirtualOps = deduped;
+      }
+    }
+    return entry.outerVirtualOps;
+  }
+
+  private getBodyVirtualOps(
+    entry: HeredocPartitionCacheEntry,
+    cwd: string,
+  ): ShellOperation[] {
+    if (entry.bodyVirtualOps === undefined) {
+      // Extract per deduplicated body segment (mirroring `origin/main`'s
+      // `evaluateSingle(subCmd)` path) so a leading `# <<X`, shift `1 << 8`,
+      // nested heredoc, or failed `cd /nonexistent || true` never hides later
+      // body operations, while benign lines like `# cd $DIR && echo hi > out`
+      // stay split into independent segments.
+      entry.bodyVirtualOps = this.getBodySegments(entry).flatMap((seg) =>
+        extractShellOperationsAcrossCommand(seg, cwd),
+      );
+    }
+    return entry.bodyVirtualOps;
+  }
+
+  private getBodySegments(entry: HeredocPartitionCacheEntry): string[] {
+    if (entry.bodySegments === undefined) {
+      if (!entry.partition) {
+        entry.bodySegments = [];
+      } else {
+        const seen = new Set<string>();
+        const segments: string[] = [];
+        const queue: Array<{ text: string; depth: number }> = [];
+        const enqueue = (raw: string, depth: number): void => {
+          const trimmed = trimBashSpaces(raw);
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            segments.push(trimmed);
+            if (/[;&|\n]/.test(trimmed)) {
+              queue.push({ text: trimmed, depth });
+            }
+          }
+        };
+        const addSplit = (text: string): void => {
+          for (const seg of splitCompoundCommand(text)) {
+            enqueue(seg, 1);
+          }
+        };
+        for (const body of entry.partition.bodies) {
+          addSplit(body);
+        }
+        // Always union the full-command split (and concatenated-bodies split
+        // when multiple heredocs are present) so a quote opened inside any
+        // heredoc body and closed in a later body or trailing outer `echo`
+        // never hides restrictive `deny`/`ask` matches relative to `origin/main`.
+        if (entry.partition.bodies.length > 1) {
+          addSplit(entry.partition.bodies.join('\n'));
+        }
+        addSplit(entry.command);
+        // Iterate `splitCompoundCommand` to its fixed point (bounded by
+        // `MAX_BODY_SPLIT_DEPTH` for O(N) safety), mirroring `origin/main`'s
+        // recursive per-segment descent for non-idempotent `((` arithmetic
+        // depth leaks and dual-pass backslash re-splitting at depth >= 2.
+        // If a crafted cycle still splits at the depth cap, record truncation
+        // so restrictive checks fail closed to `'ask'` instead of `'allow'`.
+        let cursor = 0;
+        let truncated = false;
+        while (cursor < queue.length) {
+          const current = queue[cursor++]!;
+          const sub = splitCompoundCommand(current.text);
+          if (sub.length > 1) {
+            if (current.depth >= MAX_BODY_SPLIT_DEPTH) {
+              truncated = true;
+              break;
+            }
+            for (const seg of sub) {
+              enqueue(seg, current.depth + 1);
+            }
+          }
+        }
+        entry.bodySegments = segments;
+        entry.bodySplitTruncated = truncated;
+      }
+    }
+    return entry.bodySegments;
+  }
+
+  private hasVirtualOpRules(
+    scope: 'all' | 'restrictive' | 'deny' | 'ask' = 'all',
+  ): boolean {
+    const ruleLists =
+      scope === 'deny'
+        ? [this.sessionRules.deny, this.persistentRules.deny]
+        : scope === 'ask'
+          ? [this.sessionRules.ask, this.persistentRules.ask]
+          : scope === 'restrictive'
+            ? [
+                this.sessionRules.deny,
+                this.persistentRules.deny,
+                this.sessionRules.ask,
+                this.persistentRules.ask,
+              ]
+            : [
+                this.sessionRules.deny,
+                this.persistentRules.deny,
+                this.sessionRules.ask,
+                this.persistentRules.ask,
+                this.activeSessionAllowRules(),
+                this.persistentRules.allow,
+              ];
+    for (const list of ruleLists) {
+      for (const rule of list) {
+        if (rule.invalid) continue;
+        for (const vTool of VIRTUAL_SHELL_OP_TOOLS) {
+          if (toolMatchesRuleToolName(rule.toolName, vTool)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private hasDirectRestrictiveRulesForTool(
+    toolName: string,
+    scope: 'restrictive' | 'deny' | 'ask' = 'restrictive',
+  ): boolean {
+    const ruleLists =
+      scope === 'deny'
+        ? [this.sessionRules.deny, this.persistentRules.deny]
+        : scope === 'ask'
+          ? [this.sessionRules.ask, this.persistentRules.ask]
+          : [
+              this.sessionRules.deny,
+              this.persistentRules.deny,
+              this.sessionRules.ask,
+              this.persistentRules.ask,
+            ];
+    for (const list of ruleLists) {
+      for (const rule of list) {
+        if (!rule.invalid && toolMatchesRuleToolName(rule.toolName, toolName)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private hasMatchingToolWideAllowRule(
+    toolName: string,
+    mcpIdentity: McpToolIdentity | undefined,
+  ): boolean {
+    for (const rule of [
+      ...this.activeSessionAllowRules(),
+      ...this.persistentRules.allow,
+    ]) {
+      if (rule.invalid) continue;
+      if (!toolMatchesRuleToolName(rule.toolName, toolName)) continue;
+      if (
+        rule.specifier !== undefined &&
+        rule.specifier !== '' &&
+        rule.specifier !== '*' &&
+        rule.specifier !== '**'
+      ) {
+        continue;
+      }
+      if (this.isMcpAllowAmbiguous(rule.toolName, mcpIdentity)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Evaluate restrictive-only (`deny` / `ask`) rules against partitioned
+   * data-sink heredoc bodies. Allow rules are intentionally skipped so inert
+   * file payloads never trigger allow-rule relevance while preserving exact
+   * base deny/ask coverage (including single-segment wrapper `cwdUnknown`).
+   */
+  private evaluateHeredocBodiesRestrictive(
+    ctx: PermissionCheckContext,
+    entry: HeredocPartitionCacheEntry,
+    cwd: string,
+    pathCtx: PathMatchContext | undefined,
+  ): PermissionDecision {
+    let worst: PermissionDecision = 'default';
+    const denyRules = [...this.sessionRules.deny, ...this.persistentRules.deny];
+    const askRules = [...this.sessionRules.ask, ...this.persistentRules.ask];
+
+    const hasDirectRestrictive = this.hasDirectRestrictiveRulesForTool(
+      ctx.toolName,
+      'restrictive',
+    );
+    const hasVirtualRestrictive = this.hasVirtualOpRules('restrictive');
+
+    if (hasDirectRestrictive) {
+      for (const seg of this.getBodySegments(entry)) {
+        const matches = this.createRuleMatcher(
+          { ...ctx, command: seg },
+          pathCtx,
+        );
+        for (const rule of denyRules) {
+          if (matches(rule, true)) return 'deny';
+        }
+        if (worst !== 'ask') {
+          for (const rule of askRules) {
+            if (matches(rule, true)) {
+              worst = 'ask';
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (hasVirtualRestrictive) {
+      for (const op of this.getBodyVirtualOps(entry, cwd)) {
+        const matches = this.createRuleMatcher(
+          {
+            toolName: op.virtualTool,
+            cwd: pathCtx?.cwd,
+            filePath: op.filePath,
+            domain: op.domain,
+          },
+          pathCtx,
+        );
+        for (const rule of denyRules) {
+          if (matches(rule, true)) return 'deny';
+        }
+        if (worst !== 'ask') {
+          if (
+            op.cwdUnknown &&
+            op.pathMayDependOnCwd &&
+            this.hasDenyOrAskRuleForTool(op.virtualTool)
+          ) {
+            worst = 'ask';
+            continue;
+          }
+          for (const rule of askRules) {
+            if (matches(rule, true)) {
+              worst = 'ask';
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      worst !== 'ask' &&
+      entry.bodySplitTruncated &&
+      (hasDirectRestrictive || hasVirtualRestrictive)
+    ) {
+      worst = 'ask';
+    }
+
+    return worst;
   }
 
   /**
@@ -618,6 +1188,7 @@ export class PermissionManager {
     command: string,
     cwd?: string,
   ): Promise<'allow' | 'ask'> {
+    if (this.config.getShellExecutionSandbox?.()) return 'ask';
     try {
       const isReadOnly = cwd
         ? await isShellCommandReadOnlyASTInDirectory(command, cwd)
@@ -690,18 +1261,23 @@ export class PermissionManager {
     'web_search',
     'todo_write',
     'save_memory',
+    'manage_memory',
+    'search_memory',
     'lsp',
     'cron_create',
     'cron_list',
     'cron_delete',
     'loop_wakeup',
     'create_sub_session',
+    'list_sub_sessions',
+    'wait_sub_sessions',
     'monitor',
+    'autofix_pr',
   ]);
 
   /**
    * Synthetic plan-mode lifecycle tools that must stay registered even under
-   * an active `permissions.allow` registry allowlist. The plan-mode system
+   * an active `settings.tools.eager` allowlist. The plan-mode system
    * reminder instructs the model to present its plan by calling
    * `exit_plan_mode`, and `enter_plan_mode` / `ask_user_question` are the
    * sanctioned plan-flow entry and clarification tools; dropping their
@@ -727,8 +1303,8 @@ export class PermissionManager {
    *
    * Returns `true` for `registered` AND `deferred` tools: a deferred tool
    * is still registered — it is merely hidden from the eager model request
-   * and loadable via ToolSearch — so a call to it must flow through the
-   * normal approval evaluation, not a permission error (#10075). Only
+   * and reachable via ToolSearch + ToolCall — so a call to it must flow
+   * through the normal approval evaluation, not a permission error (#10075). Only
    * `disabled` tools (whole-tool deny rule, or unlisted in the legacy
    * `coreTools` allowlist) return `false`.
    *
@@ -740,23 +1316,32 @@ export class PermissionManager {
    *
    * Non-core tools (MCP, Skill, Agent, etc.) skip the coreTools allowlist
    * check because they are dynamically discovered or essential for system
-   * operation, but they ARE subject to the `permissions.allow` registry
-   * allowlist (except the exempt families, see
-   * {@link getToolRegistrationStatus}) — that is the documented migration
-   * semantic of the legacy `tools.core` whitelist, and the only way to keep
-   * e.g. `send_message` / `update_goal` schemas out of the eager model
-   * request (#9827).
+   * operation. The `settings.tools.eager` allowlist does apply to them
+   * (except the exempt families, see {@link getToolRegistrationStatus}),
+   * which is how e.g. `send_message` / `update_goal` schemas are kept out
+   * of the eager model request (#9827) — but it only ever demotes them to
+   * `deferred`, so this method still reports them enabled.
    */
-  async isToolEnabled(toolName: string): Promise<boolean> {
-    return (await this.getToolRegistrationStatus(toolName)) !== 'disabled';
+  async isToolEnabled(
+    toolName: string,
+    toolAliases?: readonly string[],
+    mcpIdentity?: { serverName: string; serverToolName: string },
+  ): Promise<boolean> {
+    return (
+      (await this.getToolRegistrationStatus(
+        toolName,
+        toolAliases,
+        mcpIdentity,
+      )) !== 'disabled'
+    );
   }
 
   /**
    * Whether a tool is excluded by the legacy `coreTools` allowlist
-   * (`--core-tools` / `tools.core`). Unlike the `permissions.allow`
-   * registry allowlist — which demotes uncovered tools to `deferred` —
-   * the legacy coreTools knob keeps its documented hard-disable semantic:
-   * an unlisted core tool is not registered at all.
+   * (`--core-tools` / `tools.core`). Unlike `settings.tools.eager` — which
+   * demotes unlisted tools to `deferred` — the legacy coreTools knob keeps
+   * its documented hard-disable semantic: an unlisted core tool is not
+   * registered at all.
    */
   isToolDisabledByCoreToolsAllowList(toolName: string): boolean {
     const canonicalName = resolveToolName(toolName);
@@ -769,15 +1354,18 @@ export class PermissionManager {
   }
 
   /**
-   * Built-in/system tools that are exempt from the `permissions.allow`
-   * registry allowlist — always `registered` (subject to deny rules). See
+   * Built-in/system tools that are exempt from the `settings.tools.eager`
+   * allowlist — always `registered` (subject to deny rules). See
    * {@link getToolRegistrationStatus} for the per-family rationale.
    */
-  private isExemptFromPermissionsAllowList(canonicalName: string): boolean {
+  private isExemptFromEagerAllowList(canonicalName: string): boolean {
     return (
       canonicalName === ToolNames.STRUCTURED_OUTPUT ||
       PermissionManager.PLAN_LIFECYCLE_TOOLS.has(canonicalName) ||
+      canonicalName === ToolNames.ASK_USER_QUESTION_ASYNC ||
+      canonicalName === ToolNames.WAIT_FOR_USER_INPUT ||
       canonicalName === ToolNames.TASK_STOP ||
+      canonicalName === ToolNames.TOOL_CALL ||
       canonicalName === ToolNames.TOOL_SEARCH ||
       canonicalName.startsWith('mcp__') ||
       canonicalName.startsWith('computer_use__')
@@ -787,16 +1375,19 @@ export class PermissionManager {
   /**
    * Determine how a tool participates in the registry for this session.
    *
-   * While the `permissions.allow` registry allowlist is active (see
-   * `isPermissionsAllowListActive`), a built-in tool not covered by any
-   * allow or ask rule is `deferred`, NOT `disabled`: it stays registered —
-   * listed in `/tools`, discoverable and loadable via ToolSearch — but its
-   * schema is kept out of the eager model request, which is the #9827
-   * guarantee. Call-time approval for such a tool falls back to the normal
-   * permission evaluation (ask / approval-mode), the pre-allowlist
-   * behaviour, so existing allowlist users never lose capability silently
-   * (#10075). Ask rules cover a tool for membership so "always require
-   * confirmation" never becomes "not in the eager request" either.
+   * While the `settings.tools.eager` allowlist is active (see
+   * `isEagerToolAllowListActive`), a built-in tool not named in it is
+   * `deferred`, NOT `disabled`: it stays registered — listed in `/tools`,
+   * discoverable and callable through the ToolSearch + ToolCall bridge — but its schema is kept out
+   * of the eager model request, which is the #9827 guarantee. Call-time
+   * approval for such a tool falls back to the normal permission
+   * evaluation (ask / approval-mode), so nothing loses capability
+   * silently (#10075).
+   *
+   * Permission rules are NOT consulted here. `permissions.allow` is pure
+   * auto-approval: it never demotes, hides, or removes a tool, which is
+   * the #10075 decoupling. Restricting the eager tool surface is the job
+   * of the dedicated `tools.eager` key.
    *
    * Exempt from the allowlist (always `registered` unless denied):
    * - MCP tools (`mcp__*`): dynamically discovered and filtered via the
@@ -809,6 +1400,8 @@ export class PermissionManager {
    *   `ask_user_question`): the plan-mode system reminder tells the model
    *   to call `exit_plan_mode` to present a plan, so their schemas must
    *   reach the model for the sanctioned plan flow to complete (#9827).
+   * - Foreground async questions: the host renders cards from direct calls.
+   *   ToolSearch wrapping would obscure the question and its call ID.
    * - `task_stop`: registered tools advertise it to the model —
    *   `run_shell_command`'s schema says to use `task_stop` to stop a
    *   background command (and not to use broad process-name kills), and
@@ -828,37 +1421,46 @@ export class PermissionManager {
    *   goal and only strips capability, including ToolSearch
    *   discoverability. The legacy `tools.core` gate never dropped them
    *   either (non-core tools bypassed it) (#9827).
-   * - `tool_search`: the deferred-tool discovery surface itself. When
-   *   ToolSearch is absent from the registry, client.ts
+   * - `tool_search` and `tool_call`: the deferred-tool discovery and
+   *   invocation surfaces. When either bridge is absent from the registry,
+   *   client.ts
    *   (`resolveDeferredToolsForReminder`) eagerly force-reveals EVERY
    *   registered deferred tool — all `mcp__*` tools and the deferred
    *   `computer_use__*` family — into the eager model request, and
    *   `preloadDeferredToolsWithinBudget` early-returns without it, so
-   *   gating tool_search under a narrow allowlist inverts the
+   *   gating either bridge under a narrow allowlist inverts the
    *   schema-shrink goal into maximal schema bloat for exactly the
    *   deferred families the exemptions above preserve for ToolSearch
-   *   discoverability. tool_search itself is never `shouldDefer`
-   *   (tool-search.ts), so its own schema cost is unchanged by keeping
-   *   it listed. Pre-#9827 it always bypassed the legacy coreTools gate
-   *   as a non-core tool (#9827). ToolSearch is precisely what makes the
-   *   deferred-not-disabled semantic usable (#10075).
+   *   discoverability. The bridge tools are never `shouldDefer`, so their
+   *   own schema cost is unchanged by keeping them listed. ToolSearch and
+   *   ToolCall together make the deferred-not-disabled semantic usable
+   *   (#10075).
    *
    * `disabled` is reserved for the hard gates: a whole-tool deny rule
-   * (deny always wins over allowlist membership), or the legacy
+   * (deny always wins over eager-allowlist membership), or the legacy
    * `coreTools` allowlist, whose documented semantic is hard exclusion
-   * and which — unlike `permissions.allow` — predates the deferred
-   * demotion and is set deliberately (#9827).
+   * and which — unlike `tools.eager` — predates the deferred demotion and
+   * is set deliberately (#9827).
    */
   async getToolRegistrationStatus(
     toolName: string,
+    toolAliases?: readonly string[],
+    mcpIdentity?: { serverName: string; serverToolName: string },
   ): Promise<ToolRegistrationStatus> {
     const canonicalName = resolveToolName(toolName);
 
     // Deny rules win over everything: a whole-tool deny removes the tool
-    // from the session regardless of allowlist coverage.
+    // from the session regardless of eager-allowlist membership.
     // evaluate({ toolName }) without a command will only match rules that
     // have no specifier, which is the correct registry-level check.
-    const decision = await this.evaluate({ toolName: canonicalName });
+    // `toolAliases` carries the tool's advertised permissionAliases so a
+    // deny written in a legacy MCP spelling still matches; without them the
+    // registered name alone cannot recover an unsafe raw prefix (#10199).
+    const decision = await this.evaluate({
+      toolName: canonicalName,
+      toolAliases,
+      mcpIdentity,
+    });
     if (decision === 'deny') {
       return 'disabled';
     }
@@ -869,9 +1471,21 @@ export class PermissionManager {
     }
 
     if (
-      this.permissionsAllowListActive &&
-      !this.isExemptFromPermissionsAllowList(canonicalName) &&
-      !this.isCoveredByAllowOrAskRule(canonicalName)
+      this.eagerToolAllowList &&
+      !this.isExemptFromEagerAllowList(canonicalName) &&
+      !this.eagerToolAllowList.some((eagerName) =>
+        toolMatchesRuleToolName(eagerName, canonicalName),
+      )
+    ) {
+      return 'deferred';
+    }
+
+    // Review can enable workflow mid-session. Defer its Code Mode description
+    // to keep the cached declaration stable unless an eager list was supplied.
+    if (
+      canonicalName === ToolNames.WORKFLOW &&
+      this.config.getToolMode?.() === ToolMode.CodeModeOnly &&
+      this.eagerToolAllowList === null
     ) {
       return 'deferred';
     }
@@ -880,81 +1494,12 @@ export class PermissionManager {
   }
 
   /**
-   * Whether the `permissions.allow` registry allowlist is active for this
-   * session. See the `permissionsAllowListActive` field for the activation
-   * contract (snapshot at `initialize()`, restart-scoped).
+   * Whether the `settings.tools.eager` allowlist is active for this session.
+   * See the `eagerToolAllowList` field for the activation contract
+   * (snapshot at `initialize()`, restart-scoped).
    */
-  isPermissionsAllowListActive(): boolean {
-    return this.permissionsAllowListActive;
-  }
-
-  /**
-   * All allow rules currently in force: persistent + session + any rules
-   * the AUTO-mode strip moved to the stash (they are configured rules,
-   * merely suspended for runtime auto-approval purposes).
-   */
-  private getEffectiveAllowRules(): PermissionRule[] {
-    return [
-      ...this.sessionRules.allow,
-      ...this.persistentRules.allow,
-      ...(this.strippedAllowRules?.session ?? []),
-      ...(this.strippedAllowRules?.persistent ?? []),
-    ];
-  }
-
-  /**
-   * All ask rules currently in force: persistent + session. AUTO mode
-   * strips only allow rules (the stash in `strippedAllowRules`), so ask
-   * rules are never suspended and no stash applies here.
-   */
-  private getEffectiveAskRules(): PermissionRule[] {
-    return [...this.sessionRules.ask, ...this.persistentRules.ask];
-  }
-
-  /**
-   * Registry-membership check for the `permissions.allow` allowlist: true
-   * when any in-force allow OR ask rule mentions the tool. Ask rules count
-   * because they express "this tool must stay usable, with confirmation" —
-   * a tool covered only by an ask rule must not be silently deregistered
-   * whenever an allowlist is active, or the documented "always require
-   * user confirmation" would become "tool unavailable" and the ask rule
-   * could never fire (#9827). Tool-name matching is specifier-agnostic
-   * (`Bash(npm test)` keeps `run_shell_command` registered) and honours
-   * meta-categories (`Read` covers grep/glob/..., `Bash` covers monitor)
-   * via `toolMatchesRuleToolName`.
-   *
-   * Membership is monotonic within the session: the union of the frozen
-   * startup rule sets (`startupAllowRules` / `startupAskRules`) and the
-   * live rule sets. Removing a STARTUP rule mid-session therefore never
-   * deregisters an already-registered tool (removals take effect at
-   * restart, matching the documented "Requires restart" contract), while
-   * rules granted mid-session — skill `allowedTools`, "Always allow",
-   * `/permissions` writes — extend membership live even though they can
-   * never ACTIVATE the allowlist (#9827).
-   *
-   * Caveat: extending membership flips this runtime predicate only. A
-   * mid-session grant can never PROMOTE a tool the startup allowlist left
-   * uncovered into the eager model request — the registry is built once in
-   * `Config.initialize` and such a tool stays permission-deferred (still
-   * registered and callable, loadable via ToolSearch, but its schema not
-   * sent eagerly) until the rule is added to settings `permissions.allow`
-   * and the session restarts (#9827, #10075).
-   *
-   * Public so the scheduler can tell an allowlist miss (tool genuinely
-   * uncovered) apart from a rejection by a different gate — e.g. the
-   * legacy `coreTools` allowlist — for a tool that IS covered, where
-   * "add a permissions.allow rule" advice would be a no-op (#9827).
-   */
-  isCoveredByAllowOrAskRule(toolName: string): boolean {
-    const canonicalName = resolveToolName(toolName);
-    const covered = (rule: PermissionRule): boolean =>
-      !rule.invalid && toolMatchesRuleToolName(rule.toolName, canonicalName);
-    return (
-      this.startupAllowRules.some(covered) ||
-      this.getEffectiveAllowRules().some(covered) ||
-      this.startupAskRules.some(covered) ||
-      this.getEffectiveAskRules().some(covered)
-    );
+  isEagerToolAllowListActive(): boolean {
+    return this.eagerToolAllowList !== null;
   }
 
   /**
@@ -968,6 +1513,7 @@ export class PermissionManager {
     const {
       toolName,
       toolAliases,
+      mcpIdentity,
       command,
       cwd,
       filePath,
@@ -984,6 +1530,100 @@ export class PermissionManager {
           }
         : undefined;
 
+    const denyRules = [...this.sessionRules.deny, ...this.persistentRules.deny];
+    const isShellTool = SHELL_TOOL_NAMES.has(toolName) && command !== undefined;
+    const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    const cwdForPartition =
+      pathCtx?.cwd ?? cwd ?? this.config.getCwd?.() ?? process.cwd();
+    const heredocEntry = isShellTool
+      ? this.getHeredocPartitionEntry(
+          command,
+          toolName,
+          cwdForPartition,
+          cwdForOps,
+        )
+      : undefined;
+    const partition = heredocEntry?.partition ?? null;
+
+    // ── Cross-command virtual-op pass (shell tools only) ─────────────────
+    // Mirrors evaluate(): a shell command can be denied by a Read/Edit/Write/
+    // WebFetch rule matching an operation extracted from the command, even
+    // though the deny rule's toolName (e.g. `read_file`) never matches the
+    // shell tool name. Without this pass the citation silently drops.
+    if (isShellTool && this.hasVirtualOpRules('deny')) {
+      const ops =
+        partition && heredocEntry
+          ? this.getOuterVirtualOps(heredocEntry, cwdForOps)
+          : extractShellOperationsAcrossCommand(command, cwdForOps);
+      for (const op of ops) {
+        const opMatchArgs = [
+          op.virtualTool,
+          undefined,
+          op.filePath,
+          op.domain,
+          pathCtx,
+          undefined,
+        ] as const;
+        for (const rule of denyRules) {
+          if (
+            matchesRule(rule, ...opMatchArgs, undefined, undefined, 'canonical')
+          ) {
+            return rule.raw;
+          }
+        }
+      }
+    }
+
+    // ── Partitioned data-sink heredoc pass ───────────────────────────────
+    if (partition && heredocEntry) {
+      for (const outerCmd of partition.outerCommands) {
+        const rule = this.findMatchingDenyRule({ ...ctx, command: outerCmd });
+        if (rule) return rule;
+      }
+      if (this.hasDirectRestrictiveRulesForTool(toolName, 'deny')) {
+        for (const seg of this.getBodySegments(heredocEntry)) {
+          const matches = this.createRuleMatcher(
+            { ...ctx, command: seg },
+            pathCtx,
+          );
+          for (const rule of denyRules) {
+            if (matches(rule, true)) return rule.raw;
+          }
+        }
+      }
+      if (this.hasVirtualOpRules('deny')) {
+        for (const op of this.getBodyVirtualOps(heredocEntry, cwdForOps)) {
+          const matches = this.createRuleMatcher(
+            {
+              toolName: op.virtualTool,
+              cwd: pathCtx?.cwd,
+              filePath: op.filePath,
+              domain: op.domain,
+            },
+            pathCtx,
+          );
+          for (const rule of denyRules) {
+            if (matches(rule, true)) return rule.raw;
+          }
+        }
+      }
+    } else if (isShellTool) {
+      // ── Compound-command pass ──────────────────────────────────────────
+      // Mirrors evaluate(): each segment is evaluated independently, so a deny
+      // rule matching any segment is the deciding rule. Recurse per segment so
+      // nested compounds and per-segment virtual ops are covered.
+      const subCommands = splitCommandForRules(command, toolName);
+      if (subCommands.length > 1) {
+        for (const subCmd of subCommands) {
+          const rule = this.findMatchingDenyRule({ ...ctx, command: subCmd });
+          if (rule) {
+            return rule;
+          }
+        }
+      }
+    }
+
+    // ── Single-context match ─────────────────────────────────────────────
     const matchArgs = [
       toolName,
       command,
@@ -995,11 +1635,8 @@ export class PermissionManager {
       toolAliases,
     ] as const;
 
-    for (const rule of [
-      ...this.sessionRules.deny,
-      ...this.persistentRules.deny,
-    ]) {
-      if (matchesRule(rule, ...matchArgs, 'canonical')) {
+    for (const rule of denyRules) {
+      if (matchesRule(rule, ...matchArgs, 'canonical', mcpIdentity, true)) {
         return rule.raw;
       }
     }
@@ -1013,6 +1650,30 @@ export class PermissionManager {
   /**
    * Determine the permission decision for a specific shell command string.
    *
+   * This hardcodes `toolName: 'run_shell_command'`, so the Bash comment fast
+   * path in `splitCommandForRules` applies to whatever string a caller passes,
+   * not only to text the shell will literally execute. Three production
+   * callers pass something other than the original command:
+   * `checkCommandPermissions` (utils/shell-utils.ts) and
+   * `ShellTool.getConfirmationDetails` (tools/shell.ts) pass
+   * `splitCommands()` fragments, while
+   * `packages/cli/src/services/prompt-processors/shellProcessor.ts` passes a
+   * whole un-split `!{...}` injection.
+   *
+   * The one-physical-line guard in `splitCommandForRules` is load-bearing, not
+   * unreachable, and must stay: `splitCommands` splits `\n`/`\r\n` only outside
+   * quotes, backticks and substitutions, so a fragment can still contain one —
+   * `splitCommands("git status # don't\nrm -rf /tmp/x")` returns a single
+   * fragment. `checkCommandPermissions` additionally normalizes with
+   * `trim().replace(/\s+/g, ' ')`, which folds a lone `\r`, `\v`, `\f`, NBSP or
+   * U+2028 into a space — so on that path the `\r` disjunct is not what keeps
+   * the result sound; its pre-split and `detectCommandSubstitution`'s hard
+   * denial are (see #12089). A future caller that passes a reconstruction
+   * which was NOT split that way — the `monitor` failure mode documented on
+   * `splitCommandForRules` — would inherit the comment fast path with no
+   * guard. Gate such a caller on the invocation instead of routing another
+   * reconstruction through here.
+   *
    * @param command - The shell command to evaluate.
    * @returns The PermissionDecision for this command.
    */
@@ -1025,6 +1686,31 @@ export class PermissionManager {
       command,
       cwd,
     });
+  }
+
+  /**
+   * Returns true when `command` is partitioned as a pure quoted-delimiter
+   * Bash data-sink heredoc (`cat`/`tee`). Reuses the bounded partition cache.
+   */
+  isPartitionedDataSinkHeredoc(command: string, cwd?: string): boolean {
+    const pathCtx: PathMatchContext | undefined =
+      this.config.getProjectRoot && this.config.getCwd
+        ? {
+            projectRoot: this.config.getProjectRoot(),
+            cwd: cwd ?? this.config.getCwd(),
+          }
+        : undefined;
+    const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    const cwdForPartition =
+      pathCtx?.cwd ?? cwd ?? this.config.getCwd?.() ?? process.cwd();
+    return (
+      this.getHeredocPartitionEntry(
+        command,
+        'run_shell_command',
+        cwdForPartition,
+        cwdForOps,
+      ).partition !== null
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1054,16 +1740,7 @@ export class PermissionManager {
    */
   hasRelevantRules(ctx: PermissionCheckContext): boolean {
     ctx = this.normalizePermissionContext(ctx);
-    const {
-      toolName,
-      toolAliases,
-      command,
-      cwd,
-      filePath,
-      domain,
-      specifier,
-      toolParams,
-    } = ctx;
+    const { toolName, mcpIdentity, command, cwd } = ctx;
 
     const pathCtx: PathMatchContext | undefined =
       this.config.getProjectRoot && this.config.getCwd
@@ -1074,7 +1751,7 @@ export class PermissionManager {
         : undefined;
 
     const allowRules = [
-      ...this.sessionRules.allow,
+      ...this.activeSessionAllowRules(),
       ...this.persistentRules.allow,
     ];
     const restrictiveRules = [
@@ -1084,13 +1761,34 @@ export class PermissionManager {
       ...this.persistentRules.deny,
     ];
 
+    const isShellTool = SHELL_TOOL_NAMES.has(toolName) && command !== undefined;
+    const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    const cwdForPartition =
+      pathCtx?.cwd ?? cwd ?? this.config.getCwd?.() ?? process.cwd();
+    const heredocEntry = isShellTool
+      ? this.getHeredocPartitionEntry(
+          command,
+          toolName,
+          cwdForPartition,
+          cwdForOps,
+        )
+      : undefined;
+    const partition = heredocEntry?.partition ?? null;
+
+    // Every partitioned data-sink heredoc either matches a tool-wide allow rule
+    // or is floored at `ask` by `evaluate()`, so `evaluate()` is always
+    // authoritative over L3's default (in particular, preventing L3's AST
+    // read-only check from approving file writes nested under a heredoc node).
+    if (partition && heredocEntry) {
+      return true;
+    }
+
     // ── Cross-command virtual-op pass (shell tools only) ─────────────────
     // Run before the splitCompound recursion so cd tracking and recursive
     // wrapper unwrapping see the FULL original command. Required so
     // rules like `Write(.qwen/settings.json)` are recognised as relevant
     // for `cd .qwen && bash -lc 'echo > settings.json'`.
-    if (SHELL_TOOL_NAMES.has(toolName) && command !== undefined) {
-      const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    if (isShellTool && this.hasVirtualOpRules()) {
       const ops = extractShellOperationsAcrossCommand(command, cwdForOps);
       if (
         ops.some((op) => {
@@ -1102,27 +1800,17 @@ export class PermissionManager {
             return true;
           }
 
-          const opMatchArgs = [
-            op.virtualTool,
-            undefined,
-            op.filePath,
-            op.domain,
+          const matches = this.createRuleMatcher(
+            {
+              toolName: op.virtualTool,
+              filePath: op.filePath,
+              domain: op.domain,
+            },
             pathCtx,
-            undefined,
-          ] as const;
+          );
           return (
-            restrictiveRules.some((rule) =>
-              matchesRule(
-                rule,
-                ...opMatchArgs,
-                undefined,
-                undefined,
-                'canonical',
-              ),
-            ) ||
-            allowRules.some((rule) =>
-              matchesRule(rule, ...opMatchArgs, undefined),
-            )
+            restrictiveRules.some((rule) => matches(rule, true)) ||
+            allowRules.some((rule) => matches(rule))
           );
         })
       ) {
@@ -1130,8 +1818,8 @@ export class PermissionManager {
       }
     }
 
-    if (SHELL_TOOL_NAMES.has(ctx.toolName) && command !== undefined) {
-      const subCommands = splitCompoundCommand(command);
+    if (isShellTool) {
+      const subCommands = splitCommandForRules(command, toolName);
       if (subCommands.length > 1) {
         return subCommands.some((subCmd) =>
           this.hasRelevantRules({ ...ctx, command: subCmd }),
@@ -1139,21 +1827,14 @@ export class PermissionManager {
       }
     }
 
-    const matchArgs = [
-      toolName,
-      command,
-      filePath,
-      domain,
-      pathCtx,
-      specifier,
-      toolParams,
-      toolAliases,
-    ] as const;
-
+    const matches = this.createRuleMatcher(ctx, pathCtx);
     return (
-      restrictiveRules.some((rule) =>
-        matchesRule(rule, ...matchArgs, 'canonical'),
-      ) || allowRules.some((rule) => matchesRule(rule, ...matchArgs))
+      restrictiveRules.some((rule) => matches(rule, true)) ||
+      allowRules.some(
+        (rule) =>
+          matches(rule) &&
+          !this.isMcpAllowAmbiguous(rule.toolName, mcpIdentity),
+      )
     );
   }
 
@@ -1168,16 +1849,7 @@ export class PermissionManager {
    */
   hasMatchingAskRule(ctx: PermissionCheckContext): boolean {
     ctx = this.normalizePermissionContext(ctx);
-    const {
-      toolName,
-      toolAliases,
-      command,
-      cwd,
-      filePath,
-      domain,
-      specifier,
-      toolParams,
-    } = ctx;
+    const { toolName, command, cwd } = ctx;
 
     const pathCtx: PathMatchContext | undefined =
       this.config.getProjectRoot && this.config.getCwd
@@ -1188,13 +1860,28 @@ export class PermissionManager {
         : undefined;
 
     const askRules = [...this.sessionRules.ask, ...this.persistentRules.ask];
+    const isShellTool = SHELL_TOOL_NAMES.has(toolName) && command !== undefined;
+    const cwdForOps = pathCtx?.cwd ?? process.cwd();
+    const cwdForPartition =
+      pathCtx?.cwd ?? cwd ?? this.config.getCwd?.() ?? process.cwd();
+    const heredocEntry = isShellTool
+      ? this.getHeredocPartitionEntry(
+          command,
+          toolName,
+          cwdForPartition,
+          cwdForOps,
+        )
+      : undefined;
+    const partition = heredocEntry?.partition ?? null;
 
     // ── Cross-command virtual-op pass (shell tools only) ─────────────────
     // See `hasRelevantRules` for the rationale; same cd-tracking and
     // wrapper-unwrapping requirement applies to ask rules.
-    if (SHELL_TOOL_NAMES.has(toolName) && command !== undefined) {
-      const cwdForOps = pathCtx?.cwd ?? process.cwd();
-      const ops = extractShellOperationsAcrossCommand(command, cwdForOps);
+    if (isShellTool && this.hasVirtualOpRules('ask')) {
+      const ops =
+        partition && heredocEntry
+          ? this.getOuterVirtualOps(heredocEntry, cwdForOps)
+          : extractShellOperationsAcrossCommand(command, cwdForOps);
       if (
         ops.some((op) => {
           if (
@@ -1205,31 +1892,92 @@ export class PermissionManager {
             return true;
           }
 
-          const opMatchArgs = [
-            op.virtualTool,
-            undefined,
-            op.filePath,
-            op.domain,
+          const matches = this.createRuleMatcher(
+            {
+              toolName: op.virtualTool,
+              filePath: op.filePath,
+              domain: op.domain,
+            },
             pathCtx,
-            undefined,
-          ] as const;
-          return askRules.some((rule) =>
-            matchesRule(
-              rule,
-              ...opMatchArgs,
-              undefined,
-              undefined,
-              'canonical',
-            ),
           );
+          return askRules.some((rule) => matches(rule, true));
         })
       ) {
         return true;
       }
     }
 
-    if (SHELL_TOOL_NAMES.has(ctx.toolName) && command !== undefined) {
-      const subCommands = splitCompoundCommand(command);
+    if (partition && heredocEntry) {
+      if (
+        partition.outerCommands.some((outerCmd) =>
+          this.hasMatchingAskRule({ ...ctx, command: outerCmd }),
+        )
+      ) {
+        return true;
+      }
+      if (this.hasDirectRestrictiveRulesForTool(toolName, 'ask')) {
+        for (const seg of this.getBodySegments(heredocEntry)) {
+          const matches = this.createRuleMatcher(
+            { ...ctx, command: seg },
+            pathCtx,
+          );
+          if (askRules.some((rule) => matches(rule, true))) {
+            return true;
+          }
+        }
+      }
+      if (this.hasVirtualOpRules('ask')) {
+        for (const op of this.getBodyVirtualOps(heredocEntry, cwdForOps)) {
+          if (
+            op.cwdUnknown &&
+            op.pathMayDependOnCwd &&
+            this.hasAskRuleForTool(op.virtualTool)
+          ) {
+            return true;
+          }
+          const matches = this.createRuleMatcher(
+            {
+              toolName: op.virtualTool,
+              cwd: pathCtx?.cwd,
+              filePath: op.filePath,
+              domain: op.domain,
+            },
+            pathCtx,
+          );
+          if (askRules.some((rule) => matches(rule, true))) {
+            return true;
+          }
+        }
+      }
+      // Mirror evaluate()'s two non-ask-rule `ask` sources so the confirmation
+      // dialog hides "Always allow" when no command-scoped grant could ever
+      // lift the prompt:
+      // (1) body split truncation fail-safe under any restrictive (deny/ask) rule;
+      // (2) the prefix-allow floor when a scoped allow matched an outer segment
+      //     without a tool-wide allow rule.
+      if (
+        this.hasDirectRestrictiveRulesForTool(toolName, 'restrictive') ||
+        this.hasVirtualOpRules('restrictive')
+      ) {
+        this.getBodySegments(heredocEntry);
+        if (heredocEntry.bodySplitTruncated) {
+          return true;
+        }
+      }
+      if (
+        !this.hasMatchingToolWideAllowRule(toolName, ctx.mcpIdentity) &&
+        partition.outerCommands.some(
+          (outerCmd) =>
+            this.evaluateSingle({ ...ctx, command: outerCmd }) === 'allow',
+        )
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    if (isShellTool) {
+      const subCommands = splitCommandForRules(command, toolName);
       if (subCommands.length > 1) {
         return subCommands.some((subCmd) =>
           this.hasMatchingAskRule({ ...ctx, command: subCmd }),
@@ -1237,20 +1985,68 @@ export class PermissionManager {
       }
     }
 
-    const matchArgs = [
-      toolName,
-      command,
-      filePath,
-      domain,
-      pathCtx,
-      specifier,
-      toolParams,
-      toolAliases,
-    ] as const;
+    const matches = this.createRuleMatcher(ctx, pathCtx);
+    return askRules.some((rule) => matches(rule, true));
+  }
 
-    return askRules.some((rule) =>
-      matchesRule(rule, ...matchArgs, 'canonical'),
-    );
+  /**
+   * Returns true when the invocation is matched by an explicit `allow` rule
+   * (rather than falling through to a tool's default read-only permission).
+   * In an allowed compound command, an unmatched segment must be read-only.
+   *
+   * Partitioned data-sink heredocs conservatively require a tool-wide allow
+   * rule (`hasMatchingToolWideAllowRule`), matching `evaluate()`'s prefix-allow
+   * floor so partial outer-segment allow rules do not skip AUTO review.
+   */
+  async hasMatchingAllowRule(ctx: PermissionCheckContext): Promise<boolean> {
+    ctx = this.normalizePermissionContext(ctx);
+    const { toolName, command, cwd } = ctx;
+    const isShellTool = SHELL_TOOL_NAMES.has(toolName) && command !== undefined;
+
+    if (isShellTool) {
+      const pathCtx: PathMatchContext | undefined =
+        this.config.getProjectRoot && this.config.getCwd
+          ? {
+              projectRoot: this.config.getProjectRoot(),
+              cwd: cwd ?? this.config.getCwd(),
+            }
+          : undefined;
+      const cwdForOps = pathCtx?.cwd ?? process.cwd();
+      const cwdForPartition =
+        pathCtx?.cwd ?? cwd ?? this.config.getCwd?.() ?? process.cwd();
+      const heredocEntry = this.getHeredocPartitionEntry(
+        command,
+        toolName,
+        cwdForPartition,
+        cwdForOps,
+      );
+      if (heredocEntry.partition) {
+        return this.hasMatchingToolWideAllowRule(toolName, ctx.mcpIdentity);
+      }
+
+      const subCommands = splitCommandForRules(command, toolName);
+      if (subCommands.length > 1) {
+        const decisions = subCommands.map((subCmd) =>
+          this.evaluateSingle({ ...ctx, command: subCmd }),
+        );
+        if (!decisions.includes('allow')) return false;
+        for (const [index, decision] of decisions.entries()) {
+          if (decision === 'allow') continue;
+          if (
+            decision !== 'default' ||
+            (await classifyShellCommandSafetyInDirectory(
+              subCommands[index]!,
+              cwdForPartition,
+            )) !== 'read-only'
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+
+    return this.evaluateSingle(ctx) === 'allow';
   }
 
   private hasAskRuleForTool(toolName: string): boolean {
@@ -1265,38 +2061,43 @@ export class PermissionManager {
   // ---------------------------------------------------------------------------
 
   /**
+   * The session allow rules in force right now: every rule the user granted,
+   * plus the repository-granted (`trustGated`) ones only while the folder is
+   * trusted. Trust is re-read on every call — `Config.isExplicitlyTrustedFolder()` is
+   * live under an IDE connection — so a revocation mid-session suspends a
+   * project skill's grants at the next decision, and a later grant of trust
+   * restores them, the second side of the gate `applySideEffects` enforces
+   * on the way in.
+   */
+  private activeSessionAllowRules(): PermissionRule[] {
+    const trusted = this.config.isExplicitlyTrustedFolder?.() ?? false;
+    return trusted
+      ? this.sessionRules.allow
+      : this.sessionRules.allow.filter((rule) => !rule.trustGated);
+  }
+
+  /**
    * Add a session-level allow rule (in-memory, cleared when the session ends).
    * Used when the user clicks "Always allow for this session".
    *
-   * Under an active `permissions.allow` registry allowlist the grant
-   * auto-approves matching calls and extends allowlist MEMBERSHIP, but it
-   * cannot promote a permission-deferred tool into the eager model request
-   * — registry composition is restart-scoped. The first such grant logs a
-   * caveat pointing at the restart path (#9827, #10075).
+   * Purely an auto-approval grant: allow rules never affect registration, so
+   * this can neither reveal nor hide a tool (#10075).
    *
    * @param raw - The raw rule string, e.g. "Bash(git status)".
+   * @param options - `trustGated`: the grant came from repository-controlled
+   *   configuration (a project skill's `allowedTools`) and applies only
+   *   while the folder is trusted — see `PermissionRule.trustGated`.
    */
-  addSessionAllowRule(raw: string): void {
+  addSessionAllowRule(raw: string, options?: { trustGated?: boolean }): void {
     if (raw && raw.trim()) {
       const rule = parseRule(raw);
+      if (options?.trustGated) rule.trustGated = true;
       if (rule.invalid) {
         debugLogger.warn(
           `Ignoring malformed allow rule (unbalanced parentheses): ${rule.raw}`,
         );
+        warnDroppedPermissionRule(rule.raw, 'allow');
         return;
-      }
-      if (
-        this.permissionsAllowListActive &&
-        !this.sessionGrantAllowlistCaveatLogged
-      ) {
-        this.sessionGrantAllowlistCaveatLogged = true;
-        debugLogger.warn(
-          'Session allow rule granted while the permissions.allow registry allowlist is active: ' +
-            'the grant auto-approves matching calls and extends allowlist membership, but it cannot ' +
-            'promote a deferred tool into the eager model request — a tool the startup allowlist left ' +
-            'uncovered stays deferred (loadable via ToolSearch, schema not sent eagerly) until the ' +
-            'rule is added to settings permissions.allow and the session restarts (#9827, #10075).',
-        );
       }
       // AUTO mode invariant: while dangerous allow rules are stripped,
       // any newly added allow rule that is itself dangerous must be
@@ -1324,7 +2125,15 @@ export class PermissionManager {
       // dangerous-stash branch above. Reload cycles (e.g. /unskill +
       // re-invoke) re-run applySkillAllowedTools; without this guard the
       // skill's allowedTools list would accumulate on every cycle.
-      if (this.sessionRules.allow.some((r) => r.raw === rule.raw)) {
+      // The kept entry's trust gating takes the WIDER of the two grants: a
+      // user grant of the same raw outranks a repo grant, so an ungated
+      // arrival clears the flag on the kept entry — otherwise the user's
+      // grant would inherit the repo grant's suspension when folder trust
+      // is revoked. A gated re-arrival (a skill reload) stays an
+      // idempotent skip and never re-gates a rule the user holds.
+      const existing = this.sessionRules.allow.find((r) => r.raw === rule.raw);
+      if (existing) {
+        if (!options?.trustGated) existing.trustGated = false;
         return;
       }
       this.sessionRules.allow.push(rule);
@@ -1341,6 +2150,7 @@ export class PermissionManager {
         debugLogger.warn(
           `Ignoring malformed deny rule (unbalanced parentheses): ${rule.raw}`,
         );
+        warnDroppedPermissionRule(rule.raw, 'deny');
         return;
       }
       this.sessionRules.deny.push(rule);
@@ -1357,6 +2167,7 @@ export class PermissionManager {
         debugLogger.warn(
           `Ignoring malformed ask rule (unbalanced parentheses): ${rule.raw}`,
         );
+        warnDroppedPermissionRule(rule.raw, 'ask');
         return;
       }
       this.sessionRules.ask.push(rule);
@@ -1382,6 +2193,7 @@ export class PermissionManager {
       debugLogger.warn(
         `Ignoring malformed ${type} rule (unbalanced parentheses): ${rule.raw}`,
       );
+      warnDroppedPermissionRule(rule.raw, type);
       return rule;
     }
     // AUTO mode invariant: see addSessionAllowRule above. A dangerous
@@ -1487,7 +2299,7 @@ export class PermissionManager {
     addRules(this.persistentRules.deny, 'deny', 'user');
     addRules(this.sessionRules.ask, 'ask', 'session');
     addRules(this.persistentRules.ask, 'ask', 'user');
-    addRules(this.sessionRules.allow, 'allow', 'session');
+    addRules(this.activeSessionAllowRules(), 'allow', 'session');
     addRules(this.persistentRules.allow, 'allow', 'user');
 
     return result;
@@ -1511,14 +2323,16 @@ export class PermissionManager {
   /**
    * Remove any allow rules whose breadth would defeat the AUTO classifier
    * (see {@link findDangerousAllowRules}) and stash them for restore.
-   * Idempotent — calling twice while in AUTO is a no-op. Deny rules are
+   * Idempotent per owner; the root uses this manager as its owner token.
+   * Child owners keep rules stripped after the root leaves AUTO. Deny rules are
    * never stripped; users intend deny rules as hard blocks regardless of
    * mode.
    */
-  stripDangerousRulesForAutoMode(): {
+  stripDangerousRulesForAutoMode(owner: object = this): {
     persistent: PermissionRule[];
     session: PermissionRule[];
   } {
+    this.autoRuleOwners.add(owner);
     if (this.strippedAllowRules) {
       return this.strippedAllowRules;
     }
@@ -1552,10 +2366,12 @@ export class PermissionManager {
 
   /**
    * Reverse of {@link stripDangerousRulesForAutoMode}: re-attach previously
-   * stripped allow rules to their original scope. Idempotent when not
-   * currently in AUTO.
+   * stripped allow rules to their original scope once the last owner releases.
+   * Releasing the same owner twice is harmless.
    */
-  restoreDangerousRules(): void {
+  restoreDangerousRules(owner: object = this): void {
+    this.autoRuleOwners.delete(owner);
+    if (this.autoRuleOwners.size > 0) return;
     if (!this.strippedAllowRules) return;
     if (this.strippedAllowRules.persistent.length > 0) {
       this.persistentRules.allow = [
@@ -1573,9 +2389,22 @@ export class PermissionManager {
   }
 
   /**
+   * Drop every session allow rule, including any stashed by AUTO mode.
+   * Called when the process swaps sessions: `PermissionManager` outlives the
+   * swap, so a skill's `allowedTools` granted for one session would otherwise
+   * keep auto-approving in the next.
+   */
+  clearSessionAllowRules(): void {
+    this.sessionRules.allow = [];
+    if (this.strippedAllowRules) {
+      this.strippedAllowRules.session = [];
+    }
+  }
+
+  /**
    * Return a snapshot of currently-stashed dangerous allow rules.
    * Used by the UI to surface a "the following rules are disabled in AUTO
-   * mode" notice. Returns `undefined` when not currently in AUTO.
+   * mode" notice. Returns `undefined` when no AUTO owner holds the stash.
    */
   getStrippedDangerousRules():
     | {

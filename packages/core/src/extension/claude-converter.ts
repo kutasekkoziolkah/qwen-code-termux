@@ -31,6 +31,7 @@ import {
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { normalizeContent, stripAnsiAndControl } from '../utils/textUtils.js';
 import { substituteHookVariables } from './variables.js';
+import { parseAgentExecutionBackend } from '../subagents/execution-backend.js';
 
 const debugLogger = createDebugLogger('CLAUDE_CONVERTER');
 
@@ -52,11 +53,13 @@ export interface ClaudePluginConfig {
   repository?: string;
   license?: string;
   keywords?: string[];
+  dependencies?: unknown;
   commands?: string | string[];
   agents?: string | string[];
   skills?: string | string[];
   hooks?: string | { [K in HookEventName]?: HookDefinition[] };
   mcpServers?: string | Record<string, MCPServerConfig>;
+  workflows?: string | string[];
   outputStyles?: string | string[];
   lspServers?: string | Record<string, unknown>;
 }
@@ -276,6 +279,8 @@ async function convertAgentFiles(agentsDir: string): Promise<void> {
       }
 
       const [, frontmatterYaml, body] = match;
+      // Reject before rewriting so the extension loader can retain a named refusal.
+      const executionBackend = parseAgentExecutionBackend(frontmatterYaml);
       const frontmatter = parseYaml(frontmatterYaml) as Record<string, unknown>;
 
       // Build Claude agent config from frontmatter
@@ -298,6 +303,9 @@ async function convertAgentFiles(agentsDir: string): Promise<void> {
 
       // Convert to Qwen format
       const qwenAgent = convertClaudeAgentConfig(claudeAgent);
+      if (executionBackend !== undefined) {
+        qwenAgent['executionBackend'] = executionBackend;
+      }
 
       // Build new frontmatter (excluding systemPrompt as it goes in body).
       const newFrontmatter: Record<string, unknown> = {};
@@ -457,6 +465,7 @@ export async function convertClaudePluginPackage(
   config: ExtensionConfig;
   convertedDir: string;
   externalContent: boolean;
+  contentSourceDir: string;
 }> {
   signal?.throwIfAborted();
   // Step 1: Load marketplace.json
@@ -495,7 +504,6 @@ export async function convertClaudePluginPackage(
     extensionDir,
     `plugin${createHash('sha256').update(`${extensionDir}/${pluginName}`).digest('hex')}`,
   );
-  await fs.promises.mkdir(pluginDir, { recursive: true });
 
   const { pluginSource, externalContent } = await resolvePluginSource(
     marketplacePlugin,
@@ -552,7 +560,7 @@ export async function convertClaudePluginPackage(
     pluginSource,
     mergedConfig,
   );
-  return { ...converted, externalContent };
+  return { ...converted, externalContent, contentSourceDir: pluginSource };
 }
 
 /**
@@ -603,6 +611,8 @@ export async function buildQwenExtensionFromPlugin(
   pluginSource: string,
   mergedConfig: ClaudePluginConfig,
 ): Promise<{ config: ExtensionConfig; convertedDir: string }> {
+  // Mod discovery needs the effective paths before classic config is resolved.
+  const claudeManifest = JSON.stringify(mergedConfig, null, 2);
   // Resolve MCP servers from a JSON file path if needed.
   if (mergedConfig.mcpServers && typeof mergedConfig.mcpServers === 'string') {
     const mcpServersPath = resolvePluginRelativeFile(
@@ -629,6 +639,14 @@ export async function buildQwenExtensionFromPlugin(
 
   try {
     await copyDirectory(pluginSource, tmpDir);
+
+    const manifestDir = path.join(tmpDir, '.claude-plugin');
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(manifestDir, 'plugin.json'),
+      claudeManifest,
+      'utf-8',
+    );
 
     // A standalone plugin's source is a full git clone; drop VCS metadata so
     // it isn't shipped into the installed extension.
@@ -661,6 +679,18 @@ export async function buildQwenExtensionFromPlugin(
         fs.rmSync(folderPath, { recursive: true, force: true });
       }
     }
+
+    // Declared workflows keep their relative paths, so same-named files in
+    // different directories do not overwrite each other, and the converted
+    // manifest lists the exact files. Undeclared, the copied workflows/ stays.
+    const workflowPaths =
+      mergedConfig.workflows == null
+        ? undefined
+        : collectWorkflowResources(
+            mergedConfig.workflows,
+            pluginSource,
+            tmpDir,
+          );
 
     // Handle hooks from a file path if needed.
     if (mergedConfig.hooks && typeof mergedConfig.hooks === 'string') {
@@ -698,6 +728,9 @@ export async function buildQwenExtensionFromPlugin(
     await convertAgentFiles(agentsDestDir);
 
     const qwenConfig = convertClaudeToQwenConfig(mergedConfig);
+    if (workflowPaths !== undefined) {
+      qwenConfig.workflows = workflowPaths;
+    }
 
     const qwenConfigPath = path.join(tmpDir, 'qwen-extension.json');
     fs.writeFileSync(
@@ -803,6 +836,88 @@ export async function convertClaudePluginStandalone(
   }
 
   return buildQwenExtensionFromPlugin(extensionDir, mergedConfig);
+}
+
+/**
+ * Copies a plugin's declared workflow files into the converted extension at
+ * their relative paths and returns that file list for the manifest. Reads one
+ * directory level of `.js` files, every source confined to the plugin: a
+ * symlink is accepted only when its target resolves inside the plugin, like
+ * `collectResources`, and the copy dereferences it, so the converted extension
+ * holds a regular file the workflow loader will read. Re-copying restores a
+ * workflow file the commands/skills/agents remapping removed.
+ */
+function collectWorkflowResources(
+  resourcePaths: unknown,
+  pluginRoot: string,
+  destDir: string,
+): string[] {
+  const paths = Array.isArray(resourcePaths) ? resourcePaths : [resourcePaths];
+  const collected = new Set<string>();
+
+  const copy = (srcFile: string) => {
+    const relativePath = path
+      .relative(pluginRoot, srcFile)
+      .split(path.sep)
+      .join('/');
+    if (collected.has(relativePath)) return;
+    const destFile = path.join(destDir, relativePath);
+    fs.mkdirSync(path.dirname(destFile), { recursive: true });
+    fs.copyFileSync(srcFile, destFile);
+    collected.add(relativePath);
+  };
+
+  for (const resourcePath of paths) {
+    if (typeof resourcePath !== 'string' || resourcePath.length === 0) {
+      debugLogger.warn(
+        'Ignoring a non-string workflows entry in plugin config',
+      );
+      continue;
+    }
+    const resolvedPath = resolvePluginRelativeFile(pluginRoot, resourcePath);
+    if (!resolvedPath) continue;
+    if (!fs.existsSync(resolvedPath)) {
+      debugLogger.warn(`Workflow path not found: ${resolvedPath}`);
+      continue;
+    }
+    const stat = fs.statSync(resolvedPath);
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(resolvedPath).sort()) {
+        if (!name.endsWith('.js')) continue;
+        const srcFile = path.join(resolvedPath, name);
+        if (!isRegularFileWithinPlugin(srcFile, pluginRoot)) {
+          debugLogger.debug(
+            `Skipping workflow file that is not a regular file inside the plugin: ${srcFile}`,
+          );
+          continue;
+        }
+        copy(srcFile);
+      }
+    } else if (stat.isFile() && resolvedPath.endsWith('.js')) {
+      copy(resolvedPath);
+    } else {
+      debugLogger.warn(
+        `Ignoring workflows entry that is neither a directory nor a .js file: ${resolvedPath}`,
+      );
+    }
+  }
+  return [...collected];
+}
+
+/** True when `filePath` resolves, through any symlink, to a regular file inside the plugin. */
+function isRegularFileWithinPlugin(
+  filePath: string,
+  pluginRoot: string,
+): boolean {
+  try {
+    // The shared containment primitive, so this rule cannot drift from the
+    // other symlink guards; `isFile()` excludes the plugin root itself.
+    return (
+      fs.statSync(filePath).isFile() && realPathWithin(filePath, pluginRoot)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -955,9 +1070,14 @@ export function mergeClaudeConfigs(
     merged.repository = marketplacePlugin.repository;
   if (marketplacePlugin.license) merged.license = marketplacePlugin.license;
   if (marketplacePlugin.keywords) merged.keywords = marketplacePlugin.keywords;
+  if (marketplacePlugin.dependencies !== undefined)
+    merged.dependencies = marketplacePlugin.dependencies;
   if (marketplacePlugin.commands) merged.commands = marketplacePlugin.commands;
   if (marketplacePlugin.agents) merged.agents = marketplacePlugin.agents;
   if (marketplacePlugin.skills) merged.skills = marketplacePlugin.skills;
+  // `null` reads as undeclared, as it does in the workflow loader.
+  if (marketplacePlugin.workflows != null)
+    merged.workflows = marketplacePlugin.workflows;
   if (marketplacePlugin.hooks) merged.hooks = marketplacePlugin.hooks;
   if (marketplacePlugin.mcpServers)
     merged.mcpServers = marketplacePlugin.mcpServers;
@@ -1045,6 +1165,7 @@ async function resolvePluginSource(
       lowerSource.startsWith('http://') ||
       lowerSource.startsWith('https://')
     ) {
+      await fs.promises.mkdir(pluginDir, { recursive: true });
       // Download from URL
       const installMetadata: ExtensionInstallMetadata = {
         source,
@@ -1090,19 +1211,15 @@ async function resolvePluginSource(
       );
     }
 
-    // If source path equals marketplace dir (source is '.' or ''),
-    // return marketplaceDir directly to avoid copying to subdirectory of self
-    if (path.resolve(sourcePath) === path.resolve(marketplaceDir)) {
-      return { pluginSource: marketplaceDir, externalContent: false };
-    }
-
-    // Copy to plugin directory
-    await fs.promises.cp(sourcePath, pluginDir, { recursive: true });
-    return { pluginSource: pluginDir, externalContent: false };
+    // Return the confined sub-plugin directory directly without creating a
+    // sibling copy inside marketplaceDir: buildQwenExtensionFromPlugin copies
+    // pluginSource into its own temp dir and never mutates it.
+    return { pluginSource: resolvedSource, externalContent: false };
   }
 
   // Handle object source (github or url)
   if (source.source === 'github') {
+    await fs.promises.mkdir(pluginDir, { recursive: true });
     const installMetadata: ExtensionInstallMetadata = {
       source: `https://github.com/${source.repo}`,
       type: 'git',
@@ -1118,6 +1235,7 @@ async function resolvePluginSource(
   }
 
   if (source.source === 'url') {
+    await fs.promises.mkdir(pluginDir, { recursive: true });
     const installMetadata: ExtensionInstallMetadata = {
       source: source.url,
       type: 'git',
@@ -1133,6 +1251,7 @@ async function resolvePluginSource(
   }
 
   if (source.source === 'git-subdir') {
+    await fs.promises.mkdir(pluginDir, { recursive: true });
     // The plugin lives in a subdirectory of a git repository. Clone the repo
     // (pinned to the provided ref/sha when present) and return the subdir.
     const installMetadata: ExtensionInstallMetadata = {

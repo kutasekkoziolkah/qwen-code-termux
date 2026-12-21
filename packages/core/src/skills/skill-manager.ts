@@ -8,7 +8,11 @@ import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { watch as watchFs, type FSWatcher } from 'chokidar';
+import { watch as watchFs } from 'chokidar';
+import {
+  acquireSharedSkillWatcher,
+  type SharedSkillWatcherLease,
+} from './shared-skill-watcher.js';
 import { resolveBundleDir } from '../utils/bundlePaths.js';
 import { parse as parseYaml } from '../utils/yaml-parser.js';
 import type {
@@ -25,18 +29,26 @@ import {
   parseModelField,
   parsePathsField,
   parseUserInvocableField,
+  qualifySkillName,
   validateSkillName,
 } from './types.js';
 import type { Config } from '../config/config.js';
 import { parsePriorityField, validateConfig } from './skill-load.js';
 import { validateSymlinkTarget } from './symlinkScope.js';
 import {
+  getTurnSkillActivation,
+  getTurnSkillSnapshot,
+} from './turn-skill-snapshot.js';
+import {
   SkillActivationRegistry,
   splitConditionalSkills,
 } from './skill-activation.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { isNodeError } from '../utils/errors.js';
 import { normalizeContent } from '../utils/textUtils.js';
 import { expandHomeDir } from '../utils/paths.js';
+import { sessionIdContext } from '../utils/sessionIdContext.js';
+import { discoverWorkspaceSkills } from './workspace-discovery-cache.js';
 import {
   QWEN_DIR,
   SKILL_PROVIDER_CONFIG_DIRS,
@@ -45,10 +57,20 @@ import {
 import {
   HookEventName,
   HookType,
+  isNonBlankHookCommand,
   type HookDefinition,
   type CommandHookConfig,
   type HttpHookConfig,
+  type HookOnFailure,
 } from '../hooks/types.js';
+import { hasInvalidCommandHookArgs } from '../hooks/hookRegistry.js';
+import {
+  autofixPrWatchGate,
+  hasConfirmedWatch,
+  hasRecordedWatchTask,
+  isBundledAutofixPr,
+  watchStateConfirmsTask,
+} from '../tools/autofix-pr-grants.js';
 
 const debugLogger = createDebugLogger('SKILL_MANAGER');
 const SKILLS_CONFIG_DIR = 'skills';
@@ -79,7 +101,9 @@ export class SkillManager {
   // so future async listeners get checked instead of relying on the
   // `Promise.resolve().then(listener)` runtime adapter to swallow the
   // mismatch silently.
-  private readonly changeListeners: Set<() => void | Promise<void>> = new Set();
+  private readonly changeListeners: Set<
+    (options?: { throwOnError?: boolean }) => void | Promise<void>
+  > = new Set();
   // One-shot signal: when true, the *next* `notifyChangeListeners()` run
   // will tell `slashCommandProcessor`'s reload-listener (and any other
   // opt-in consumer) that an external reload is about to be redundant —
@@ -89,8 +113,11 @@ export class SkillManager {
   // `slashCommandProcessor.ts:416`.
   private slashReloadSuppressed = false;
   private parseErrors: Map<string, SkillError> = new Map();
-  private readonly watchers: Map<string, FSWatcher> = new Map();
+  private discoveryHasErrors = false;
+  private discoveryHasReadErrors = false;
+  private readonly watchers: Map<string, SharedSkillWatcherLease> = new Map();
   private watchStarted = false;
+  private watchGeneration = 0;
   private refreshTimer: NodeJS.Timeout | null = null;
   private readonly bundledSkillsDir: string;
   private activationRegistry: SkillActivationRegistry | null = null;
@@ -115,7 +142,9 @@ export class SkillManager {
    * updated state before continuing.
    * @returns A function to remove the listener.
    */
-  addChangeListener(listener: () => void | Promise<void>): () => void {
+  addChangeListener(
+    listener: (options?: { throwOnError?: boolean }) => void | Promise<void>,
+  ): () => void {
     this.changeListeners.add(listener);
     return () => {
       this.changeListeners.delete(listener);
@@ -187,7 +216,9 @@ export class SkillManager {
    * `allSettled` (not `Promise.all`) so a single listener throwing
    * still lets the others finish.
    */
-  private async notifyChangeListeners(): Promise<void> {
+  private async notifyChangeListeners(options?: {
+    throwOnError?: boolean;
+  }): Promise<void> {
     // Cap each listener at 30s. Without this, a hung listener (e.g.
     // `SkillTool.refreshSkills` blocked on a slow skill reload) would
     // permanently stall
@@ -224,16 +255,25 @@ export class SkillManager {
     };
     const results = await Promise.allSettled(
       Array.from(this.changeListeners).map((listener) =>
-        withTimeout(Promise.resolve().then(listener)),
+        withTimeout(
+          Promise.resolve().then(() =>
+            options ? listener(options) : listener(),
+          ),
+        ),
       ),
     );
+    const errors: unknown[] = [];
     for (const result of results) {
       if (result.status === 'rejected') {
+        errors.push(result.reason);
         debugLogger.warn(
           'Skill change listener threw an error:',
           result.reason,
         );
       }
+    }
+    if (options?.throwOnError && errors.length > 0) {
+      throw new AggregateError(errors, 'Skill change listeners failed.');
     }
   }
 
@@ -261,7 +301,9 @@ export class SkillManager {
     // Initialize cache if it doesn't exist or we're forcing a refresh
     if (!shouldUseCache) {
       debugLogger.debug('Cache miss or force refresh, reloading skills');
-      await this.refreshCache();
+      await this.refreshCache({
+        reuseDiscovery: !options.force && !this.skillsCache,
+      });
     } else {
       debugLogger.debug('Using cached skills');
     }
@@ -283,6 +325,16 @@ export class SkillManager {
     return this.collectCachedSkills(level);
   }
 
+  /** Whether missing entries in the current cache might be discovery failures. */
+  hasDiscoveryErrors(): boolean {
+    return this.discoveryHasErrors;
+  }
+
+  /** Whether discovery could not read every enabled source. */
+  hasDiscoveryReadErrors(): boolean {
+    return this.discoveryHasReadErrors;
+  }
+
   private collectCachedSkills(level?: SkillLevel): SkillConfig[] {
     const skills: SkillConfig[] = [];
     const seenNames = new Set<string>();
@@ -298,6 +350,12 @@ export class SkillManager {
       );
 
       for (const skill of levelSkills) {
+        if (
+          level === 'bundled' &&
+          skill.name === 'generated-ui' &&
+          !this.config.isSkillEnabled(skill)
+        )
+          continue;
         // Skip if we've already seen this name (precedence: project > user > extension > bundled)
         if (seenNames.has(skill.name)) {
           debugLogger.debug(
@@ -395,6 +453,14 @@ export class SkillManager {
     debugLogger.debug(
       `Loading skill for runtime: ${name}${level ? ` at level: ${level}` : ''}`,
     );
+    const snapshot = getTurnSkillSnapshot();
+    if (snapshot) {
+      const pinned = snapshot.skills.find((skill) => skill.name === name);
+      if (pinned) return !level || pinned.level === level ? pinned : null;
+      return !level || level === 'bundled'
+        ? this.loadSkill(name, 'bundled')
+        : null;
+    }
     const skill = await this.loadSkill(name, level);
     if (!skill) {
       debugLogger.debug(`Skill not found for runtime: ${name}`);
@@ -420,10 +486,26 @@ export class SkillManager {
   /**
    * Refreshes the skills cache by loading all skills from disk.
    */
-  async refreshCache(): Promise<void> {
+  async refreshCache(options?: {
+    throwOnError?: boolean;
+    reuseDiscovery?: boolean;
+  }): Promise<void> {
     debugLogger.info('Refreshing skills cache...');
     const skillsCache = new Map<SkillLevel, SkillConfig[]>();
     this.parseErrors.clear();
+    let discoveryHasErrors = false;
+    let discoveryHasReadErrors = false;
+    const onDiscoveryError = (error?: unknown) => {
+      discoveryHasErrors = true;
+      if (
+        !(
+          error instanceof SkillError &&
+          error.code === SkillErrorCode.PARSE_ERROR
+        )
+      ) {
+        discoveryHasReadErrors = true;
+      }
+    };
 
     // Safe mode: only load bundled (system) skills
     const levels: SkillLevel[] = this.config.isSafeMode()
@@ -437,13 +519,18 @@ export class SkillManager {
     // bubble up to the level boundary.
     const settled = await Promise.allSettled(
       levels.map(async (level) => {
-        const levelSkills = await this.listSkillsAtLevel(level);
+        const levelSkills = await this.listSkillsAtLevel(
+          level,
+          onDiscoveryError,
+          options?.reuseDiscovery,
+        );
         debugLogger.debug(`Loaded ${levelSkills.length} ${level} level skills`);
         return [level, levelSkills] as const;
       }),
     );
 
     let totalSkills = 0;
+    const errors: unknown[] = [];
     for (let i = 0; i < settled.length; i++) {
       const result = settled[i];
       if (result.status === 'fulfilled') {
@@ -451,6 +538,8 @@ export class SkillManager {
         skillsCache.set(level, levelSkills);
         totalSkills += levelSkills.length;
       } else {
+        errors.push(result.reason);
+        onDiscoveryError();
         debugLogger.warn(
           `Failed to load ${levels[i]} level skills:`,
           result.reason,
@@ -458,6 +547,9 @@ export class SkillManager {
       }
     }
 
+    // Publish completeness with the cache produced by this scan.
+    this.discoveryHasErrors = discoveryHasErrors;
+    this.discoveryHasReadErrors = discoveryHasReadErrors;
     this.skillsCache = skillsCache;
 
     // Rebuild the activation registry so that newly added/removed `paths:`
@@ -510,18 +602,69 @@ export class SkillManager {
       `Skills cache refreshed: ${totalSkills} total skills loaded ` +
         `(${conditional.length} conditional)`,
     );
-    await this.notifyChangeListeners();
+    try {
+      await this.notifyChangeListeners(options);
+    } catch (error) {
+      errors.push(error);
+    }
+    if (options?.throwOnError && errors.length > 0) {
+      throw new AggregateError(errors, 'Skill cache refresh failed.');
+    }
   }
 
   /**
    * Whether the given skill is currently eligible to appear in the SkillTool
    * listing. Unconditional skills are always eligible; conditional skills
    * become eligible only after a tool invocation touches a file matching
-   * their `paths:` globs.
+   * their `paths:` globs. The bundled `/autofix-pr` skill is eligible only
+   * while this session holds a watch.
    */
-  isSkillActive(skill: SkillConfig): boolean {
+  isSkillActive(skill: SkillConfig, liveOnly?: boolean): boolean {
+    if (isBundledAutofixPr(skill)) {
+      return this.hasAutofixPrWatch();
+    }
     if (!skill.paths || skill.paths.length === 0) return true;
-    return this.activationRegistry?.isActivated(skill.name) ?? false;
+    const registry =
+      (!liveOnly &&
+        getTurnSkillActivation(this.config.getProjectRoot(), this)) ||
+      this.activationRegistry;
+    return registry?.isActivated(skill.name) ?? false;
+  }
+
+  /**
+   * Whether this session holds an `/autofix-pr` watch: one its own `prepare`
+   * confirmed from this directory, or a scheduled task whose probe names this
+   * session AND matches a record the helper wrote. The task outlives a
+   * restart, so a rehydrated round still finds the skill; the confirmed watch
+   * covers a start before its task exists, and one rooted outside this
+   * session's directory (a terminal session in a linked worktree watches from
+   * the clone's main worktree).
+   *
+   * The probe's shape is not authorization on its own: `cron_create` takes the
+   * gate from the model, so a watch-free session could otherwise hand-write a
+   * probe naming itself and have the skill — with its `allowedTools` — offered
+   * without asking. The task id must therefore come from `schedule`'s own
+   * record, or from the state file `prepare`/`schedule` leave behind, which is
+   * what survives a restart. That file is the weaker of the two — the
+   * workspace can write it — so it re-offers the skill across a restart and
+   * grants nothing else.
+   */
+  private hasAutofixPrWatch(): boolean {
+    const sessionId = this.config.getSessionId();
+    const targetDir = this.config.getTargetDir();
+    if (hasConfirmedWatch(sessionId, targetDir)) return true;
+    if (!this.config.isCronEnabled()) return false;
+    return this.config
+      .getCronScheduler()
+      .list()
+      .some((job) => {
+        const probe = autofixPrWatchGate(job.gate);
+        if (!probe || probe.session !== sessionId) return false;
+        return (
+          hasRecordedWatchTask(sessionId, probe.pr, probe.task) ||
+          watchStateConfirmsTask(targetDir, probe.pr, sessionId, probe.task)
+        );
+      });
   }
 
   /**
@@ -553,7 +696,11 @@ export class SkillManager {
   async matchAndActivateByPaths(
     filePaths: readonly string[],
   ): Promise<string[]> {
-    const registry = this.activationRegistry;
+    const turnRegistry = getTurnSkillActivation(
+      this.config.getProjectRoot(),
+      this,
+    );
+    const registry = turnRegistry ?? this.activationRegistry;
     if (!registry || filePaths.length === 0) return [];
     const newlyAcrossPaths = new Set<string>();
     for (const filePath of filePaths) {
@@ -561,7 +708,7 @@ export class SkillManager {
         newlyAcrossPaths.add(name);
       }
     }
-    if (newlyAcrossPaths.size > 0) {
+    if (!turnRegistry && newlyAcrossPaths.size > 0) {
       await this.notifyChangeListeners();
     }
     return Array.from(newlyAcrossPaths);
@@ -591,8 +738,12 @@ export class SkillManager {
 
     debugLogger.info('Starting skill directory watchers...');
     this.watchStarted = true;
+    const generation = ++this.watchGeneration;
     await this.ensureUserSkillsDir();
-    await this.refreshCache();
+    await this.refreshCache({ reuseDiscovery: !this.skillsCache });
+    if (!this.watchStarted || this.watchGeneration !== generation) {
+      return;
+    }
     this.updateWatchersFromCache();
     debugLogger.info('Skill directory watchers started');
   }
@@ -602,13 +753,12 @@ export class SkillManager {
    */
   stopWatching(): void {
     debugLogger.info('Stopping skill directory watchers...');
-    for (const watcher of this.watchers.values()) {
-      void watcher.close().catch((error) => {
-        debugLogger.warn('Failed to close skills watcher:', error);
-      });
+    this.watchStarted = false;
+    this.watchGeneration += 1;
+    for (const lease of this.watchers.values()) {
+      lease.release();
     }
     this.watchers.clear();
-    this.watchStarted = false;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
@@ -871,12 +1021,35 @@ export class SkillManager {
       const hookType = hook['type'] as string;
 
       if (hookType === 'command') {
+        if (hasInvalidCommandHookArgs(hook)) {
+          debugLogger.warn(
+            'Command hook "args" must be a list of strings, skipping',
+          );
+          continue;
+        }
+        const command = hook['command'];
+        if (hook['args'] !== undefined && !isNonBlankHookCommand(command)) {
+          debugLogger.warn(
+            'Exec-form hook requires a non-empty string "command", skipping',
+          );
+          continue;
+        }
         const commandHook: CommandHookConfig = {
           type: HookType.Command,
-          command: hook['command'] as string,
+          command: command as string,
+          ...(hook['args'] !== undefined && { args: hook['args'] as string[] }),
           timeout: hook['timeout'] as number | undefined,
           statusMessage: hook['statusMessage'] as string | undefined,
+          enabled:
+            typeof hook['enabled'] === 'boolean' ? hook['enabled'] : undefined,
           shell: hook['shell'] as 'bash' | 'powershell' | undefined,
+          // Skill hooks don't copy the async flag into the runtime config.
+          onFailure:
+            hook['async'] === true && hook['onFailure'] === 'block'
+              ? undefined
+              : (hook['onFailure'] as HookOnFailure | undefined),
+          if: hook['if'] as string | undefined,
+          ...(hook['once'] === true && { once: true }),
         };
         hooks.push(commandHook);
       } else if (hookType === 'http') {
@@ -887,6 +1060,11 @@ export class SkillManager {
           allowedEnvVars: hook['allowedEnvVars'] as string[] | undefined,
           timeout: hook['timeout'] as number | undefined,
           statusMessage: hook['statusMessage'] as string | undefined,
+          enabled:
+            typeof hook['enabled'] === 'boolean' ? hook['enabled'] : undefined,
+          onFailure: hook['onFailure'] as HookOnFailure | undefined,
+          if: hook['if'] as string | undefined,
+          ...(hook['once'] === true && { once: true }),
         };
         hooks.push(httpHook);
       } else {
@@ -959,7 +1137,11 @@ export class SkillManager {
    * @param level - Storage level to scan
    * @returns Array of skill configurations
    */
-  private async listSkillsAtLevel(level: SkillLevel): Promise<SkillConfig[]> {
+  private async listSkillsAtLevel(
+    level: SkillLevel,
+    onDiscoveryError?: (error?: unknown) => void,
+    reuseDiscovery = false,
+  ): Promise<SkillConfig[]> {
     if (this.config.getBareMode()) {
       debugLogger.debug(`Skipping ${level} level skills in bare mode`);
       return [];
@@ -987,6 +1169,7 @@ export class SkillManager {
       const extensions = this.config.getActiveExtensions();
       const skills: SkillConfig[] = [];
       for (const extension of extensions) {
+        if (extension.skillsDiscoveryHasErrors) onDiscoveryError?.();
         extension.skills?.forEach((skill) => {
           // Extension skills bypass parseSkillContent / validateConfig, so a
           // non-number `priority` would silently sort at the bottom of the
@@ -1003,7 +1186,15 @@ export class SkillManager {
           }
           skills.push({
             ...skill,
-            extensionName: extension.displayName ?? extension.name,
+            // The registry identity carries the owner, so two extensions
+            // shipping `pdf` contribute two names and a reader can tell where
+            // a skill came from. The manifest and the workspace
+            // extension-skill store keep using the authored spelling;
+            // `Config.isSkillEnabled` bridges the two.
+            name: qualifySkillName(extension.name, skill.name),
+            authoredName: skill.name,
+            extensionName: extension.name,
+            extensionDisplayName: extension.displayName,
             // Normalize so downstream consumers reading `skill.priority`
             // (e.g. the `/skills` display sort) observe the same value
             // reflected by the warning above.
@@ -1019,16 +1210,41 @@ export class SkillManager {
       return skills;
     }
 
+    const load = (dir: string) => {
+      if (
+        !onDiscoveryError ||
+        !sessionIdContext.getStore() ||
+        !path.isAbsolute(dir)
+      ) {
+        return this.loadSkillsFromDir(dir, level, onDiscoveryError);
+      }
+      const key = JSON.stringify([
+        this.config.getWorkingDir(),
+        projectRoot,
+        this.config.getSessionRuntimeBaseDir(),
+        this.config.getCustomSkillDirs(),
+        [...this.config.getDisabledSkillLevels()],
+        this.config.isSafeMode(),
+        level,
+        dir,
+      ]);
+      return discoverWorkspaceSkills(
+        key,
+        dir,
+        reuseDiscovery,
+        (observe, report) =>
+          this.loadSkillsFromDir(dir, level, report, observe),
+        onDiscoveryError,
+      );
+    };
     if (level === 'bundled') {
       const bundledDir = this.bundledSkillsDir;
-      if (!fsSync.existsSync(bundledDir)) {
-        debugLogger.warn(
-          `Bundled skills directory not found: ${bundledDir}. This may indicate an incomplete installation.`,
-        );
-        return [];
-      }
       debugLogger.debug(`Loading bundled skills from: ${bundledDir}`);
-      const skills = await this.loadSkillsFromDir(bundledDir, 'bundled');
+      const skills = await load(bundledDir);
+      const generatedUiDir = this.config.getBundledGeneratedUiSkillsDir?.();
+      if (generatedUiDir) {
+        skills.push(...(await load(generatedUiDir)));
+      }
       debugLogger.debug(`Loaded ${skills.length} bundled skills`);
       return skills;
     }
@@ -1041,7 +1257,7 @@ export class SkillManager {
     const perDirSkills = await Promise.all(
       baseDirs.map((baseDir) => {
         debugLogger.debug(`Loading ${level} level skills from: ${baseDir}`);
-        return this.loadSkillsFromDir(baseDir, level);
+        return load(baseDir);
       }),
     );
     const skills: SkillConfig[] = [];
@@ -1066,6 +1282,8 @@ export class SkillManager {
   async loadSkillsFromDir(
     baseDir: string,
     level: SkillLevel,
+    onDiscoveryError?: (error?: unknown) => void,
+    observe?: (file: string) => Promise<void>,
   ): Promise<SkillConfig[]> {
     debugLogger.debug(`Loading skills from directory: ${baseDir}`);
     try {
@@ -1079,6 +1297,24 @@ export class SkillManager {
       // any ordering assumption (`tools/skill.ts`); preserve that contract.
       const loaded = await Promise.all(
         entries.map(async (entry) => {
+          // Skip transient install artifacts (backup / staging dirs left
+          // behind by a crashed reinstall). Without this filter a stale
+          // `.backup-*` sibling with a valid SKILL.md would be loaded as a
+          // duplicate skill, and a "deleted" skill could reappear from its
+          // backup sibling.
+          // Match only the actual artifact shape
+          // (`.backup-<pid>-<timestamp>` / `.installing-<pid>-<timestamp>`,
+          // anchored at the end of the entry name) so that legitimate skill
+          // dirs whose names merely contain `.backup-` or `.installing-`
+          // (e.g. `db.backup-2024`) are not skipped.
+          if (
+            /\.backup-\d+-\d+$/.test(entry.name) ||
+            /\.installing-\d+-\d+$/.test(entry.name)
+          ) {
+            debugLogger.debug(`Skipping install artifact entry: ${entry.name}`);
+            return null;
+          }
+
           const isDirectory = entry.isDirectory();
           const isSymlink = entry.isSymbolicLink();
 
@@ -1096,6 +1332,12 @@ export class SkillManager {
           if (isSymlink) {
             const check = await validateSymlinkTarget(skillDir);
             if (!check.ok) {
+              if (
+                check.reason === 'invalid' &&
+                !(isNodeError(check.error) && check.error.code === 'ENOENT')
+              ) {
+                onDiscoveryError?.();
+              }
               if (check.reason === 'not-directory') {
                 debugLogger.warn(
                   `Skipping symlink ${entry.name} that does not point to a directory`,
@@ -1105,16 +1347,25 @@ export class SkillManager {
                   `Skipping invalid symlink ${entry.name}: ${check.error instanceof Error ? check.error.message : 'Unknown error'}`,
                 );
               }
+              // Fingerprint the link, not `<link>/SKILL.md`: the latter is
+              // ENOTDIR for a link to a file, which would suppress publication
+              // for the whole directory forever. The link's own stamp still
+              // moves when it is retargeted at a real skill directory.
+              await observe?.(skillDir);
               return null;
             }
           }
 
           const skillManifest = path.join(skillDir, SKILL_MANIFEST_FILE);
+          await observe?.(skillManifest);
 
           try {
             await fs.access(skillManifest);
             return await this.parseSkillFileInternal(skillManifest, level);
           } catch (error) {
+            if (!(isNodeError(error) && error.code === 'ENOENT')) {
+              onDiscoveryError?.(error);
+            }
             if (error instanceof SkillError) {
               debugLogger.error(
                 `Failed to parse skill at ${skillDir}: ${error.message}`,
@@ -1131,6 +1382,13 @@ export class SkillManager {
 
       return loaded.filter((s): s is SkillConfig => s !== null);
     } catch (error) {
+      if (!(isNodeError(error) && error.code === 'ENOENT')) {
+        onDiscoveryError?.();
+      } else if (level === 'bundled') {
+        debugLogger.warn(
+          `Bundled skills directory not found: ${baseDir}. This may indicate an incomplete installation.`,
+        );
+      }
       // Directory doesn't exist or can't be read
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
@@ -1157,7 +1415,15 @@ export class SkillManager {
     const levelSkills = this.skillsCache?.get(level) || [];
 
     // Find the skill with matching name
-    return levelSkills.find((skill) => skill.name === name) || null;
+    return (
+      levelSkills.find(
+        (skill) =>
+          skill.name === name &&
+          (level !== 'bundled' ||
+            name !== 'generated-ui' ||
+            this.config.isSkillEnabled(skill)),
+      ) || null
+    );
   }
 
   /**
@@ -1191,15 +1457,7 @@ export class SkillManager {
 
     for (const existingPath of this.watchers.keys()) {
       if (!watchTargets.has(existingPath)) {
-        void this.watchers
-          .get(existingPath)
-          ?.close()
-          .catch((error) => {
-            debugLogger.warn(
-              `Failed to close skills watcher for ${existingPath}:`,
-              error,
-            );
-          });
+        this.watchers.get(existingPath)?.release();
         this.watchers.delete(existingPath);
       }
     }
@@ -1209,36 +1467,43 @@ export class SkillManager {
         continue;
       }
 
-      try {
-        const watcher = watchFs(watchPath, {
-          ignoreInitial: true,
-          ignored: watcherIgnored,
-          depth: WATCHER_MAX_DEPTH,
-        })
-          .on('all', () => {
-            this.scheduleRefresh();
-          })
-          .on('error', (error) => {
-            debugLogger.warn(`Skills watcher error for ${watchPath}:`, error);
-          });
-        this.watchers.set(watchPath, watcher);
-      } catch (error) {
-        debugLogger.warn(
-          `Failed to watch skills directory at ${watchPath}:`,
-          error,
-        );
+      const lease = acquireSharedSkillWatcher(
+        watchPath,
+        () => {
+          this.scheduleRefresh();
+        },
+        (targetPath) =>
+          watchFs(targetPath, {
+            ignoreInitial: true,
+            ignored: watcherIgnored,
+            depth: WATCHER_MAX_DEPTH,
+          }),
+      );
+      if (lease) {
+        this.watchers.set(watchPath, lease);
       }
     }
   }
 
   private scheduleRefresh(): void {
+    if (!this.watchStarted) {
+      return;
+    }
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
     }
 
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
-      void this.refreshCache().then(() => this.updateWatchersFromCache());
+      if (!this.watchStarted) {
+        return;
+      }
+      const generation = this.watchGeneration;
+      void this.refreshCache().then(() => {
+        if (this.watchStarted && this.watchGeneration === generation) {
+          this.updateWatchersFromCache();
+        }
+      });
     }, 150);
   }
 

@@ -5,8 +5,14 @@
  */
 
 import {
+  isSummaryReplayEvent,
+  summarizeReplayEvent,
+} from './replay-summary.js';
+import { parseBackgroundNotificationTurn } from './bridgeTypes.js';
+import {
   EVENT_SCHEMA_VERSION,
   logEventSizingFailed,
+  mcpAppTextFallback,
   serializedBridgeEventByteLength,
   type BridgeEvent,
   type CompactionEngine,
@@ -52,6 +58,8 @@ const TRANSIENT_TYPES = new Set([
   'client_evicted',
   'replay_complete',
   'stream_error',
+  // The surviving prefix is already seeded; never nest it in later snapshots.
+  'session_rewound',
 ]);
 const LATEST_WINS_UPDATES = new Set([
   'available_commands_update',
@@ -93,6 +101,7 @@ interface LiveJournalTextSegment {
   chunks: string[];
   sourceRecordIds?: readonly string[];
   parentToolCallId?: string;
+  backgroundTurnIdentity?: string;
   promptId?: string;
   originatorClientId?: string;
   sessionId?: string;
@@ -107,6 +116,7 @@ interface LiveJournalState {
   totalBytes: number;
   totalEvents: number;
   truncatedEvents: number;
+  preservedOpeningUserCount: number;
   textSegment?: LiveJournalTextSegment;
 }
 
@@ -118,6 +128,7 @@ function createLiveJournalState(): LiveJournalState {
     totalBytes: 0,
     totalEvents: 0,
     truncatedEvents: 0,
+    preservedOpeningUserCount: 0,
   };
 }
 
@@ -148,7 +159,7 @@ function lastRecordIdIn(events: BridgeEvent[]): string | undefined {
 
 function lastSummaryRecordIdIn(events: BridgeEvent[]): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
-    if (!isSummaryLiveJournalEvent(events[i]!)) continue;
+    if (!isSummaryReplayEvent(events[i]!)) continue;
     const id = replayRecordId(events[i]!);
     if (id !== undefined) return id;
   }
@@ -319,7 +330,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // are sparse (only stamped on session_updates at turn boundaries),
     // so `replayRecordId` returning undefined is the common case and
     // intentionally leaves `activeRecordId` untouched.
-    const summaryEvent = isSummaryLiveJournalEvent(event);
+    const summaryEvent = summarizeReplayEvent(event);
     const seenRecordId = replayRecordId(event);
     if (seenRecordId !== undefined) {
       this.activeRecordId = seenRecordId;
@@ -328,7 +339,11 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
 
     this.appendLiveJournal(this.fullJournal, event, byteLength);
     if (summaryEvent) {
-      this.appendLiveJournal(this.summaryJournal, event, byteLength);
+      this.appendLiveJournal(
+        this.summaryJournal,
+        summaryEvent,
+        summaryEvent === event ? byteLength : undefined,
+      );
     }
 
     if (TURN_BOUNDARY_TYPES.has(event.type)) {
@@ -385,7 +400,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // frame to an unknown/debug event), so the journal marker reuses it
       // and carries `scope: 'live_journal'` as the discriminator — extra
       // fields pass both validators untouched.
-      liveJournal.unshift({
+      const marker: BridgeEvent = {
         v: EVENT_SCHEMA_VERSION,
         type: 'history_truncated',
         data: {
@@ -401,7 +416,15 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
             : {}),
           fullTranscriptAvailable: true,
         },
-      });
+      };
+      if (
+        journal.preservedOpeningUserCount > 0 &&
+        journal.preservedOpeningUserCount <= liveJournal.length
+      ) {
+        liveJournal.splice(journal.preservedOpeningUserCount, 0, marker);
+      } else {
+        liveJournal.unshift(marker);
+      }
     }
     return liveJournal;
   }
@@ -501,6 +524,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       journal.entryBytes[currentIndex]! + bytes <= this.maxJournalBytes &&
       current.sessionUpdate === textChunk.sessionUpdate &&
       current.parentToolCallId === textChunk.parentToolCallId &&
+      current.backgroundTurnIdentity === textChunk.backgroundTurnIdentity &&
       stringArraysEqual(current.sourceRecordIds, textChunk.sourceRecordIds) &&
       current.promptId === event.promptId &&
       current.originatorClientId === event.originatorClientId &&
@@ -522,6 +546,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
           chunks: [textChunk.text],
           sourceRecordIds: textChunk.sourceRecordIds,
           parentToolCallId: textChunk.parentToolCallId,
+          backgroundTurnIdentity: textChunk.backgroundTurnIdentity,
           promptId: event.promptId,
           originatorClientId: event.originatorClientId,
           sessionId: captureSessionId(event),
@@ -558,11 +583,17 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       journal.entries.length > this.maxJournalEvents ||
       (journal.totalBytes > this.maxJournalBytes && journal.entries.length > 1)
     ) {
-      const dropped = journal.entries.shift();
-      journal.totalBytes -= journal.entryBytes.shift() ?? 0;
-      const droppedEvents = journal.entryEvents.shift() ?? 0;
+      const dropIndex = preservedOpeningUserPrefixLength(
+        journal.entries,
+        0,
+        this.maxJournalEvents,
+      );
+      const [dropped] = journal.entries.splice(dropIndex, 1);
+      journal.totalBytes -= journal.entryBytes.splice(dropIndex, 1)[0] ?? 0;
+      const droppedEvents = journal.entryEvents.splice(dropIndex, 1)[0] ?? 0;
       journal.totalEvents -= droppedEvents;
       journal.truncatedEvents += droppedEvents;
+      journal.preservedOpeningUserCount = dropIndex;
       if (dropped === journal.textSegment) {
         journal.textSegment = undefined;
       }
@@ -639,22 +670,49 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.journalGrowthDeniedAt = now;
   }
 
-  /** Entries of the newest-first tail the eviction loop would retain. */
+  /** Entries the eviction loop would retain under the given caps. */
   private retainedTailCount(
     journal: LiveJournalState,
     maxEvents: number,
     maxBytes: number,
   ): number {
-    let count = 0;
-    let bytes = 0;
-    for (let i = journal.entries.length - 1; i >= 0; i--) {
-      const entryBytes = journal.entryBytes[i] ?? 0;
-      if (count + 1 > maxEvents) break;
-      // Mirror the eviction loop: a single entry is always kept, even one
-      // that alone exceeds the byte cap.
-      if (count >= 1 && bytes + entryBytes > maxBytes) break;
-      count += 1;
-      bytes += entryBytes;
+    let head = 0;
+    let preserved = 0;
+    let tailStart = 0;
+    let count = journal.entries.length;
+    let bytes = journal.totalBytes;
+    while (count > maxEvents || (bytes > maxBytes && count > 1)) {
+      if (preserved === 0) {
+        const candidate = preservedOpeningUserPrefixLength(
+          journal.entries,
+          head,
+          maxEvents,
+        );
+        if (candidate > 0) {
+          preserved = candidate;
+          tailStart = head + candidate;
+        }
+      }
+      if (
+        preserved > 0 &&
+        count > preserved + 1 &&
+        !isOpeningUserMessageEntry(journal.entries[tailStart])
+      ) {
+        bytes -= journal.entryBytes[tailStart] ?? 0;
+        tailStart += 1;
+        count -= 1;
+        continue;
+      }
+      bytes -= journal.entryBytes[head] ?? 0;
+      if (preserved > 0) {
+        head += 1;
+        preserved -= 1;
+        if (preserved === 0) head = tailStart;
+      } else {
+        head += 1;
+        tailStart = head;
+      }
+      count -= 1;
     }
     return count;
   }
@@ -670,7 +728,12 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
 
     switch (updateType) {
       case 'agent_message_chunk': {
-        if (hasDiscreteMessageMeta(data?.update?._meta)) {
+        const meta = data?.update?._meta as Record<string, unknown> | undefined;
+        if (
+          hasDiscreteMessageMeta(data?.update?._meta) ||
+          meta?.['executionLifecycle'] !== undefined ||
+          meta?.['hookLifecycle'] !== undefined
+        ) {
           this.slots.push({ kind: 'misc', event });
           break;
         }
@@ -687,6 +750,16 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       }
       case 'tool_call':
       case 'tool_call_update': {
+        const update = data?.update;
+        const meta = update?.['_meta'] as Record<string, unknown> | undefined;
+        if (
+          meta?.['toolLifecycle'] !== undefined &&
+          update?.['status'] === undefined &&
+          update?.['content'] === undefined
+        ) {
+          this.slots.push({ kind: 'misc', event });
+          break;
+        }
         const toolCallId = data?.update?.toolCallId;
         if (!toolCallId) {
           this.slots.push({ kind: 'misc', event });
@@ -790,13 +863,16 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     } else {
       // Top-level path: merge only consecutive same-kind chunks that
       // also have no parentToolCallId. Preserves text segmentation
-      // around tool calls (text before / text after stay separate).
+      // around tool calls and between slash-command output and model replies.
       const lastSlot = this.slots[this.slots.length - 1];
       if (
         lastSlot &&
         lastSlot.kind === kind &&
         lastSlot.parentToolCallId == null &&
-        stringArraysEqual(lastSlot.sourceRecordIds, sourceRecordIds)
+        stringArraysEqual(lastSlot.sourceRecordIds, sourceRecordIds) &&
+        (kind !== 'text' ||
+          hasSlashCommandSource(lastSlot.lastMeta) ===
+            hasSlashCommandSource(meta))
       ) {
         lastSlot.chunks.push(text);
         if (event.id !== undefined) lastSlot.lastEventId = event.id;
@@ -898,6 +974,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
   }
 
   private enforceReplayWindow(): void {
+    this.degradeReplayAppHtml(this.replaySegments.length - 1);
     let droppedSegmentCount = 0;
     let droppedBytes = 0;
     let droppedEvents = 0;
@@ -922,6 +999,8 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
         lastDroppedRecordId = droppedRecordId;
       }
     }
+
+    this.degradeReplayAppHtml(this.replaySegments.length);
 
     if (droppedSegmentCount > 0) {
       // Freeze the pagination anchor at the first eviction so later
@@ -964,6 +1043,45 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     return this.replaySegments
       .slice(this.replaySegmentStart)
       .flatMap((segment) => segment.events);
+  }
+
+  /**
+   * Blank retained MCP App `html` oldest-first while the window is over
+   * budget, before whole segments are evicted. One ceiling-size App
+   * document overflows the default window on its own (JSON escaping
+   * expands html up to ~6x), so without this degrade the oversized
+   * segment crowds out every older turn and is then itself evicted by
+   * the next one — a reconnecting client could not replay the App at
+   * all. The renderer falls back to `fallbackText`; the full document
+   * remains in the persisted transcript. The newest segment is degraded
+   * only if eviction of older segments cannot make it fit. Segment events are
+   * replaced with copies: the live ring keeps the original frame for
+   * `Last-Event-ID` resume.
+   */
+  private degradeReplayAppHtml(end: number): void {
+    for (
+      let i = this.replaySegmentStart;
+      i < end && this.replayBytes > this.maxReplayBytes;
+      i++
+    ) {
+      const segment = this.replaySegments[i]!;
+      for (
+        let j = 0;
+        j < segment.events.length && this.replayBytes > this.maxReplayBytes;
+        j++
+      ) {
+        const event = segment.events[j]!;
+        const degraded = mcpAppTextFallback(event);
+        if (degraded === undefined) continue;
+        const originalBytes = serializedBridgeEventByteLength(event);
+        const degradedBytes = serializedBridgeEventByteLength(degraded);
+        if (originalBytes === undefined || degradedBytes === undefined)
+          continue;
+        segment.events[j] = degraded;
+        segment.bytes += degradedBytes - originalBytes;
+        this.replayBytes += degradedBytes - originalBytes;
+      }
+    }
   }
 
   private activeReplaySegmentCount(): number {
@@ -1033,12 +1151,66 @@ function isLiveJournalTextSegment(
   return 'firstEvent' in entry;
 }
 
+function isOpeningUserMessageEntry(
+  entry: BridgeEvent | LiveJournalTextSegment | undefined,
+): entry is BridgeEvent {
+  if (
+    !entry ||
+    isLiveJournalTextSegment(entry) ||
+    entry.type !== 'session_update'
+  ) {
+    return false;
+  }
+  const update = (entry.data as SessionUpdateData | undefined)?.update;
+  if (update?.sessionUpdate !== 'user_message_chunk') return false;
+  const meta = update._meta as Record<string, unknown> | undefined;
+  const source = meta?.['source'];
+  return (
+    source !== 'background_notification' &&
+    source !== 'mid_turn_message_injected'
+  );
+}
+
+// Keep the in-flight turn's opening user prompt prefix ahead of evicted
+// middle tool/assistant events so reattaching to a long-running turn never
+// hides the user message that started it. Only triggers when non-user
+// entries follow the prefix and keeping prefix + newest tail fits maxEvents.
+function preservedOpeningUserPrefixLength(
+  entries: ReadonlyArray<BridgeEvent | LiveJournalTextSegment>,
+  startIndex: number,
+  maxEvents: number,
+): number {
+  const remaining = entries.length - startIndex;
+  const first = entries[startIndex];
+  if (!isOpeningUserMessageEntry(first)) return 0;
+  const firstPromptId = first.promptId;
+  let prefix = 1;
+  if (firstPromptId !== undefined) {
+    while (
+      prefix < remaining &&
+      isOpeningUserMessageEntry(entries[startIndex + prefix]) &&
+      (entries[startIndex + prefix] as BridgeEvent).promptId === firstPromptId
+    ) {
+      prefix += 1;
+    }
+  }
+  if (
+    prefix >= remaining - 1 ||
+    prefix + 1 > maxEvents ||
+    isOpeningUserMessageEntry(entries[startIndex + prefix])
+  ) {
+    return 0;
+  }
+  return prefix;
+}
+
 function liveJournalTextChunk(event: BridgeEvent):
   | {
       sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
       text: string;
       sourceRecordIds?: readonly string[];
       parentToolCallId?: string;
+      backgroundTurnIdentity?: string;
     }
   | undefined {
   if (event.type !== 'session_update') return undefined;
@@ -1068,6 +1240,9 @@ function liveJournalTextChunk(event: BridgeEvent):
     text: content.text,
     sourceRecordIds: extractSourceRecordIdsFromMeta(data?.update?._meta),
     parentToolCallId: extractParentToolCallIdFromMeta(data?.update?._meta),
+    backgroundTurnIdentity: extractBackgroundTurnIdentityFromMeta(
+      data?.update?._meta,
+    ),
   };
 }
 
@@ -1198,27 +1373,14 @@ function extractParentToolCallIdFromMeta(meta: unknown): string | undefined {
   return undefined;
 }
 
-function isSummaryLiveJournalEvent(event: BridgeEvent): boolean {
-  if (event.type !== 'session_update') return true;
-  const data = event.data as SessionUpdateData | undefined;
-  const meta = data?.update?._meta;
-  const parentToolCallId = extractParentToolCallIdFromMeta(meta);
-  if (parentToolCallId === undefined) return true;
-  // Mirror the UI normalizer's self-reference guard
-  // (normalizeToolUpdate drops parentToolCallId === toolCallId): such a
-  // frame renders as a ROOT tool block in the main transcript, so the
-  // summary journal must retain it too or a refresh drops a block the
-  // user was just looking at.
-  if (parentToolCallId === data?.update?.toolCallId) return true;
-  if (data?.update?.sessionUpdate !== 'agent_message_chunk') return false;
-  if (typeof meta !== 'object' || meta === null) return false;
-  const usage = (meta as Record<string, unknown>)['usage'];
-  if (typeof usage !== 'object' || usage === null) return false;
-  const fields = usage as Record<string, unknown>;
-  return (
-    typeof fields['inputTokens'] === 'number' ||
-    typeof fields['outputTokens'] === 'number'
+function extractBackgroundTurnIdentityFromMeta(
+  meta: unknown,
+): string | undefined {
+  if (typeof meta !== 'object' || meta === null) return undefined;
+  const backgroundTurn = parseBackgroundNotificationTurn(
+    (meta as Record<string, unknown>)['backgroundTurn'],
   );
+  return backgroundTurn ? JSON.stringify(backgroundTurn) : undefined;
 }
 
 function extractSourceRecordIdsFromMeta(
@@ -1252,6 +1414,14 @@ function hasDiscreteMessageMeta(meta: unknown): boolean {
   );
 }
 
+function hasSlashCommandSource(meta: unknown): boolean {
+  return (
+    typeof meta === 'object' &&
+    meta !== null &&
+    (meta as Record<string, unknown>)['source'] === 'slash_command'
+  );
+}
+
 function hasOnlyTimestampEnvelopeMeta(meta: unknown): boolean {
   if (meta === undefined) return true;
   if (typeof meta !== 'object' || meta === null) return false;
@@ -1280,6 +1450,24 @@ function hasUnmodeledTextMeta(meta: unknown): boolean {
       // latest meta carry the label, so the live view must match instead
       // of splitting on it.
       if (typeof value !== 'string') return true;
+      continue;
+    }
+    if (key === 'agent') {
+      // Identity stamp SubAgentTracker pairs with the same two keys. Merging
+      // never reads it, so an unenrolled key would split every streamed
+      // subagent delta in the live view only.
+      if (typeof value !== 'object' || value === null) return true;
+      continue;
+    }
+    if (key === 'backgroundTurn') {
+      const backgroundTurn = parseBackgroundNotificationTurn(value);
+      if (
+        backgroundTurn === undefined ||
+        Object.keys(value as Record<string, unknown>).some(
+          (key) => !Object.hasOwn(backgroundTurn, key),
+        )
+      )
+        return true;
       continue;
     }
     if (key === 'qwenTranscript') {

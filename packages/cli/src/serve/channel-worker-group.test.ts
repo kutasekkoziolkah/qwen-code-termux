@@ -9,6 +9,7 @@ import {
   CHANNEL_LOOP_MCP_SERVER_NAME,
   type ChannelWebhookTask,
 } from '@qwen-code/channel-base';
+import { isWildcardExemptFirstPartyMcpServer } from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
 import { createChannelWorkerGroup } from './channel-worker-group.js';
 import { ClientMcpSenderRegistry } from './acp-http/client-mcp-sender-registry.js';
 import type {
@@ -25,7 +26,7 @@ import type {
   WorkspaceRegistry,
   WorkspaceRuntime,
 } from './workspace-registry.js';
-import type { ChannelDeliveryRequest } from '../runtime/channel-delivery-ipc.js';
+import type { ChannelDeliveryRequest } from '@qwen-code/serve/support/runtime/channel-delivery-ipc.js';
 
 const PRIMARY = '/ws/primary';
 const SECONDARY = '/ws/secondary';
@@ -141,6 +142,128 @@ const deliveryRequest: ChannelDeliveryRequest = {
 };
 
 describe('createChannelWorkerGroup', () => {
+  it('rejects 26 initial owners before constructing a supervisor', () => {
+    const groups = Array.from({ length: 26 }, (_, index) => ({
+      workspaceCwd: `/ws/${index}`,
+      selection: { mode: 'names' as const, names: [`bot-${index}`] },
+    }));
+    const createSupervisor = vi.fn();
+    expect(() =>
+      createChannelWorkerGroup({
+        groups,
+        registry: fakeRegistry(
+          groups.map((group, index) =>
+            fakeRuntime(group.workspaceCwd, index === 0),
+          ),
+        ),
+        createSupervisor,
+        shared,
+      }),
+    ).toThrow(/at most 25/);
+    expect(createSupervisor).not.toHaveBeenCalled();
+  });
+
+  it('requires releasing an old owner before replacing it at capacity', async () => {
+    const groups = Array.from({ length: 26 }, (_, index) => ({
+      workspaceCwd: `/ws/${index}`,
+      selection: { mode: 'names' as const, names: [`bot-${index}`] },
+    }));
+    const { createSupervisor, recorded } = makeCreateSupervisor(() =>
+      snapshot({}),
+    );
+    const group = createChannelWorkerGroup({
+      groups: groups.slice(0, 25),
+      registry: fakeRegistry(
+        groups.map((entry, index) =>
+          fakeRuntime(entry.workspaceCwd, index === 0),
+        ),
+      ),
+      createSupervisor,
+      shared,
+    });
+    await group.start();
+    await expect(group.reconcile(groups.slice(1))).rejects.toMatchObject({
+      code: 'channel_control_workspace_limit_reached',
+    });
+    expect(recorded).toHaveLength(25);
+    expect(
+      recorded.every((entry) => entry.supervisor.stop.mock.calls.length === 0),
+    ).toBe(true);
+    await group.reconcile(groups.slice(1, 25));
+    await group.reconcile(groups.slice(1));
+    expect(recorded).toHaveLength(26);
+    expect(group.snapshots()).toHaveLength(25);
+    await group.stop();
+  });
+
+  it('counts an owner retained after failed candidate rollback', async () => {
+    const groups = Array.from({ length: 26 }, (_, index) => ({
+      workspaceCwd: `/ws/${index}`,
+      selection: { mode: 'names' as const, names: [`bot-${index}`] },
+    }));
+    const factory = makeCreateSupervisor(() => snapshot({}));
+    const createSupervisor = (opts: CreateChannelWorkerSupervisorOptions) => {
+      const supervisor = factory.createSupervisor(opts);
+      if (opts.workspace === '/ws/24') {
+        supervisor.start.mockRejectedValue(new Error('candidate failed'));
+        supervisor.stop.mockRejectedValue(new Error('still alive'));
+      }
+      return supervisor;
+    };
+    const group = createChannelWorkerGroup({
+      groups: groups.slice(0, 24),
+      registry: fakeRegistry(
+        groups.map((entry, index) =>
+          fakeRuntime(entry.workspaceCwd, index === 0),
+        ),
+      ),
+      createSupervisor,
+      shared,
+    });
+    await group.start();
+    await expect(group.reconcile(groups.slice(0, 25))).rejects.toMatchObject({
+      rolledBack: false,
+    });
+    expect(group.snapshots()).toHaveLength(25);
+    await expect(
+      group.reconcile([...groups.slice(0, 24), groups[25]!]),
+    ).rejects.toMatchObject({
+      code: 'channel_control_workspace_limit_reached',
+    });
+    expect(factory.recorded).toHaveLength(25);
+    group.killAllSync();
+  });
+
+  it('counts recovery owners after temporary removal and filters partial reload targets', async () => {
+    const groups = Array.from({ length: 26 }, (_, index) => ({
+      workspaceCwd: `/ws/${index}`,
+      selection: { mode: 'names' as const, names: [`bot-${index}`] },
+    }));
+    const { createSupervisor, recorded } = makeCreateSupervisor(() =>
+      snapshot({}),
+    );
+    const group = createChannelWorkerGroup({
+      groups: groups.slice(0, 25),
+      registry: fakeRegistry(
+        groups.map((entry, index) =>
+          fakeRuntime(entry.workspaceCwd, index === 0),
+        ),
+      ),
+      createSupervisor,
+      shared,
+    });
+    await group.start();
+    await group.removeWorkspace('/ws/0');
+    await expect(group.reconcile(groups.slice(1))).rejects.toMatchObject({
+      code: 'channel_control_workspace_limit_reached',
+    });
+    expect(recorded).toHaveLength(25);
+    await group.restoreWorkspace('/ws/0');
+    await group.reconcile(groups, { forceWorkspaceCwd: '/ws/1' });
+    expect(group.snapshots()).toHaveLength(25);
+    await group.stop();
+  });
+
   it('passes workerTlsCaCertPath through to every supervisor', () => {
     const registry = fakeRegistry([fakeRuntime(PRIMARY, true)]);
     const { createSupervisor, recorded } = makeCreateSupervisor(() =>
@@ -176,7 +299,14 @@ describe('createChannelWorkerGroup', () => {
   });
 
   it('wires loop MCP to the exact workspace session with owner-safe cleanup', async () => {
-    const addSessionRuntimeMcpServer = vi.fn(async () => ({ toolCount: 3 }));
+    expect(
+      isWildcardExemptFirstPartyMcpServer(CHANNEL_LOOP_MCP_SERVER_NAME),
+    ).toBe(true);
+    const addSessionRuntimeMcpServer = vi.fn().mockResolvedValue({
+      toolCount: 3,
+      shadowedSettings: true,
+      shadowedLiveSettings: false,
+    });
     const removeSessionRuntimeMcpServer = vi.fn(async () => ({}));
     const clientMcpSenderRegistry = new ClientMcpSenderRegistry();
     const secondary = {
@@ -218,7 +348,14 @@ describe('createChannelWorkerGroup', () => {
         __clientMcpOverWs: true,
       },
       'worker-old',
+      { firstParty: true },
     );
+    expect(
+      clientMcpSenderRegistry.hasFirstPartySession(
+        CHANNEL_LOOP_MCP_SERVER_NAME,
+        'session-1',
+      ),
+    ).toBe(true);
     const reverseSender = clientMcpSenderRegistry.lookup(
       CHANNEL_LOOP_MCP_SERVER_NAME,
     );
@@ -236,6 +373,9 @@ describe('createChannelWorkerGroup', () => {
       'session-1',
       newSender,
       'worker-new',
+      undefined,
+      undefined,
+      { firstParty: true },
     );
     await recorded[0]!.opts.unregisterChannelLoopMcp?.(
       'session-1',
@@ -249,6 +389,71 @@ describe('createChannelWorkerGroup', () => {
         { sessionId: 'session-1' },
       ),
     ).resolves.toEqual({ owner: 'new' });
+
+    await recorded[0]!.opts.unregisterChannelLoopMcp?.(
+      'session-1',
+      'worker-new',
+    );
+    expect(removeSessionRuntimeMcpServer).toHaveBeenCalledWith(
+      'session-1',
+      CHANNEL_LOOP_MCP_SERVER_NAME,
+      'worker-new',
+      { firstParty: true },
+    );
+    removeSessionRuntimeMcpServer.mockClear();
+
+    for (const conflict of [
+      { shadowedSettings: true, shadowedLiveSettings: true },
+      { shadowedSettings: true },
+    ]) {
+      addSessionRuntimeMcpServer.mockResolvedValueOnce(conflict);
+      await expect(
+        recorded[0]!.opts.registerChannelLoopMcp?.({
+          sessionId: 'session-1',
+          ownerId: 'worker-rollback',
+          sendMessage: oldSender,
+        }),
+      ).rejects.toThrow('conflicts with a configured MCP server');
+      expect(removeSessionRuntimeMcpServer).toHaveBeenCalledWith(
+        'session-1',
+        CHANNEL_LOOP_MCP_SERVER_NAME,
+        'worker-rollback',
+        { firstParty: true },
+      );
+      expect(
+        clientMcpSenderRegistry.lookup(CHANNEL_LOOP_MCP_SERVER_NAME),
+      ).toBeUndefined();
+      removeSessionRuntimeMcpServer.mockClear();
+    }
+
+    addSessionRuntimeMcpServer.mockResolvedValueOnce({
+      shadowedSettings: true,
+    });
+    const stale = recorded[0]!.opts.registerChannelLoopMcp?.({
+      sessionId: 'session-1',
+      ownerId: 'worker-old',
+      sendMessage: oldSender,
+    });
+    clientMcpSenderRegistry.setSession(
+      CHANNEL_LOOP_MCP_SERVER_NAME,
+      'session-1',
+      newSender,
+      'worker-new',
+      undefined,
+      undefined,
+      { firstParty: true },
+    );
+    await expect(stale).rejects.toThrow(
+      'conflicts with a configured MCP server',
+    );
+    expect(removeSessionRuntimeMcpServer).not.toHaveBeenCalled();
+    expect(
+      clientMcpSenderRegistry.ownsSession(
+        CHANNEL_LOOP_MCP_SERVER_NAME,
+        'session-1',
+        'worker-new',
+      ),
+    ).toBe(true);
   });
 
   it('routes delivery to the exact workspace owner', async () => {
@@ -716,6 +921,36 @@ describe('createChannelWorkerGroup', () => {
     });
     await group.removeWorkspace(SECONDARY);
     expect(recorded[2]!.supervisor.stop).toHaveBeenCalledOnce();
+  });
+
+  it('forgets a permanently removed workspace instead of restoring it', async () => {
+    const runtimes = [
+      fakeRuntime(PRIMARY, true),
+      fakeRuntime(SECONDARY, false, { VERSION: 'old' }),
+    ];
+    const registry = fakeRegistry(runtimes);
+    const { createSupervisor, recorded } = makeCreateSupervisor(() =>
+      snapshot({}),
+    );
+    const group = createChannelWorkerGroup({
+      groups: [
+        { workspaceCwd: PRIMARY, selection: { mode: 'names', names: ['a'] } },
+        { workspaceCwd: SECONDARY, selection: { mode: 'names', names: ['b'] } },
+      ],
+      registry,
+      createSupervisor,
+      shared,
+    });
+    await group.start();
+
+    await group.removeWorkspace(SECONDARY, { permanent: true });
+    runtimes.splice(1, 1, fakeRuntime(SECONDARY, false, { VERSION: 'new' }));
+    await group.restoreWorkspace(SECONDARY);
+
+    expect(recorded).toHaveLength(2);
+    expect(group.snapshots()).toEqual([
+      expect.objectContaining({ workspaceCwd: PRIMARY }),
+    ]);
   });
 
   it('removes a restored worker from routing when startup fails', async () => {

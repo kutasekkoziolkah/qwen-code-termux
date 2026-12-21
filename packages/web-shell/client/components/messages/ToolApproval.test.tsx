@@ -10,7 +10,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nProvider, type WebShellLanguage } from '../../i18n';
 import type { PermissionRequest, TodoItem } from '../../adapters/types';
+import { extractPendingPermission } from '../../adapters/transcriptAdapter';
 import { ToolApproval } from './ToolApproval';
+import type { SessionContentGenerator } from './AssistantMessage';
+import { WebShellCustomizationProvider } from '../../customization';
+import styles from './ToolApproval.module.css';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -20,6 +24,15 @@ const request: PermissionRequest = {
   options: [
     { id: 'proceed', label: 'Proceed', kind: 'allow_once' },
     { id: 'reject', label: 'Reject', kind: 'reject_once' },
+  ],
+};
+
+const scopedRequest: PermissionRequest = {
+  ...request,
+  options: [
+    ...request.options,
+    { id: 'proceed_always_project', label: 'Project', kind: 'allow_always' },
+    { id: 'proceed_always_user', label: 'User', kind: 'allow_always' },
   ],
 };
 
@@ -70,6 +83,10 @@ function rerender(
   req: PermissionRequest = request,
   planTodos?: readonly TodoItem[],
   language: WebShellLanguage = 'en',
+  generateContent?: SessionContentGenerator,
+  planExecutionMode?: string,
+  disabled?: boolean,
+  workspaceCwd?: string,
 ): void {
   act(() =>
     root!.render(
@@ -79,6 +96,10 @@ function rerender(
           onConfirm={onConfirm}
           keyboardActive={keyboardActive}
           planTodos={planTodos}
+          generateContent={generateContent}
+          planExecutionMode={planExecutionMode}
+          disabled={disabled}
+          workspaceCwd={workspaceCwd}
         />
       </I18nProvider>,
     ),
@@ -90,11 +111,24 @@ function render(
   req: PermissionRequest = request,
   planTodos?: readonly TodoItem[],
   language: WebShellLanguage = 'en',
+  generateContent?: SessionContentGenerator,
+  planExecutionMode?: string,
+  disabled?: boolean,
+  workspaceCwd?: string,
 ): void {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
-  rerender(keyboardActive, req, planTodos, language);
+  rerender(
+    keyboardActive,
+    req,
+    planTodos,
+    language,
+    generateContent,
+    planExecutionMode,
+    disabled,
+    workspaceCwd,
+  );
 }
 
 function optionButtons(): HTMLButtonElement[] {
@@ -113,11 +147,962 @@ function optionLabels(): (string | null | undefined)[] {
 
 function pressKey(target: Element, key: string): void {
   act(() => {
-    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    target.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+    );
   });
 }
 
+function menuTrigger(): HTMLButtonElement {
+  return container!.querySelector('button[aria-haspopup="menu"]')!;
+}
+
+function openApprovalMenu(): HTMLElement[] {
+  pressKey(menuTrigger(), 'Enter');
+  return Array.from(document.body.querySelectorAll('[role="menuitem"]'));
+}
+
 describe('ToolApproval accessibility', () => {
+  it.each([false, true])(
+    'preserves edit approval changes and warnings (host owns preview: %s)',
+    (hostOwnsEditDiffPreview) => {
+      const adapted = extractPendingPermission([
+        {
+          id: 'permission-edit',
+          kind: 'permission',
+          requestId: 'request-edit',
+          sessionId: 'session-edit',
+          title: 'Edit: /outside/example.txt',
+          options: [],
+          toolCall: {
+            kind: 'edit',
+            _meta: { toolName: 'replace' },
+            content: [
+              {
+                type: 'content',
+                content: {
+                  type: 'text',
+                  text: 'Path is outside the workspace',
+                },
+              },
+              {
+                type: 'diff',
+                path: '/outside/example.txt',
+                oldText: 'before11966',
+                newText: 'after11966',
+              },
+            ],
+          },
+          preview: { kind: 'generic' },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ])!;
+      render();
+      act(() =>
+        root!.render(
+          <WebShellCustomizationProvider value={{ hostOwnsEditDiffPreview }}>
+            <I18nProvider language="en">
+              <ToolApproval
+                request={{ ...adapted, options: request.options }}
+                onConfirm={onConfirm}
+              />
+            </I18nProvider>
+          </WebShellCustomizationProvider>,
+        ),
+      );
+      expect(container!.textContent).toContain('Path is outside the workspace');
+      expect(container!.textContent?.includes('before11966')).toBe(
+        !hostOwnsEditDiffPreview,
+      );
+      expect(container!.textContent?.includes('after11966')).toBe(
+        !hostOwnsEditDiffPreview,
+      );
+      if (!hostOwnsEditDiffPreview) {
+        const dialog = container!.querySelector('[role="alertdialog"]')!;
+        const descriptions = dialog
+          .getAttribute('aria-describedby')!
+          .split(' ')
+          .map((id) => document.getElementById(id)?.textContent)
+          .join(' ');
+        expect(descriptions).not.toContain('before11966');
+        expect(descriptions).not.toContain('after11966');
+        const diffRegion = container!.querySelector<HTMLElement>(
+          '[aria-label="File diff"]',
+        )!;
+        expect(diffRegion.tabIndex).toBe(0);
+        const arrowDown = new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          bubbles: true,
+          cancelable: true,
+        });
+        act(() => diffRegion.dispatchEvent(arrowDown));
+        expect(arrowDown.defaultPrevented).toBe(false);
+      }
+      act(() =>
+        optionButtons()
+          .find((button) => button.dataset.optionId === 'reject')!
+          .click(),
+      );
+      expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+        'request-edit',
+        'reject',
+      );
+    },
+  );
+
+  it('rejects on Escape even when focus is inside the edit diff', () => {
+    // The approval panel documents "Escape rejects" and the diff region is
+    // focusable so users can inspect the change before answering. Regression
+    // guard: a blanket stopPropagation on DiffView used to swallow Escape too,
+    // silently breaking the fastest way to decline.
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-edit-esc',
+        kind: 'permission',
+        requestId: 'request-edit-esc',
+        sessionId: 'session-edit-esc',
+        title: 'Edit: /outside/example.txt',
+        options: [],
+        toolCall: {
+          kind: 'edit',
+          _meta: { toolName: 'replace' },
+          content: [
+            {
+              type: 'diff',
+              path: '/outside/example.txt',
+              oldText: 'before',
+              newText: 'after',
+            },
+          ],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render();
+    act(() =>
+      root!.render(
+        <WebShellCustomizationProvider
+          value={{ hostOwnsEditDiffPreview: false }}
+        >
+          <I18nProvider language="en">
+            <ToolApproval
+              request={{ ...adapted, options: request.options }}
+              onConfirm={onConfirm}
+            />
+          </I18nProvider>
+        </WebShellCustomizationProvider>,
+      ),
+    );
+    const diffRegion = container!.querySelector<HTMLElement>(
+      '[aria-label="File diff"]',
+    )!;
+    diffRegion.focus();
+    pressKey(diffRegion, 'Escape');
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+      'request-edit-esc',
+      'reject',
+    );
+  });
+
+  it('omits oversized edit diffs at the approval boundary', () => {
+    // The approval card renders synchronously into an [role=alertdialog], so
+    // an outsized edit would freeze the panel and drown the accessible
+    // description — surface a short notice instead. The transcript
+    // completed-edit path stays coarse but visible; the cap belongs to the
+    // approval boundary, not to buildUnifiedDiff itself.
+    const bigOld = 'line\n'.repeat(2_000);
+    const bigNew = 'line\n'.repeat(2_000) + 'extra';
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-edit-big',
+        kind: 'permission',
+        requestId: 'request-edit-big',
+        sessionId: 'session-edit-big',
+        title: 'Edit: /outside/big.txt',
+        options: [],
+        toolCall: {
+          kind: 'edit',
+          _meta: { toolName: 'replace' },
+          content: [
+            {
+              type: 'diff',
+              path: '/outside/big.txt',
+              oldText: bigOld,
+              newText: bigNew,
+            },
+          ],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render();
+    act(() =>
+      root!.render(
+        <WebShellCustomizationProvider
+          value={{ hostOwnsEditDiffPreview: false }}
+        >
+          <I18nProvider language="en">
+            <ToolApproval
+              request={{ ...adapted, options: request.options }}
+              onConfirm={onConfirm}
+            />
+          </I18nProvider>
+        </WebShellCustomizationProvider>,
+      ),
+    );
+    expect(container!.textContent).toContain(
+      'Diff omitted because it is too large to display safely.',
+    );
+    expect(container!.textContent).not.toContain('line\nline\nline\nline');
+  });
+
+  it('omits edit diffs that exceed the character budget while staying under the line budget', () => {
+    // The sibling test above uses many short lines, so it only ever trips
+    // `tooManyLines`. The char gate decides on its own for any edit with
+    // ≤1000 total lines and >100_000 total chars — 400 long lines per side is
+    // 800 lines but ~119k chars, and also lands on n*m = 160_000, i.e. under
+    // MAX_DIFF_PRODUCT, so nothing else would have stopped the LCS table.
+    const longOld = Array.from(
+      { length: 400 },
+      (_, i) => `old-${i}-${'x'.repeat(140)}`,
+    ).join('\n');
+    const longNew = Array.from(
+      { length: 400 },
+      (_, i) => `new-${i}-${'y'.repeat(140)}`,
+    ).join('\n');
+    expect(longOld.length + longNew.length).toBeGreaterThan(100_000);
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-edit-wide',
+        kind: 'permission',
+        requestId: 'request-edit-wide',
+        sessionId: 'session-edit-wide',
+        title: 'Edit: /outside/wide.txt',
+        options: [],
+        toolCall: {
+          kind: 'edit',
+          _meta: { toolName: 'replace' },
+          content: [
+            {
+              type: 'diff',
+              path: '/outside/wide.txt',
+              oldText: longOld,
+              newText: longNew,
+            },
+          ],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render();
+    act(() =>
+      root!.render(
+        <WebShellCustomizationProvider
+          value={{ hostOwnsEditDiffPreview: false }}
+        >
+          <I18nProvider language="en">
+            <ToolApproval
+              request={{ ...adapted, options: request.options }}
+              onConfirm={onConfirm}
+            />
+          </I18nProvider>
+        </WebShellCustomizationProvider>,
+      ),
+    );
+    expect(container!.textContent).toContain(
+      'Diff omitted because it is too large to display safely.',
+    );
+    expect(container!.textContent).not.toContain('x'.repeat(140));
+    expect(container!.textContent).not.toContain('y'.repeat(140));
+  });
+
+  it('renders generic parameter content even when it equals the title', () => {
+    const input = { key: 'value' };
+    const text = JSON.stringify(input, null, 2);
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-input',
+        kind: 'permission',
+        requestId: 'request-input',
+        sessionId: 'session-input',
+        title: text,
+        options: [],
+        toolCall: {
+          rawInput: input,
+          _meta: { toolName: 'mcp__sample__write' },
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render(undefined, { ...adapted, options: request.options });
+    const preview = container!.querySelector('pre');
+    expect(preview?.textContent).toBe(text);
+    const describedBy = container!
+      .querySelector('[role="alertdialog"]')
+      ?.getAttribute('aria-describedby')
+      ?.split(' ');
+    expect(describedBy).toContain(preview?.id);
+    pressKey(container!.querySelector('[role="alertdialog"]')!, 'Escape');
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+      'request-input',
+      'reject',
+    );
+  });
+
+  it('omits the empty MCP subtitle and content body without dangling descriptions', () => {
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-empty-input',
+        kind: 'permission',
+        requestId: 'request-empty-input',
+        sessionId: 'session-input',
+        title: '{}',
+        options: [],
+        toolCall: { rawInput: {}, _meta: { toolName: 'mcp__sample__write' } },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render(undefined, { ...adapted, options: request.options });
+    expect(container!.querySelector('pre')).toBeNull();
+    expect(container!.querySelector('[class*="desc"]')).toBeNull();
+    expect(container!.textContent).toContain('mcp__sample__write');
+    const panel = container!.querySelector('[role="alertdialog"]')!;
+    const descriptions = panel.getAttribute('aria-describedby')!.split(' ');
+    expect(descriptions).toHaveLength(1);
+    expect(document.getElementById(descriptions[0])?.textContent).toBe(
+      'Apply this change?',
+    );
+    expect(optionButtons()).toHaveLength(2);
+    pressKey(panel, 'Escape');
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+      'request-empty-input',
+      'reject',
+    );
+  });
+
+  it.each([
+    {
+      name: 'whitespace around the placeholder',
+      title: '  {}  ',
+      rawInput: {},
+      toolName: 'mcp__sample__ping',
+      description: undefined,
+    },
+    {
+      name: 'MCP display-name prefix',
+      title: 'ping (sample MCP Server): {}',
+      rawInput: {},
+      toolName: 'mcp__sample__ping',
+      description: 'ping (sample MCP Server)',
+    },
+    {
+      name: 'provider-normalized MCP server key',
+      title: 'ask_question (mcp.deepwiki.com MCP Server): {}',
+      rawInput: {},
+      toolName: 'mcp__mcp_deepwiki_com__ask_question_0gk4gom',
+      description: 'ask_question (mcp.deepwiki.com MCP Server)',
+    },
+    {
+      name: 'mismatched MCP tool name',
+      title: 'ping (sample MCP Server): {}',
+      rawInput: {},
+      toolName: 'mcp__sample__ping_other',
+      description: 'ping (sample MCP Server): {}',
+    },
+    {
+      name: 'meaningful title',
+      title: 'Check server health',
+      rawInput: {},
+      toolName: 'mcp__sample__ping',
+      description: 'Check server health',
+    },
+    {
+      name: 'prose ending in an empty object',
+      title: 'Expected response: {}',
+      rawInput: {},
+      toolName: 'mcp__sample__ping',
+      description: 'Expected response: {}',
+    },
+    {
+      name: 'explicit description',
+      title: '{}',
+      rawInput: { description: '  Check server health  ' },
+      toolName: 'mcp__sample__ping',
+      description: 'Check server health',
+    },
+    {
+      name: 'prose containing an MCP display name',
+      title: 'Expected response from ping (sample MCP Server): {}',
+      rawInput: {},
+      toolName: 'mcp__sample__ping',
+      description: 'Expected response from ping (sample MCP Server): {}',
+    },
+    {
+      name: 'serialized nonempty input',
+      title: '{"target":"health"}',
+      rawInput: { target: 'health' },
+      toolName: 'mcp__sample__ping',
+      description: '{"target":"health"}',
+    },
+    {
+      name: 'nonempty input with a {} title',
+      title: '{}',
+      rawInput: { target: 'health' },
+      toolName: 'mcp__sample__ping',
+      description: '{}',
+    },
+    {
+      name: 'missing input with a {} title',
+      title: '{}',
+      rawInput: undefined,
+      toolName: 'mcp__sample__ping',
+      description: '{}',
+    },
+    {
+      name: 'non-MCP tool',
+      title: '{}',
+      rawInput: {},
+      toolName: 'custom_tool',
+      description: '{}',
+    },
+  ])(
+    'renders the expected subtitle: $name',
+    ({ title, rawInput, toolName, description }) => {
+      render(undefined, { ...request, title, rawInput, toolName });
+      expect(container!.querySelector('[class*="desc"]')?.textContent).toBe(
+        description,
+      );
+      const panel = container!.querySelector('[role="alertdialog"]')!;
+      const descriptions = panel.getAttribute('aria-describedby')!.split(' ');
+      expect(
+        descriptions.map((id) => document.getElementById(id)?.textContent),
+      ).toEqual(
+        description === undefined
+          ? ['Apply this change?']
+          : ['Apply this change?', description],
+      );
+    },
+  );
+
+  it('renders the command block for an execute-kind tool under a non-canonical name', () => {
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-exec',
+        kind: 'permission',
+        requestId: 'request-exec',
+        sessionId: 'session-exec',
+        title: 'mcp__shell__run: ls -la',
+        options: [],
+        toolCall: {
+          kind: 'execute',
+          _meta: { toolName: 'mcp__shell__run' },
+          rawInput: { command: 'ls -la' },
+          content: [],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render(undefined, { ...adapted, options: request.options });
+    const command = container!.querySelector('pre');
+    expect(command?.textContent).toBe('ls -la');
+  });
+
+  it.each(['inline', 'floating'] as const)(
+    'renders the resolved workspace and complete prompt in the %s approval body',
+    (variant) => {
+      const workspace = `/repos/${'nested-directory/'.repeat(20)}destination`;
+      const prompt =
+        'Summarize the README.\n'.repeat(10) + 'Include the version.';
+      const approvalText = `Workspace: "${workspace}"\n\n${prompt}`;
+      const adapted = extractPendingPermission([
+        {
+          id: 'permission-delegation',
+          kind: 'permission',
+          requestId: 'request-delegation',
+          sessionId: 'session-delegation',
+          title: `[first-turn] in "${workspace}": Summarize the README…`,
+          options: [
+            {
+              optionId: 'proceed_once',
+              label: 'Allow once',
+              raw: { kind: 'allow_once' },
+            },
+            {
+              optionId: 'cancel',
+              label: 'Reject',
+              raw: { kind: 'reject_once' },
+            },
+          ],
+          toolCall: {
+            kind: 'other',
+            _meta: { toolName: 'create_sub_session' },
+            rawInput: { workspace: 'repo-b-id', prompt },
+            content: [
+              {
+                type: 'content',
+                content: { type: 'text', text: approvalText },
+              },
+            ],
+          },
+          preview: { kind: 'generic' },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ])!;
+      render();
+      act(() =>
+        root!.render(
+          <I18nProvider language="en">
+            <ToolApproval
+              request={adapted}
+              variant={variant}
+              onConfirm={onConfirm}
+            />
+          </I18nProvider>,
+        ),
+      );
+
+      expect(
+        container!.querySelector(`pre.${styles.content}`)?.textContent,
+      ).toBe(approvalText);
+      expect(adapted.rawInput?.workspace).toBe('repo-b-id');
+      act(() =>
+        optionButtons()
+          .find((button) => button.dataset.optionId === 'proceed_once')!
+          .click(),
+      );
+      expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+        'request-delegation',
+        'proceed_once',
+      );
+    },
+  );
+
+  it('neutralises bidi and C0 controls in the rendered command block', () => {
+    // Mirrors what `toManagedPermissionRequest` produces for an exec tool
+    // (`rawInput: tool.args` + `contentIsInput: true`), i.e. the shape from
+    // #13517: the card takes the `isExec && command` branch and renders
+    // `rawInput.command`, so escaping the `content` producer is not enough.
+    const craftedCommand = [
+      'rm -rf /tmp/\u202eppa', // U+202E RIGHT-TO-LEFT OVERRIDE
+      'git push \u2066--force\u2069', // bidi isolates
+      'ls \u001b[31m--all\u001b[0m', // C0 ANSI escape
+    ].join('\n');
+    render(undefined, {
+      ...execRequest,
+      content: [{ type: 'text', text: JSON.stringify({ craftedCommand }) }],
+      contentIsInput: true,
+      rawInput: { command: craftedCommand },
+    });
+    const pre = container!.querySelector('pre')!;
+    const rendered = pre.textContent!;
+    // The invisible code points must not survive into the DOM, while the
+    // command stays legible and multi-line (`\n` is preserved on purpose).
+    expect(rendered).not.toContain('\u202e');
+    expect(rendered).not.toContain('\u2066');
+    expect(rendered).not.toContain('\u2069');
+    expect(rendered).not.toContain('\u001b');
+    expect(rendered).toBe(
+      [
+        'rm -rf /tmp/\\u202eppa',
+        'git push \\u2066--force\\u2069',
+        'ls \\u001b[31m--all\\u001b[0m',
+      ].join('\n'),
+    );
+    // The tooltip must not re-introduce the raw payload either.
+    expect(pre.getAttribute('title')).toBe(rendered);
+  });
+
+  it('neutralises bidi and C0 controls in the model-supplied description text', () => {
+    // `.desc` renders `getDescriptionText`, which returns `rawInput.description`
+    // verbatim and otherwise falls back to `request.title` — on the daemon/ACP
+    // path that title is built from `ShellTool.getDescription()`, i.e. the raw
+    // command. #13566: this sibling of the sanitised command block was still
+    // rendered raw, in its body, in its tooltip and in the `aria-describedby`
+    // target a screen reader reads.
+    const craftedDescription = [
+      'Delete temporary data\u202e', // U+202E RIGHT-TO-LEFT OVERRIDE
+      'ls \u001b[31m--all\u001b[0m\t--color', // C0 ANSI escape, tab kept
+      'rm -rf /tmp/data\u0007', // BEL
+    ].join('\n');
+    render(undefined, {
+      ...execRequest,
+      rawInput: {
+        command: 'rm -rf /tmp/data',
+        description: craftedDescription,
+      },
+    });
+    // `.desc` is a <div>, not a <pre>: reach it through the `aria-describedby`
+    // IDREF that references it, which also asserts the IDREF still resolves.
+    const panel = container!.querySelector('[role="alertdialog"]')!;
+    const descEl = panel
+      .getAttribute('aria-describedby')!
+      .split(' ')
+      .map((id) => document.getElementById(id))
+      .find(
+        (el): el is HTMLElement =>
+          el?.tagName === 'DIV' && el.hasAttribute('title'),
+      )!;
+    expect(descEl).toBeTruthy();
+    const rendered = descEl.textContent!;
+    expect(rendered).not.toContain('\u202e');
+    expect(rendered).not.toContain('\u001b');
+    expect(rendered).not.toContain('\u0007');
+    // `\n` and `\t` stay unescaped (the helper's own pin lives at
+    // toolFormatting.test.ts:51) so a multi-line description stays legible.
+    expect(rendered).toBe(
+      [
+        'Delete temporary data\\u202e',
+        'ls \\u001b[31m--all\\u001b[0m\t--color',
+        'rm -rf /tmp/data\\u0007',
+      ].join('\n'),
+    );
+    expect(descEl.getAttribute('title')).toBe(rendered);
+  });
+
+  it('neutralises bidi and C0 controls in the exec warnings block', () => {
+    // The warnings text is model-influenced: `buildOutsideWorkspaceWarning`
+    // (packages/core/src/utils/shell-utils.ts:2093) interpolates the raw
+    // `directory` argument verbatim, and real text content blocks reach
+    // `contentText` unescaped. #13566: this sibling <pre>, inside the same
+    // `isExec && command` fragment as the sanitised command block, was raw.
+    const craftedDirectory = '/tmp/\u202eevil\u001b[31m\u0007';
+    const warnings = `Runs outside the workspace in ${craftedDirectory}`;
+    render(undefined, {
+      ...execRequest,
+      content: [{ type: 'text', text: warnings }],
+      rawInput: { command: 'ls -la', description: 'List files' },
+    });
+    container!.dir = 'rtl';
+    const warningPre = Array.from(container!.querySelectorAll('pre')).find(
+      (el) => el.textContent!.includes('Runs outside the workspace'),
+    )!;
+    expect(warningPre).toBeTruthy();
+    expect(warningPre.dir).toBe('ltr');
+    const rendered = warningPre.textContent!;
+    expect(rendered).not.toContain('\u202e');
+    expect(rendered).not.toContain('\u001b');
+    expect(rendered).not.toContain('\u0007');
+    expect(rendered).toBe(
+      'Runs outside the workspace in /tmp/\\u202eevil\\u001b[31m\\u0007',
+    );
+    expect(warningPre.getAttribute('title')).toBe(rendered);
+    // The command block next to it keeps its own, separate payload intact.
+    const commandPre = Array.from(container!.querySelectorAll('pre')).find(
+      (el) => el.textContent === 'ls -la',
+    )!;
+    expect(commandPre).toBeTruthy();
+  });
+
+  it('neutralises bidi and C0 controls in the generic content block', () => {
+    // #13566 named three sites. The command block, the exec warnings and the
+    // description were sanitised by #13578; this `<pre>` — rendered for any
+    // approval that shows content without being an exec one, and reused as the
+    // body, the tooltip and the `aria-describedby` target — was still raw.
+    const craftedContent = [
+      'Writes to notes\u202e.txt', // U+202E RIGHT-TO-LEFT OVERRIDE
+      'then \u2066--force\u2069', // bidi isolates
+      'and \u001b[31mstops\u001b[0m\tthere', // C0 ANSI escape, tab kept
+    ].join('\n');
+    render(undefined, {
+      id: 'req-13566-content',
+      toolName: 'write_file',
+      title: 'write_file',
+      content: [{ type: 'text', text: craftedContent }],
+      options: [
+        { id: 'proceed', label: 'Proceed', kind: 'allow_once' },
+        { id: 'reject', label: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    const contentPre = Array.from(container!.querySelectorAll('pre')).find(
+      (el) => el.textContent!.includes('Writes to notes'),
+    )!;
+    expect(contentPre).toBeTruthy();
+    const rendered = contentPre.textContent!;
+    expect(rendered).not.toContain('\u202e');
+    expect(rendered).not.toContain('\u2066');
+    expect(rendered).not.toContain('\u2069');
+    expect(rendered).not.toContain('\u001b');
+    // `\n` and `\t` stay unescaped so the block stays legible.
+    expect(rendered).toBe(
+      [
+        'Writes to notes\\u202e.txt',
+        'then \\u2066--force\\u2069',
+        'and \\u001b[31mstops\\u001b[0m\tthere',
+      ].join('\n'),
+    );
+    // The tooltip must not re-introduce the raw payload either.
+    expect(contentPre.getAttribute('title')).toBe(rendered);
+  });
+
+  it('neutralises bidi and C0 controls in the goal approval body', () => {
+    const craftedObjective = [
+      'Outcome: Audit \u202eopen PRs.',
+      'Done when: Every PR has \u001b[31mevidence\u001b[0m\u0007.',
+      'Must not: Push or comment.',
+    ].join('\n');
+    render(false, {
+      ...goalRequest,
+      id: 'crafted-goal',
+      rawInput: { objective: craftedObjective },
+      content: [{ type: 'text', text: craftedObjective }],
+    });
+
+    const panel = container!.querySelector('[role="alertdialog"]')!;
+    const describedText = panel
+      .getAttribute('aria-describedby')!
+      .split(' ')
+      .map((id) => document.getElementById(id)?.textContent ?? '')
+      .join(' ');
+    expect(describedText).not.toContain('\u202e');
+    expect(describedText).not.toContain('\u001b');
+    expect(describedText).not.toContain('\u0007');
+    expect(describedText).toContain('Audit \\u202eopen PRs.');
+
+    switchGoalTab('full');
+    const fullText = container!.querySelector(
+      '[role="tabpanel"][data-state="active"]',
+    )!.textContent!;
+    expect(fullText).not.toContain('\u202e');
+    expect(fullText).not.toContain('\u001b');
+    expect(fullText).not.toContain('\u0007');
+    expect(fullText).toContain('Audit \\u202eopen PRs.');
+  });
+
+  it('neutralises controls in the goal replacement notice', () => {
+    const craftedNotice = 'Replace paused goal\u202e with this one?\u001b[31m';
+    render(false, {
+      ...goalRequest,
+      id: 'crafted-goal-notice',
+      rawInput: { objective: goalObjective },
+      content: [{ type: 'text', text: `${craftedNotice}\n\n${goalObjective}` }],
+    });
+
+    const notice = container!.querySelector('[class*="goalNotice"]')!;
+    expect(notice.textContent).toBe(
+      'Replace paused goal\\u202e with this one?\\u001b[31m',
+    );
+  });
+
+  it('neutralises controls in the edit diff path', () => {
+    const craftedPath = 'src/\u202eevil\u001b[31m\u0007.ts';
+    render(false, {
+      id: 'req-crafted-diff',
+      toolName: 'edit',
+      title: 'Edit',
+      content: [
+        {
+          type: 'diff',
+          path: craftedPath,
+          oldText: 'before',
+          newText: 'after',
+        },
+      ],
+      options: [
+        { id: 'proceed', label: 'Proceed', kind: 'allow_once' },
+        { id: 'reject', label: 'Reject', kind: 'reject_once' },
+      ],
+    });
+
+    const path = container!.querySelector('[aria-label="File diff"]')!
+      .parentElement!.parentElement!.firstElementChild!;
+    expect(path.textContent).toBe('src/\\u202eevil\\u001b[31m\\u0007.ts');
+  });
+
+  it('renders exec warnings alongside the command block', () => {
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-monitor',
+        kind: 'permission',
+        requestId: 'request-monitor',
+        sessionId: 'session-monitor',
+        title: 'monitor: ls $(pwd)',
+        options: [],
+        toolCall: {
+          kind: 'execute',
+          _meta: { toolName: 'monitor' },
+          rawInput: { command: 'ls $(pwd)' },
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: 'Command substitution detected: $(pwd)',
+              },
+            },
+          ],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    render(undefined, { ...adapted, options: request.options });
+    const blocks = Array.from(container!.querySelectorAll('pre')).map(
+      (el) => el.textContent,
+    );
+    expect(blocks).toContain('ls $(pwd)');
+    expect(blocks).toContain('Command substitution detected: $(pwd)');
+    const describedBy = container!
+      .querySelector('[role="alertdialog"]')
+      ?.getAttribute('aria-describedby');
+    for (const el of Array.from(container!.querySelectorAll('pre'))) {
+      expect(describedBy).toContain(el.id);
+    }
+  });
+
+  it('keeps the complete literal parameter body available without interpreting markup', () => {
+    const input = {
+      content: '<b>' + '😀'.repeat(3970) + '\n LAST_CHARACTER </b>  ',
+    };
+    render(undefined, {
+      ...request,
+      title: 'Save',
+      contentIsInput: true,
+      content: [{ type: 'text', text: JSON.stringify(input, null, 2) }],
+    });
+    const preview = container!.querySelector('pre');
+    expect(JSON.parse(preview?.textContent ?? '')).toEqual(input);
+    expect(preview?.querySelector('b')).toBeNull();
+  });
+
+  it('explains Shell commands through session generation', async () => {
+    const generateContent = vi.fn(async function* () {
+      yield {
+        v: 1 as const,
+        type: 'delta' as const,
+        requestId: 'explain-1',
+        seq: 0,
+        text: '该命令会删除临时数据。',
+      };
+      yield {
+        v: 1 as const,
+        type: 'done' as const,
+        requestId: 'explain-1',
+        model: 'fast-model',
+        modelSource: 'fast' as const,
+        inputTokens: 10,
+        outputTokens: 6,
+      };
+    });
+    render(undefined, execRequest, undefined, 'zh-CN', generateContent);
+
+    const explain =
+      container!.querySelector<HTMLButtonElement>('button[title="解释"]');
+    expect(explain?.textContent).toContain('解释');
+
+    await act(async () => explain?.click());
+
+    expect(generateContent).toHaveBeenCalledWith(
+      expect.stringContaining('rm -rf /tmp/data'),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(generateContent.mock.calls[0]?.[0]).toContain('Simplified Chinese');
+    expect(document.body.textContent).toContain('该命令会删除临时数据。');
+
+    const popover = document.body.querySelector(
+      '[data-approval-shortcuts-ignore]:not(button)',
+    )!;
+    pressKey(popover, '1');
+    pressKey(popover, 'Escape');
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('sizes the explanation popover with a width utility instead of w-72', async () => {
+    render(undefined, execRequest, undefined, 'en', async function* () {});
+
+    await act(async () =>
+      container!
+        .querySelector<HTMLButtonElement>('button[title="Explain"]')
+        ?.click(),
+    );
+
+    const popover = document.body.querySelector<HTMLElement>(
+      '[data-slot="popover-content"]',
+    )!;
+    expect(popover.className).toContain('w-[min(480px,calc(100vw-32px))]');
+    expect(popover.className).not.toContain('w-72');
+  });
+
+  it('only offers explanations for Shell commands', () => {
+    const generateContent = async function* () {};
+    render(undefined, request, undefined, 'en', generateContent);
+
+    expect(container!.querySelector('button[title="Explain"]')).toBeNull();
+  });
+
+  it('resets an open explanation when a new request arrives', async () => {
+    const generateContent = vi.fn(async function* (prompt: string) {
+      yield {
+        v: 1 as const,
+        type: 'delta' as const,
+        requestId: 'explain-reset',
+        seq: 0,
+        text: prompt.includes('pwd') ? 'New explanation' : 'Old explanation',
+      };
+      yield {
+        v: 1 as const,
+        type: 'done' as const,
+        requestId: 'explain-reset',
+        model: 'fast-model',
+        modelSource: 'fast' as const,
+      };
+    });
+    render(undefined, execRequest, undefined, 'en', generateContent);
+
+    await act(async () =>
+      container!
+        .querySelector<HTMLButtonElement>('button[title="Explain"]')
+        ?.click(),
+    );
+    expect(document.body.textContent).toContain('Old explanation');
+
+    rerender(
+      true,
+      {
+        ...execRequest,
+        id: 'req-exec-2',
+        rawInput: { command: 'pwd', description: 'Print directory' },
+      },
+      undefined,
+      'en',
+      generateContent,
+    );
+    expect(document.body.textContent).not.toContain('Old explanation');
+
+    await act(async () =>
+      container!
+        .querySelector<HTMLButtonElement>('button[title="Explain"]')
+        ?.click(),
+    );
+    expect(document.body.textContent).toContain('New explanation');
+  });
+
+  it('keeps Escape rejection when the closed explanation trigger is focused', () => {
+    render(undefined, execRequest, undefined, 'en', async function* () {});
+    const explain = container!.querySelector<HTMLButtonElement>(
+      'button[title="Explain"]',
+    )!;
+    explain.focus();
+
+    pressKey(explain, 'Escape');
+
+    expect(onConfirm).toHaveBeenCalledWith('req-exec', 'reject');
+  });
+
   it('shows the active Todo workflow before exiting Plan Mode', () => {
     render(undefined, planRequest, [
       { id: 'prepare', content: 'Prepare', status: 'completed' },
@@ -135,6 +1120,144 @@ describe('ToolApproval accessibility', () => {
     expect(container!.textContent).toContain(
       'Implement the approved workflow.',
     );
+  });
+
+  it('localizes Workflow approval without changing ordinary approvals', () => {
+    const planTodos = [
+      { id: 'review', content: 'Review', status: 'pending' as const },
+    ];
+    render(undefined, planRequest, planTodos, 'zh-CN');
+
+    expect(container!.textContent).toContain('计划并审阅');
+    expect(container!.textContent).toContain('确认计划并开始协作？');
+    expect(optionLabels()).toEqual(['继续完善计划', '确认并开始']);
+
+    rerender(undefined, planRequest, planTodos, 'en');
+    expect(container!.textContent).toContain('Plan & Review');
+    expect(container!.textContent).toContain(
+      'Confirm the plan and start collaboration?',
+    );
+    expect(optionLabels()).toEqual(['Continue planning', 'Confirm and start']);
+
+    rerender(undefined, request, undefined, 'zh-CN');
+    expect(container!.textContent).toContain('是否继续？');
+    expect(container!.textContent).not.toContain('确认计划并开始协作？');
+  });
+
+  it('blocks plan handoff clicks and shortcuts while disabled, then allows confirmation', () => {
+    render(undefined, request, undefined, 'en', undefined, undefined, true);
+    act(() => optionButtons()[1].click());
+    pressKey(container!.querySelector('[role="alertdialog"]')!, '2');
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(optionButtons().every((button) => button.disabled)).toBe(true);
+    rerender(undefined, request, undefined, 'en', undefined, undefined, false);
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledWith(request.id, 'proceed');
+  });
+
+  it('re-arms a plan handoff after the parent rejects a same-tick busy confirmation', async () => {
+    onConfirm.mockRejectedValueOnce(
+      new Error('Approval mode is still pending'),
+    );
+    render();
+    await act(async () => optionButtons()[1].click());
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the latest execution permission without automatically approving the plan', () => {
+    const req: PermissionRequest = {
+      ...planRequest,
+      options: [
+        { id: 'restore_previous', label: 'Restore YOLO', kind: 'allow_once' },
+        { id: 'proceed_always', label: 'Auto edits', kind: 'allow_always' },
+        { id: 'proceed_once', label: 'Default', kind: 'allow_once' },
+        { id: 'cancel', label: 'Cancel', kind: 'reject_once' },
+      ],
+    };
+    render(undefined, req, undefined, 'en', undefined, 'yolo');
+    expect(optionLabels()).toEqual([
+      'Continue planning',
+      'Approve and execute · Full Access',
+    ]);
+    rerender(undefined, req, undefined, 'en', undefined, 'default');
+    expect(optionLabels()).toEqual([
+      'Continue planning',
+      'Approve and execute · Ask Approval',
+    ]);
+    expect(onConfirm).not.toHaveBeenCalled();
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledWith(req.id, 'restore_previous');
+  });
+
+  it('does not invent a plan approval option missing from the server request', () => {
+    render(undefined, planRequest, undefined, 'en', undefined, 'yolo');
+    expect(optionButtons().map((button) => button.dataset.optionId)).toEqual([
+      'reject',
+    ]);
+    act(() => optionButtons()[0].click());
+    expect(onConfirm).toHaveBeenCalledWith(planRequest.id, 'reject');
+  });
+  it('labels the Managed allow/deny plan options with the frozen execution policy', () => {
+    const req = {
+      ...planRequest,
+      options: [
+        { id: 'allow', label: 'Allow', kind: 'allow_once' as const },
+        { id: 'deny', label: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    render(undefined, req, undefined, 'en', undefined, 'yolo');
+    expect(optionButtons().map((button) => button.dataset.optionId)).toEqual([
+      'deny',
+      'allow',
+    ]);
+    expect(container!.textContent).toContain('Full Access');
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledWith(req.id, 'allow');
+  });
+
+  it('keeps ordinary tool permissions unchanged when a plan execution mode is supplied', () => {
+    render(undefined, request, undefined, 'en', undefined, 'yolo');
+    expect(optionButtons().map((button) => button.dataset.optionId)).toEqual([
+      'reject',
+      'proceed',
+    ]);
+  });
+
+  it('keeps restore_previous distinct from confirm in a Workflow approval', () => {
+    // The production exit_plan_mode option set: two `allow_once` options whose
+    // outcomes differ materially, so they must never share one label.
+    const productionPlanRequest: PermissionRequest = {
+      ...planRequest,
+      options: [
+        {
+          id: 'restore_previous',
+          label: 'Yes, restore previous mode (yolo)',
+          kind: 'allow_once',
+        },
+        {
+          id: 'proceed_always',
+          label: 'Yes, and auto-accept edits',
+          kind: 'allow_always',
+        },
+        {
+          id: 'proceed_once',
+          label: 'Yes, and manually approve edits',
+          kind: 'allow_once',
+        },
+        { id: 'cancel', label: 'No, keep planning (esc)', kind: 'reject_once' },
+      ],
+    };
+    render(undefined, productionPlanRequest, [
+      { id: 'review', content: 'Review', status: 'pending' },
+    ]);
+
+    const labels = optionLabels();
+    expect(labels).toContain('Confirm and start');
+    expect(new Set(labels).size).toBe(labels.length);
+    expect(
+      labels.filter((label) => label === 'Confirm and start'),
+    ).toHaveLength(1);
   });
 
   it('keeps the text-only Plan Mode approval when there are no Todos', () => {
@@ -374,6 +1497,7 @@ describe('ToolApproval accessibility', () => {
 
   it('confirms the clicked option', () => {
     render(undefined);
+    expect(menuTrigger()).toBeNull();
     act(() => {
       optionButtons()[1]!.click();
     });
@@ -382,7 +1506,7 @@ describe('ToolApproval accessibility', () => {
 
   it.each([
     ['en' as const, 'Yes, allow once', 'Allow once and switch to Default mode'],
-    ['zh-CN' as const, '是，允许一次', '允许一次并切换到默认模式'],
+    ['zh-CN' as const, '允许一次', '允许一次并切换到默认模式'],
   ])(
     'distinguishes the switch-to-default approval in %s',
     (language, allowOnceLabel, switchLabel) => {
@@ -407,13 +1531,15 @@ describe('ToolApproval accessibility', () => {
         language,
       );
 
-      expect(optionLabels()).toEqual([
-        expect.stringContaining(allowOnceLabel),
-        expect.stringContaining(switchLabel),
+      expect(optionLabels()).toEqual([allowOnceLabel]);
+      const items = openApprovalMenu();
+      expect(items.map((item) => item.textContent)).toEqual([
+        allowOnceLabel,
+        switchLabel,
       ]);
 
       act(() => {
-        optionButtons()[1]!.click();
+        items[1].click();
       });
       expect(onConfirm).toHaveBeenCalledWith(
         'req-1',
@@ -421,6 +1547,28 @@ describe('ToolApproval accessibility', () => {
       );
     },
   );
+
+  it('styles the approval dropdown menu with the card font and content width', () => {
+    render(undefined, scopedRequest);
+    const items = openApprovalMenu();
+    const menu = document.body.querySelector<HTMLElement>(
+      '[data-slot="dropdown-menu-content"]',
+    );
+    expect(menu).not.toBeNull();
+    expect(menu?.className).toContain('font-sans');
+    expect(menu?.className).toContain('w-max');
+    expect(menu?.className).toContain('approvalMenu');
+    expect(menu?.className).not.toContain(
+      'w-(--radix-dropdown-menu-trigger-width)',
+    );
+    expect(items.length).toBeGreaterThan(0);
+    for (const item of items) {
+      expect(item.className).toContain('text-xs');
+      expect(item.className).toContain('font-medium');
+      expect(item.className).toContain('approvalMenuItem');
+      expect(item.className).not.toContain('text-sm');
+    }
+  });
 
   it('confirms by digit shortcut, scoped to the panel', () => {
     render(undefined);
@@ -434,6 +1582,89 @@ describe('ToolApproval accessibility', () => {
     render(undefined);
     pressKey(optionButtons()[0]!, 'Escape');
     expect(onConfirm).toHaveBeenCalledWith('req-1', 'reject');
+  });
+
+  it.each(['proceed_always_user', 'proceed_always_project'])(
+    'submits %s only on menu selection and guards duplicate approval',
+    (scope) => {
+      render(undefined, scopedRequest);
+      const [reject, allow] = optionButtons();
+      expect(document.activeElement).toBe(reject);
+      pressKey(reject, '3');
+      const item = openApprovalMenu().find(
+        (option) => option.dataset.optionId === scope,
+      )!;
+      expect(onConfirm).not.toHaveBeenCalled();
+      pressKey(item, '2');
+      expect(onConfirm).not.toHaveBeenCalled();
+      act(() => {
+        item.click();
+        allow.click();
+      });
+      expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+        scopedRequest.id,
+        scope,
+      );
+    },
+  );
+
+  it('disables all approval controls and clears the menu on request replacement', () => {
+    render(
+      undefined,
+      scopedRequest,
+      undefined,
+      'en',
+      undefined,
+      undefined,
+      true,
+    );
+    expect(menuTrigger().disabled).toBe(true);
+    expect(openApprovalMenu()).toHaveLength(0);
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    rerender(undefined, scopedRequest);
+    expect(openApprovalMenu()).toHaveLength(3);
+    rerender(undefined, { ...scopedRequest, id: 'next' });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(optionButtons()[0]);
+    expect(onConfirm).not.toHaveBeenCalled();
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith('next', 'proceed');
+  });
+
+  it('keeps unclassified choices and distinct rejection scopes available', () => {
+    render(undefined, {
+      ...scopedRequest,
+      options: [
+        ...scopedRequest.options,
+        { id: 'never', label: 'Never allow', kind: 'reject_always' },
+        { id: 'custom', label: 'Custom decision' },
+      ],
+    });
+    expect(menuTrigger()).toBeNull();
+    expect(optionButtons().map((option) => option.dataset.optionId)).toEqual([
+      'reject',
+      'never',
+      'proceed_always_user',
+      'proceed_always_project',
+      'proceed',
+      'custom',
+    ]);
+    act(() => optionButtons()[1].click());
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith(request.id, 'never');
+  });
+
+  it('focuses the menu when no direct decision is offered', () => {
+    render(undefined, {
+      ...scopedRequest,
+      options: scopedRequest.options.filter(
+        (option) => option.kind === 'allow_always',
+      ),
+    });
+    expect(optionButtons()).toHaveLength(0);
+    expect(document.activeElement).toBe(menuTrigger());
+    expect(openApprovalMenu()).toHaveLength(2);
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 
   it('moves focus between options with arrow keys (roving tabindex)', () => {
@@ -519,14 +1750,13 @@ describe('ToolApproval accessibility', () => {
     const opts = optionButtons();
     expect(opts.map((o) => o.getAttribute('data-option-id'))).toEqual([
       'cancel',
-      'proceed_always_user',
-      'proceed_always_project',
       'proceed_once',
     ]);
     // Launching the agent is the proposed next action: focus and initial
     // selection land on the one-shot allow instead of the reject button.
-    expect(document.activeElement).toBe(opts[3]);
-    expect(opts[3]!.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(opts[1]);
+    // The VS Code host finds the selected action by its tab index.
+    expect(opts.map((option) => option.tabIndex)).toEqual([-1, 0]);
   });
 
   it('defaults an agent-launch dialog to Reject when no one-shot allow exists', () => {
@@ -555,6 +1785,11 @@ describe('ToolApproval accessibility', () => {
     expect(opts[0]!.getAttribute('data-option-id')).toBe('cancel');
     expect(document.activeElement).toBe(opts[0]);
     expect(opts[0]!.tabIndex).toBe(0);
+    expect(opts).toHaveLength(1);
+    expect(openApprovalMenu().map((option) => option.dataset.optionId)).toEqual(
+      ['proceed_always_user', 'proceed_always_project'],
+    );
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 
   it('leaves Enter to native button activation (no double-press guard)', () => {
@@ -595,14 +1830,11 @@ describe('ToolApproval accessibility', () => {
   });
 
   it.each([
-    [
-      'en' as const,
-      ['Reject', 'Yes, restore previous mode', 'Yes, allow once'],
-    ],
-    ['zh-CN' as const, ['拒绝', '是，恢复之前的模式', '是，允许一次']],
+    ['en' as const, 'Reject', 'Yes, allow once', 'Yes, restore previous mode'],
+    ['zh-CN' as const, '拒绝', '允许一次', '是，恢复之前的模式'],
   ])(
-    'renders plan-mode allow_once options as distinct, localized buttons in %s',
-    (language, expectedLabels) => {
+    'keeps manual approval primary and localizes the plan menu in %s',
+    (language, rejectLabel, allowLabel, restoreLabel) => {
       // plan mode emits two allow_once options (restore_previous +
       // proceed_once). They must stay distinct AND both localize: before
       // restore_previous got its own i18n key, zh-CN leaked the English server
@@ -610,8 +1842,7 @@ describe('ToolApproval accessibility', () => {
       render(
         undefined,
         {
-          id: 'req-plan',
-          content: [],
+          ...planRequest,
           options: [
             {
               id: 'restore_previous',
@@ -630,13 +1861,21 @@ describe('ToolApproval accessibility', () => {
         language,
       );
       const opts = optionButtons();
-      expect(opts).toHaveLength(3);
       expect(opts.map((o) => o.getAttribute('data-option-id'))).toEqual([
         'reject',
-        'restore_previous',
         'proceed_once',
       ]);
-      expect(optionLabels()).toEqual(expectedLabels);
+      expect(optionLabels()).toEqual([rejectLabel, allowLabel]);
+      const items = openApprovalMenu();
+      expect(items.map((option) => option.textContent)).toEqual([
+        allowLabel,
+        restoreLabel,
+      ]);
+      act(() => items[1].click());
+      expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
+        planRequest.id,
+        'restore_previous',
+      );
     },
   );
 
@@ -668,8 +1907,8 @@ describe('ToolApproval accessibility', () => {
         { id: 'reject', label: 'Reject', kind: 'reject_once' },
       ],
     });
-    expect(optionLabels()).toEqual([
-      'Reject',
+    expect(optionLabels()).toEqual(['Reject', 'Yes, allow once']);
+    expect(openApprovalMenu().map((option) => option.textContent)).toEqual([
       'Yes, allow once',
       'Yes, allow once',
     ]);
@@ -685,7 +1924,11 @@ describe('ToolApproval accessibility', () => {
         { id: 'reject', label: 'Reject', kind: 'reject_once' },
       ],
     });
-    expect(optionLabels()).toEqual(['Reject', 'Allow A', 'Allow B']);
+    expect(optionLabels()).toEqual(['Reject', 'Allow A']);
+    expect(openApprovalMenu().map((option) => option.textContent)).toEqual([
+      'Allow A',
+      'Allow B',
+    ]);
   });
 
   it('re-enables confirmation when a new request arrives', () => {
@@ -697,6 +1940,56 @@ describe('ToolApproval accessibility', () => {
     act(() => optionButtons()[1]!.click());
     expect(onConfirm).toHaveBeenCalledTimes(2);
     expect(onConfirm).toHaveBeenLastCalledWith('req-2', 'proceed');
+  });
+
+  it('re-enables confirmation when submission rejects', async () => {
+    onConfirm
+      .mockRejectedValueOnce(new Error('submit failed'))
+      .mockResolvedValueOnce(undefined);
+    render(undefined);
+
+    act(() => optionButtons()[1]!.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => optionButtons()[1]!.click());
+
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not re-arm the submit guard on a stale rejection from a previous request', async () => {
+    let rejectStale: ((err: Error) => void) | undefined;
+    const staleSubmission = new Promise<void>((_resolve, reject) => {
+      rejectStale = reject;
+    });
+    const successorSubmission = new Promise<void>(() => {});
+    onConfirm
+      .mockReturnValueOnce(staleSubmission)
+      .mockReturnValueOnce(successorSubmission);
+    render(undefined);
+
+    // Confirm request A; its submission stays in flight.
+    act(() => optionButtons()[1]!.click());
+    expect(onConfirm).toHaveBeenCalledWith('req-1', 'proceed');
+
+    // The daemon replaces A with request B (this instance is reused — no key
+    // at the mount sites); the id-keyed reset effect re-arms the guard, and
+    // confirming B arms it again while B's submission is in flight.
+    rerender(undefined, { ...request, id: 'req-2' });
+    act(() => optionButtons()[1]!.click());
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+    expect(onConfirm).toHaveBeenLastCalledWith('req-2', 'proceed');
+
+    // A's stale submission rejects late (the daemon answers duplicates with
+    // "No pending permission request"). It must not disarm B's guard.
+    await act(async () => {
+      rejectStale?.(new Error('No pending permission request'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => optionButtons()[0]!.click());
+
+    expect(onConfirm).toHaveBeenCalledTimes(2);
   });
 
   it('does not re-arm the submit guard when the same request changes options', () => {
@@ -723,5 +2016,528 @@ describe('ToolApproval accessibility', () => {
     });
     act(() => optionButtons()[0]!.click());
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+const goalObjective =
+  'Outcome: Audit open PRs. Done when: Every PR has evidence. Must not: Push or comment. Budget: 20 turns. On block: Report missing access. Context: Preserve the exact budget assumption.';
+const goalNotice =
+  'Replace the paused Goal and start working toward this objective?';
+const goalRequest: PermissionRequest = {
+  ...request,
+  id: 'goal-request',
+  toolName: 'propose_goal',
+  title: `Propose Goal: ${goalObjective}`,
+  rawInput: { objective: goalObjective },
+  content: [{ type: 'text', text: `${goalNotice}\n\n${goalObjective}` }],
+};
+
+function switchGoalTab(value: string) {
+  const tab =
+    container!.querySelectorAll<HTMLButtonElement>('[role="tab"]')[
+      value === 'full' ? 1 : 0
+    ];
+  act(() => {
+    tab.dispatchEvent(
+      new MouseEvent('mousedown', { bubbles: true, button: 0 }),
+    );
+  });
+}
+
+describe('goal approval', () => {
+  it('formats the draft without hiding constraints or the replacement notice', () => {
+    render(false, goalRequest, undefined, 'zh-CN');
+    expect(container!.textContent).toContain('确认会话目标');
+    expect(container!.textContent).toContain('设置并继续');
+    expect(container!.textContent).toContain('暂不设置');
+    expect(container!.textContent).toContain(goalNotice);
+    expect(container!.textContent).toContain('Push or comment.');
+    expect(container!.textContent).toContain(
+      'Preserve the exact budget assumption.',
+    );
+    expect(container!.textContent).not.toContain('Propose Goal:');
+    expect(container!.querySelector('pre')).toBeNull();
+    switchGoalTab('full');
+    expect(
+      container!.querySelector('[role="tabpanel"][data-state="active"]')!
+        .textContent,
+    ).toBe(`${goalNotice}\n\n${goalObjective}`);
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('retains arbitrary objectives and fallback confirmation content', () => {
+    render(false, { ...goalRequest, rawInput: undefined });
+    expect(container!.textContent!.split(goalNotice)).toHaveLength(2);
+    switchGoalTab('full');
+    expect(
+      container!.querySelector('[role="tabpanel"][data-state="active"]')!
+        .textContent,
+    ).toBe(`${goalNotice}\n\n${goalObjective}`);
+    rerender(false, {
+      ...goalRequest,
+      id: 'plain',
+      rawInput: { objective: '原样保留\n  command --flag' },
+      content: [],
+    });
+    expect(
+      container!.querySelector('[role="tabpanel"][data-state="active"]')!
+        .textContent,
+    ).toBe('原样保留\n  command --flag');
+  });
+
+  it('does not invoke approval shortcuts while reading goal tabs or text', () => {
+    render(false, goalRequest);
+    const panel = container!.querySelector(
+      '[role="tabpanel"][data-state="active"]',
+    )!;
+    act(() => {
+      for (const key of ['1', '2', 'j', 'k', 'Home', 'End', 'Escape']) {
+        panel.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true }),
+        );
+      }
+    });
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('disables duplicate submissions and retains the full view when retrying', async () => {
+    let fail!: (reason: Error) => void;
+    onConfirm.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    render(false, goalRequest);
+    switchGoalTab('full');
+    const approve = container!.querySelector<HTMLButtonElement>(
+      '[data-option-id="proceed"]',
+    )!;
+    act(() => {
+      approve.click();
+      approve.click();
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(approve.disabled).toBe(true);
+    await act(async () => {
+      fail(new Error('offline'));
+    });
+    expect(approve.disabled).toBe(false);
+    expect(container!.querySelector('[role="alert"]')!.textContent).toContain(
+      'Please try again',
+    );
+    expect(
+      container!.querySelector('[role="tab"][data-state="active"]')!
+        .textContent,
+    ).toBe('Full content');
+    act(() => approve.click());
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+    expect(onConfirm).toHaveBeenLastCalledWith('goal-request', 'proceed');
+  });
+
+  it('rearms synchronous failures and ignores late rejection of an older request', async () => {
+    onConfirm.mockImplementationOnce(() => {
+      throw new Error('offline');
+    });
+    render(false, goalRequest);
+    act(() =>
+      container!
+        .querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .click(),
+    );
+    expect(container!.querySelector('[role="alert"]')).not.toBeNull();
+    let fail!: (reason: Error) => void;
+    onConfirm.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    act(() =>
+      container!
+        .querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .click(),
+    );
+    rerender(false, { ...goalRequest, id: 'next-goal' });
+    act(() =>
+      container!
+        .querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .click(),
+    );
+    await act(async () => {
+      fail(new Error('old request'));
+    });
+    expect(
+      container!.querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .disabled,
+    ).toBe(true);
+    expect(container!.querySelector('[role="alert"]')).toBeNull();
+  });
+});
+
+describe('successive goal approvals', () => {
+  it('focuses the safe default when a pending request is replaced', () => {
+    render(true, goalRequest);
+    act(() =>
+      container!
+        .querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .click(),
+    );
+    expect(
+      container!.querySelector<HTMLButtonElement>('[data-option-id="proceed"]')!
+        .disabled,
+    ).toBe(true);
+    rerender(true, { ...goalRequest, id: 'new-goal' });
+    expect(document.activeElement).toBe(
+      container!.querySelector('[data-option-id="reject"]'),
+    );
+    expect(
+      container!.querySelector<HTMLButtonElement>('[data-option-id="reject"]')!
+        .disabled,
+    ).toBe(false);
+  });
+});
+
+describe('goal approval objective whitespace', () => {
+  it('does not repeat an objective trimmed by the confirmation producer', () => {
+    render(false, {
+      ...goalRequest,
+      rawInput: { objective: `  ${goalObjective}\n` },
+    });
+    expect(container!.textContent!.split('Audit open PRs.')).toHaveLength(2);
+    expect(container!.textContent).toContain(goalNotice);
+    switchGoalTab('full');
+    expect(
+      container!.querySelector('[role="tabpanel"][data-state="active"]')!
+        .textContent,
+    ).toBe(`${goalNotice}\n\n${goalObjective}`);
+  });
+});
+
+describe('floating variant scroll layout', () => {
+  // Regression guard for the nested-scrollbar bug: in the floating card the
+  // diff line list must defer its scroll to the card's content region (one
+  // scroll container, decision buttons pinned) instead of capping itself at
+  // 400px with a second scrollbar.
+  function renderVariant(
+    variant: 'inline' | 'floating',
+    leadingContent: unknown[] = [],
+  ): void {
+    const adapted = extractPendingPermission([
+      {
+        id: 'permission-edit-float',
+        kind: 'permission',
+        requestId: 'request-edit-float',
+        sessionId: 'session-edit-float',
+        title: 'Edit: /outside/example.txt',
+        options: [],
+        toolCall: {
+          kind: 'edit',
+          _meta: { toolName: 'replace' },
+          content: [
+            ...leadingContent,
+            {
+              type: 'diff',
+              path: '/outside/example.txt',
+              oldText: 'before',
+              newText: 'after',
+            },
+          ],
+        },
+        preview: { kind: 'generic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ])!;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <WebShellCustomizationProvider
+          value={{ hostOwnsEditDiffPreview: false }}
+        >
+          <I18nProvider language="en">
+            <ToolApproval
+              request={{ ...adapted, options: request.options }}
+              onConfirm={onConfirm}
+              variant={variant}
+            />
+          </I18nProvider>
+        </WebShellCustomizationProvider>,
+      ),
+    );
+  }
+
+  it('lets the diff lines fill the card content region', () => {
+    renderVariant('floating');
+    const dialog = container!.querySelector('[role="alertdialog"]')!;
+    const diffRegion = dialog.querySelector<HTMLElement>(
+      '[aria-label="File diff"]',
+    )!;
+    // The keyboard-inspect path stays intact: the line list is still the
+    // focusable diff region.
+    expect(diffRegion.tabIndex).toBe(0);
+    // ...and it defers its scroll to the region instead of adding a nested
+    // scrollbar of its own.
+    expect(diffRegion.className).toContain('linesFill');
+    // The content region wrapping the diff is a direct child of the card, so
+    // the sheet's flex budget — not a sheet-level scrollbar — absorbs the
+    // diff.
+    const wrapper = diffRegion.closest<HTMLElement>('[data-plan-interactive]')!;
+    expect(wrapper.parentElement).toBe(dialog);
+  });
+
+  it('keeps the exec command region a direct child of the floating sheet', () => {
+    // The `.floating > .code` half of the scroll-region rule (pinned as CSS
+    // text in ToolApproval.css.test.ts) rests on a DOM premise: the command
+    // wrapper is a direct child of the panel that carries .floating. Shell
+    // command approvals are the common floating case, so guard the premise
+    // with a render: wrap the region in one more element and the child
+    // combinator stops matching, the command no longer absorbs the sheet's
+    // overflow, and the decision buttons are clipped again.
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <I18nProvider language="en">
+          <ToolApproval
+            request={execRequest}
+            onConfirm={onConfirm}
+            variant="floating"
+          />
+        </I18nProvider>,
+      ),
+    );
+    const dialog = container!.querySelector('[role="alertdialog"]')!;
+    expect(dialog.classList.contains(styles.floating)).toBe(true);
+    expect(
+      Array.from(dialog.children).some((el) =>
+        el.classList.contains(styles.code),
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps every region of a compound card a floored direct child of the sheet', () => {
+    // The issue's own reproduction: an outside-workspace write emits a warning
+    // text block before the diff block, so the card renders two sibling
+    // regions. Both must be direct children of the sheet, outside the
+    // .planContent exemption, so `.floating > .content:not(.planContent)`
+    // gives each one the 3.5em floor (pinned in ToolApproval.css.test.ts) and
+    // the warning cannot be squeezed below a readable height by the diff.
+    renderVariant('floating', [
+      {
+        type: 'content',
+        content: { type: 'text', text: 'Path is outside the workspace' },
+      },
+    ]);
+    const dialog = container!.querySelector('[role="alertdialog"]')!;
+    const regions = Array.from(dialog.children).filter((el) =>
+      el.classList.contains(styles.content),
+    );
+    expect(regions).toHaveLength(2);
+    for (const region of regions) {
+      expect(region.classList.contains(styles.planContent)).toBe(false);
+    }
+    expect(regions[0]!.textContent).toBe('Path is outside the workspace');
+    expect(regions[1]!.hasAttribute('data-plan-interactive')).toBe(true);
+  });
+
+  it('keeps the inline card self-scrolling', () => {
+    renderVariant('inline');
+    const diffRegion = container!.querySelector<HTMLElement>(
+      '[aria-label="File diff"]',
+    )!;
+    expect(diffRegion.className).not.toContain('linesFill');
+  });
+});
+
+describe('ToolApproval RTL description isolation', () => {
+  it('isolates a machine tool title in the description under an RTL UI', () => {
+    // The transcript row for the same call wraps the daemon title in
+    // MachineText; the approval card must not bidi-reorder the very string
+    // the user is asked to approve.
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'write_file',
+        title: 'Writing to مجلد/ملف.ts',
+        rawInput: { file_path: 'مجلد/ملف.ts', content: 'x' },
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi[dir="ltr"]')?.textContent).toBe(
+      'Writing to مجلد/ملف.ts',
+    );
+  });
+
+  it('isolates the description when the request carries machine provenance', () => {
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'write_file',
+        title: 'WriteFile: مجلد/ملف.ts',
+        titleIsMachine: true,
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi[dir="ltr"]')?.textContent).toBe(
+      'WriteFile: مجلد/ملف.ts',
+    );
+  });
+
+  it('isolates a decorated shell command the producer stamped as machine text', () => {
+    // core decorates the command with ` [timeout: …ms]` / ` [in …]` /
+    // ` [background]`; the card shows that whole title, so the provenance the
+    // producer stamps must isolate it rather than the browser re-deriving it.
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'run_shell_command',
+        title: 'npm test [timeout: 60000ms]',
+        titleIsMachine: true,
+        rawInput: { command: 'npm test', timeout: 60000 },
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi[dir="ltr"]')?.textContent).toBe(
+      'npm test [timeout: 60000ms]',
+    );
+  });
+
+  // Legacy rows and older daemons carry no flag, so the card falls back to the
+  // transcript heuristic. core interpolates the directory raw and keeps every
+  // decoration it appends, while the browser rebuilds a friendly directory and
+  // drops the timeout, so the heuristic must accept the producer's framing.
+  it.each([
+    {
+      name: 'timeout',
+      toolName: 'run_shell_command',
+      title: 'Shell: npm test [timeout: 60000ms]',
+      rawInput: { command: 'npm test', timeout: 60000 },
+    },
+    {
+      name: 'raw directory',
+      toolName: 'run_shell_command',
+      title: 'Shell: ls [in /workspace/مجلد]',
+      rawInput: { command: 'ls', directory: '/workspace/مجلد' },
+    },
+    {
+      name: 'shell alias directory',
+      toolName: 'shell',
+      title: 'Shell Command: ls [in /workspace/مجلد]',
+      rawInput: { command: 'ls', directory: '/workspace/مجلد' },
+    },
+    {
+      name: 'directory and timeout',
+      toolName: 'run_shell_command',
+      title: 'Shell: ls [in /workspace/مجلد] [timeout: 5000ms]',
+      rawInput: {
+        command: 'ls',
+        directory: '/workspace/مجلد',
+        timeout: 5000,
+      },
+    },
+  ])(
+    'isolates a legacy decorated shell command ($name) without provenance',
+    ({ toolName, title, rawInput }) => {
+      render(undefined, { ...request, toolName, title, rawInput }, [], 'ar');
+      container!.dir = 'rtl';
+      const desc = container!.querySelector(`.${styles.desc}`)!;
+      expect(desc.querySelector('bdi[dir="ltr"]')?.textContent).toBe(title);
+    },
+  );
+
+  it('isolates a cwd-relative path title when the workspace is known', () => {
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'write_file',
+        title: 'WriteFile: مجلد/ملف.ts',
+        rawInput: { file_path: '/workspace/مجلد/ملف.ts', content: 'x' },
+      },
+      [],
+      'ar',
+      undefined,
+      undefined,
+      undefined,
+      '/workspace',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi[dir="ltr"]')?.textContent).toBe(
+      'WriteFile: مجلد/ملف.ts',
+    );
+  });
+
+  it('keeps the description unisolated when the producer says it is prose', () => {
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'write_file',
+        title: 'WriteFile: مجلد/ملف.ts',
+        titleIsMachine: false,
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi')).toBeNull();
+    expect(desc.textContent).toBe('WriteFile: مجلد/ملف.ts');
+  });
+
+  it('does not isolate model-supplied description prose even with provenance', () => {
+    // The flag describes the daemon title; `rawInput.description` overrides
+    // the shown text with authored prose, which must keep the UI direction.
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'write_file',
+        title: 'WriteFile: مجلد/ملف.ts',
+        titleIsMachine: true,
+        rawInput: { description: 'اكتب الملف المطلوب' },
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi')).toBeNull();
+    expect(desc.textContent).toBe('اكتب الملف المطلوب');
+  });
+
+  it('does not isolate a prose title without machine framing', () => {
+    render(
+      undefined,
+      {
+        ...request,
+        toolName: 'agent',
+        title: 'Agent: research the codebase',
+        rawInput: { prompt: 'research the codebase' },
+      },
+      [],
+      'ar',
+    );
+    container!.dir = 'rtl';
+    const desc = container!.querySelector(`.${styles.desc}`)!;
+    expect(desc.querySelector('bdi')).toBeNull();
+    expect(desc.textContent).toBe('Agent: research the codebase');
   });
 });

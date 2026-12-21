@@ -6,10 +6,8 @@
 
 import type { ExtendedSystemInfo } from './systemInfo.js';
 import { t } from '../i18n/index.js';
-import {
-  findProviderByCredentials,
-  resolveMetadataKey,
-} from '@qwen-code/qwen-code-core';
+import { findProviderByCredentials } from '@qwen-code/qwen-code-core/providers/all-providers.js';
+import { resolveMetadataKey } from '@qwen-code/qwen-code-core/providers/provider-config.js';
 
 /**
  * Field configuration for system information display
@@ -94,6 +92,10 @@ function formatAuth(info: ExtendedSystemInfo): string {
     return '';
   }
 
+  if (info.selectedAuthType === 'qwen-subscription') {
+    return 'Qwen Subscription';
+  }
+
   const managedProvider = findProviderByCredentials(
     info.baseUrl,
     info.apiKeyEnvKey,
@@ -134,7 +136,7 @@ function formatProxy(proxy?: string): string {
   return redactProxy(proxy);
 }
 
-function redactProxy(proxy: string): string {
+export function redactProxy(proxy: string): string {
   try {
     const url = new URL(proxy);
     if (url.username || url.password) {

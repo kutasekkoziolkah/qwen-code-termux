@@ -4,18 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { formatExecutionSandbox } from './utils/execution-sandbox-display.js';
 import process from 'node:process';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import {
+  getGitVersion as getGitVersionFromServe,
+  getNpmVersion as getNpmVersionFromServe,
+} from '@qwen-code/serve/support/utils/version-probes.js';
 import type { CommandContext } from './commands/types.js';
 import { getCliVersion } from '../utils/version.js';
-import {
-  IdeClient,
-  AuthType,
-  createDebugLogger,
-  formatMemoryUsage,
-  type LspStatusSnapshot,
-} from '@qwen-code/qwen-code-core';
+import { formatAuxModelSelectorForDisplay } from '../utils/aux-model-selector.js';
+import type { LspStatusSnapshot } from '@qwen-code/qwen-code-core';
+import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
+import { IdeClient } from '@qwen-code/qwen-code-core/ide/ide-client.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { formatMemoryUsage } from '@qwen-code/qwen-code-core/utils/formatters.js';
 import { GIT_COMMIT_INFO } from '../generated/git-commit.js';
 
 const debugLogger = createDebugLogger('STATUS');
@@ -63,53 +66,16 @@ export interface ExtendedSystemInfo extends SystemInfo {
   lspStatus?: string;
 }
 
-// `execFile` (not the shell-spawning `exec`) so a hostile binary on PATH
-// can't inject shell metacharacters. The timeout protects the daemon's
-// event loop from a hung `git` / `npm` (NFS stall, Gatekeeper prompt,
-// broken install) — `execSync` would have blocked indefinitely.
-const VERSION_PROBE_TIMEOUT_MS = 5_000;
-
-/**
- * Run a tiny `<binary> --version` probe with a hard timeout, return stdout
- * trimmed, or `'unknown'` on any failure (including timeout). Helper kept
- * inline (rather than `const probeVersion = promisify(execFile)`) so a
- * `vi.mock('node:child_process', { execFile: vi.fn() })` test can override
- * each call individually — the promisified value would otherwise capture
- * the original `execFile` reference at module load.
- */
-function probeVersion(binary: string): Promise<string> {
-  return new Promise<string>((resolve) => {
-    execFile(
-      binary,
-      ['--version'],
-      { timeout: VERSION_PROBE_TIMEOUT_MS, encoding: 'utf-8' },
-      (err, stdout) => {
-        if (err) {
-          resolve('unknown');
-          return;
-        }
-        resolve(typeof stdout === 'string' ? stdout.trim() : 'unknown');
-      },
-    );
-  });
-}
-
-/**
- * Gets the NPM version, handling cases where npm might not be available.
- * Returns 'unknown' if npm command fails, is not found, or exceeds the
- * version-probe timeout.
- */
-export async function getNpmVersion(): Promise<string> {
-  return probeVersion('npm');
-}
-
-/**
- * Gets the Git version, handling cases where git might not be available.
- * Returns 'unknown' if git command fails, is not found, or exceeds the
- * version-probe timeout.
- */
+// Local delegating wrappers (not `export { … } from …`) so that
+// `vi.mock('../systemInfo.js')` still auto-mocks these bindings: a re-export
+// is not a local definition, so the existing `doctorChecks` mock would stop
+// intercepting the version probes.
 export async function getGitVersion(): Promise<string> {
-  return probeVersion('git');
+  return getGitVersionFromServe();
+}
+
+export async function getNpmVersion(): Promise<string> {
+  return getNpmVersionFromServe();
 }
 
 /**
@@ -123,7 +89,9 @@ export async function getIdeClientName(
     return '';
   }
   try {
-    const ideClient = await IdeClient.getInstance();
+    const ideClient = await IdeClient.getInstance({
+      sandboxed: Boolean(context.services.config?.getShellExecutionSandbox?.()),
+    });
     return ideClient?.getDetectedIdeDisplayName() ?? '';
   } catch {
     return '';
@@ -171,8 +139,11 @@ export async function getSystemInfo(
   const osArch = process.arch;
   const osRelease = os.release();
   const nodeVersion = process.version;
-  const npmVersion = await getNpmVersion();
-  const sandboxEnv = getSandboxEnv();
+  const executionSandbox = formatExecutionSandbox(context.services.config);
+  const npmVersion = executionSandbox
+    ? 'not probed (tool execution sandbox active)'
+    : await getNpmVersion();
+  const sandboxEnv = executionSandbox ?? getSandboxEnv();
   const modelVersion = context.services.config?.getModel() || 'Unknown';
   const cliVersion = await getCliVersion();
   const selectedAuthType = context.services.config?.getAuthType() || '';
@@ -210,11 +181,13 @@ export async function getExtendedSystemInfo(
   const memoryUsage = formatMemoryUsage(process.memoryUsage().rss);
 
   // For bug reports, use sandbox name without prefix
-  const sandboxEnv = getSandboxEnv(true);
+  const sandboxEnv =
+    formatExecutionSandbox(context.services.config) ?? getSandboxEnv(true);
 
   // Get base URL and apiKeyEnvKey if using OpenAI or Anthropic auth
   const contentGeneratorConfig =
     baseInfo.selectedAuthType === AuthType.USE_OPENAI ||
+    baseInfo.selectedAuthType === AuthType.USE_OPENAI_RESPONSES ||
     baseInfo.selectedAuthType === AuthType.USE_ANTHROPIC
       ? context.services.config?.getContentGeneratorConfig()
       : undefined;
@@ -227,8 +200,13 @@ export async function getExtendedSystemInfo(
       ? GIT_COMMIT_INFO
       : undefined;
 
-  // Get fast model from settings
-  const fastModel = context.services.settings?.merged?.fastModel || undefined;
+  // Get fast model from settings. The persisted selector can carry a
+  // userinfo-bearing baseUrl suffix — bug reports must not embed it.
+  const fastModelSetting =
+    context.services.settings?.merged?.fastModel || undefined;
+  const fastModel = fastModelSetting
+    ? formatAuxModelSelectorForDisplay(fastModelSetting)
+    : undefined;
   const lspStatus = getLspStatus(context);
 
   return {

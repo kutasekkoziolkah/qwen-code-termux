@@ -6,11 +6,17 @@
 
 export const SERVICE_NAME = 'qwen-code';
 
+export enum TelemetryTarget {
+  GCP = 'gcp',
+  LOCAL = 'local',
+}
+
+export const DEFAULT_TELEMETRY_TARGET = TelemetryTarget.LOCAL;
+export const DEFAULT_OTLP_ENDPOINT = 'http://localhost:4317';
+
 export const EVENT_USER_PROMPT = 'qwen-code.user_prompt';
 export const EVENT_USER_RETRY = 'qwen-code.user_retry';
 export const EVENT_TOOL_CALL = 'qwen-code.tool_call';
-export const EVENT_REPEATED_TOOL_FAILURE_GUARD =
-  'qwen-code.repeated_tool_failure_guard';
 export const EVENT_API_REQUEST = 'qwen-code.api_request';
 export const EVENT_API_ERROR = 'qwen-code.api_error';
 export const EVENT_API_CANCEL = 'qwen-code.api_cancel';
@@ -39,7 +45,7 @@ export const EVENT_PROTOCOL_TAG_SANITIZED =
   'qwen-code.chat.protocol_tag_sanitized';
 // Phase 4b — HTTP-status retry telemetry emitted by `retryWithBackoff` for
 // 429 / 5xx errors at LLM call sites. Distinct from EVENT_CONTENT_RETRY,
-// which is fired by geminiChat for InvalidStreamError retries on a separate
+// which is fired by llmChat for InvalidStreamError retries on a separate
 // retry budget. See docs/design/telemetry-llm-request-timing-design.md.
 export const EVENT_API_RETRY = 'qwen-code.api_retry';
 export const EVENT_CONVERSATION_FINISHED = 'qwen-code.conversation_finished';
@@ -48,6 +54,7 @@ export const EVENT_MALFORMED_JSON_RESPONSE =
 export const EVENT_FILE_OPERATION = 'qwen-code.file_operation';
 export const EVENT_MODEL_SLASH_COMMAND = 'qwen-code.slash_command.model';
 export const EVENT_SUBAGENT_EXECUTION = 'qwen-code.subagent_execution';
+export const EVENT_GOAL_STATE = 'qwen-code.goal_state';
 export const EVENT_SKILL_LAUNCH = 'qwen-code.skill_launch';
 export const EVENT_AUTH = 'qwen-code.auth';
 export const EVENT_USER_FEEDBACK = 'qwen-code.user_feedback';
@@ -71,6 +78,7 @@ export const EVENT_SPECULATION = 'qwen-code.speculation';
 // Workflow Events (#4721)
 export const EVENT_WORKFLOW_KEYWORD = 'qwen-code.workflow_keyword';
 export const EVENT_WORKFLOW_RUN = 'qwen-code.workflow_run';
+export const EVENT_WORKFLOW_SIZE_WARNING = 'qwen-code.workflow_size_warning';
 
 // Arena Events
 export const EVENT_ARENA_SESSION_STARTED = 'qwen-code.arena_session_started';
@@ -88,6 +96,10 @@ export const EVENT_MEMORY_EXTRACT = 'qwen-code.memory.extract';
 export const EVENT_MEMORY_DREAM = 'qwen-code.memory.dream';
 export const EVENT_MEMORY_RECALL = 'qwen-code.memory.recall';
 export const EVENT_MEMORY_RECALL_DELIVERY = 'qwen-code.memory.recall.delivery';
+export const EVENT_MEMORY_SEARCH = 'qwen-code.memory.search';
+export const EVENT_MEMORY_MIGRATION = 'qwen-code.memory.migration';
+export const EVENT_MEMORY_RECALL_MODE_TRANSITION =
+  'qwen-code.memory.recall_mode_transition';
 
 // Session Tracing Span Names
 export const SPAN_INTERACTION = 'qwen-code.interaction';
@@ -126,3 +138,93 @@ export const TOOL_FAILURE_KIND_NON_INTERACTIVE_DENIED =
 export const TOOL_FAILURE_KIND_BACKGROUND_AGENT_DENIED =
   'background_agent_denied';
 export const TOOL_FAILURE_KIND_TIMEOUT = 'timeout';
+
+export type ToolFailureKind =
+  | typeof TOOL_FAILURE_KIND_CANCELLED
+  | typeof TOOL_FAILURE_KIND_PRE_HOOK_BLOCKED
+  | typeof TOOL_FAILURE_KIND_INVOCATION_GUARD_DENIED
+  | typeof TOOL_FAILURE_KIND_POST_HOOK_STOPPED
+  | typeof TOOL_FAILURE_KIND_TOOL_ERROR
+  | typeof TOOL_FAILURE_KIND_TOOL_EXCEPTION
+  | typeof TOOL_FAILURE_KIND_PERMISSION_DENIED
+  | typeof TOOL_FAILURE_KIND_PERMISSION_HOOK_DENIED
+  | typeof TOOL_FAILURE_KIND_PLAN_MODE_BLOCKED
+  | typeof TOOL_FAILURE_KIND_NON_INTERACTIVE_DENIED
+  | typeof TOOL_FAILURE_KIND_BACKGROUND_AGENT_DENIED
+  | typeof TOOL_FAILURE_KIND_TIMEOUT;
+
+// Model attempt failure reason attribute and closed vocabulary — shared across
+// session-tracing, api_error/api_retry events, and telemetry docs so exported
+// traces carry a display-safe reason code while raw error messages stay excluded.
+export const MODEL_FAILURE_REASON_ATTRIBUTE = 'failure_reason';
+export const MODEL_FAILURE_REASON_CANCELLED = 'cancelled';
+export const MODEL_FAILURE_REASON_AUTHENTICATION_FAILED =
+  'authentication_failed';
+export const MODEL_FAILURE_REASON_PERMISSION_DENIED = 'permission_denied';
+export const MODEL_FAILURE_REASON_PAYMENT_REQUIRED = 'payment_required';
+export const MODEL_FAILURE_REASON_QUOTA_EXCEEDED = 'quota_exceeded';
+export const MODEL_FAILURE_REASON_RATE_LIMITED = 'rate_limited';
+export const MODEL_FAILURE_REASON_CONTEXT_LENGTH_EXCEEDED =
+  'context_length_exceeded';
+export const MODEL_FAILURE_REASON_CONTENT_FILTERED = 'content_filtered';
+export const MODEL_FAILURE_REASON_NOT_FOUND = 'not_found';
+export const MODEL_FAILURE_REASON_INVALID_REQUEST = 'invalid_request';
+export const MODEL_FAILURE_REASON_TIMEOUT = 'timeout';
+export const MODEL_FAILURE_REASON_OVERLOADED = 'overloaded';
+export const MODEL_FAILURE_REASON_SERVICE_UNAVAILABLE = 'service_unavailable';
+export const MODEL_FAILURE_REASON_SERVER_ERROR = 'server_error';
+export const MODEL_FAILURE_REASON_NETWORK_ERROR = 'network_error';
+export const MODEL_FAILURE_REASON_INVALID_RESPONSE = 'invalid_response';
+export const MODEL_FAILURE_REASON_UNKNOWN = 'unknown';
+
+export const MODEL_FAILURE_REASONS = new Set([
+  MODEL_FAILURE_REASON_CANCELLED,
+  MODEL_FAILURE_REASON_AUTHENTICATION_FAILED,
+  MODEL_FAILURE_REASON_PERMISSION_DENIED,
+  MODEL_FAILURE_REASON_PAYMENT_REQUIRED,
+  MODEL_FAILURE_REASON_QUOTA_EXCEEDED,
+  MODEL_FAILURE_REASON_RATE_LIMITED,
+  MODEL_FAILURE_REASON_CONTEXT_LENGTH_EXCEEDED,
+  MODEL_FAILURE_REASON_CONTENT_FILTERED,
+  MODEL_FAILURE_REASON_NOT_FOUND,
+  MODEL_FAILURE_REASON_INVALID_REQUEST,
+  MODEL_FAILURE_REASON_TIMEOUT,
+  MODEL_FAILURE_REASON_OVERLOADED,
+  MODEL_FAILURE_REASON_SERVICE_UNAVAILABLE,
+  MODEL_FAILURE_REASON_SERVER_ERROR,
+  MODEL_FAILURE_REASON_NETWORK_ERROR,
+  MODEL_FAILURE_REASON_INVALID_RESPONSE,
+  MODEL_FAILURE_REASON_UNKNOWN,
+] as const);
+
+export type ModelFailureReason =
+  | typeof MODEL_FAILURE_REASON_CANCELLED
+  | typeof MODEL_FAILURE_REASON_AUTHENTICATION_FAILED
+  | typeof MODEL_FAILURE_REASON_PERMISSION_DENIED
+  | typeof MODEL_FAILURE_REASON_PAYMENT_REQUIRED
+  | typeof MODEL_FAILURE_REASON_QUOTA_EXCEEDED
+  | typeof MODEL_FAILURE_REASON_RATE_LIMITED
+  | typeof MODEL_FAILURE_REASON_CONTEXT_LENGTH_EXCEEDED
+  | typeof MODEL_FAILURE_REASON_CONTENT_FILTERED
+  | typeof MODEL_FAILURE_REASON_NOT_FOUND
+  | typeof MODEL_FAILURE_REASON_INVALID_REQUEST
+  | typeof MODEL_FAILURE_REASON_TIMEOUT
+  | typeof MODEL_FAILURE_REASON_OVERLOADED
+  | typeof MODEL_FAILURE_REASON_SERVICE_UNAVAILABLE
+  | typeof MODEL_FAILURE_REASON_SERVER_ERROR
+  | typeof MODEL_FAILURE_REASON_NETWORK_ERROR
+  | typeof MODEL_FAILURE_REASON_INVALID_RESPONSE
+  | typeof MODEL_FAILURE_REASON_UNKNOWN;
+
+export function isModelFailureReason(
+  value: unknown,
+): value is ModelFailureReason {
+  return (
+    typeof value === 'string' &&
+    MODEL_FAILURE_REASONS.has(value as ModelFailureReason)
+  );
+}
+
+export function sanitizeModelFailureReason(value: unknown): ModelFailureReason {
+  return isModelFailureReason(value) ? value : MODEL_FAILURE_REASON_UNKNOWN;
+}

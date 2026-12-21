@@ -12,13 +12,17 @@ import type {
 } from './types.js';
 import { CommandKind } from './types.js';
 import { t } from '../../i18n/index.js';
-import { getPersistScopeForModelSelection } from '../../config/modelProvidersScope.js';
+import { applyModelReasoningEffort } from '../../config/model-preferences.js';
 import {
-  applyReasoningEffort,
   normalizeReasoningEffort,
   REASONING_EFFORT_TIERS,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 import { formatEffortChangeMessage } from './effort-utils.js';
+import {
+  getReasoningEffortsForConfig,
+  getReasoningEffortForDisplay,
+} from '../../acp-integration/model-configuration.js';
+import { RequestError } from '@agentclientprotocol/sdk';
 
 const TIER_LIST = REASONING_EFFORT_TIERS.join(', ');
 
@@ -54,6 +58,18 @@ export const effortCommand: SlashCommand = {
     }
 
     const args = context.invocation?.args?.trim() || actionArgs.trim();
+    const availableTiers = getReasoningEffortsForConfig(config);
+    const setSessionEffort = context.session.setReasoningEffort;
+
+    if (availableTiers.length === 0 && (!args || !setSessionEffort)) {
+      return {
+        type: 'message',
+        messageType: 'info',
+        content: t('The current model does not expose reasoning effort tiers.'),
+      };
+    }
+
+    const availableTierList = availableTiers.join(', ');
 
     // No argument: open the interactive picker, or (non-interactive/ACP) report
     // the current tier and the available options.
@@ -61,50 +77,58 @@ export const effortCommand: SlashCommand = {
       if (context.executionMode === 'interactive') {
         return { type: 'dialog', dialog: 'effort' };
       }
-      const current = config.getReasoningEffort();
+      const current = getReasoningEffortForDisplay(config);
       return {
         type: 'message',
         messageType: 'info',
-        content: current
-          ? t(
-              'Current reasoning effort: {{current}}\nAvailable: {{tiers}}\nUse "/effort <tier>" to change it.',
-              { current, tiers: TIER_LIST },
-            )
-          : t(
-              'Reasoning effort: not set (using the model/provider default).\nAvailable: {{tiers}}\nUse "/effort <tier>" to set it.',
-              { tiers: TIER_LIST },
-            ),
+        content:
+          current && availableTiers.includes(current)
+            ? t(
+                'Current reasoning effort: {{current}}\nAvailable: {{tiers}}\nUse "/effort <tier>" to change it.',
+                { current, tiers: availableTierList },
+              )
+            : t(
+                'Reasoning effort: not set (using the model/provider default).\nAvailable: {{tiers}}\nUse "/effort <tier>" to set it.',
+                { tiers: availableTierList },
+              ),
       };
     }
 
     const tier = normalizeReasoningEffort(args);
-    if (!tier) {
+    if (!tier || (!setSessionEffort && !availableTiers.includes(tier))) {
       return {
         type: 'message',
         messageType: 'error',
         content: t(
           'Unknown reasoning effort "{{value}}". Choose one of: {{tiers}}.',
-          { value: args, tiers: TIER_LIST },
+          { value: args, tiers: availableTierList || TIER_LIST },
         ),
       };
     }
 
-    if (!settings) {
+    if (setSessionEffort) {
+      try {
+        await setSessionEffort(tier);
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        return {
+          type: 'message',
+          messageType: 'error',
+          content: error.message,
+        };
+      }
+    } else if (!settings) {
       return {
         type: 'message',
         messageType: 'error',
         content: t('Settings service not available.'),
       };
-    }
-
-    // Apply at runtime (takes effect next turn) and persist for future sessions.
-    // Provider adapters clamp the tier to what the active model supports.
-    applyReasoningEffort(config, tier);
-    if (context.executionPolicy?.persistModelSelection !== false) {
-      settings.setValue(
-        getPersistScopeForModelSelection(settings),
-        'model.reasoningEffort',
+    } else {
+      applyModelReasoningEffort(
+        config,
+        settings,
         tier,
+        context.executionPolicy?.persistModelSelection !== false,
       );
     }
 

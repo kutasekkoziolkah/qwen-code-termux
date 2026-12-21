@@ -9,8 +9,8 @@ import type {
   ExtensionInstallMetadata,
 } from '../config/config.js';
 import { Config } from '../config/config.js';
-import type { SkillConfig } from '../skills/types.js';
-import type { SubagentConfig } from '../subagents/types.js';
+import { validateSkillName, type SkillConfig } from '../skills/types.js';
+import type { SubagentConfig, SubagentError } from '../subagents/types.js';
 import type { ClaudeMarketplaceConfig } from './claude-converter.js';
 import type { HookEventName, HookDefinition } from '../hooks/types.js';
 import { Storage } from '../config/storage.js';
@@ -26,6 +26,7 @@ import * as os from 'node:os';
 
 import { atomicWriteFile } from '../utils/atomicFileWrite.js';
 import { getErrorMessage } from '../utils/errors.js';
+import { getExtensionContextFileNames } from './context-files.js';
 import {
   EXTENSIONS_CONFIG_FILENAME,
   EXTENSION_SETTINGS_FILENAME,
@@ -33,8 +34,14 @@ import {
   recursivelyHydrateStrings,
   substituteHookVariables,
   performVariableReplacement,
+  replacePluginRootInMarkdown,
 } from './variables.js';
-import { resolveEnvVarsInObject } from '../utils/envVarResolver.js';
+import {
+  resolveEnvVarsInObject,
+  resolveEnvVarsInObjectWithHooks,
+} from '../utils/envVarResolver.js';
+import { isInternalSecretEnvVar } from '../utils/sanitize-child-env.js';
+import { normalizeProxyUrl } from '../utils/proxyUtils.js';
 import {
   checkForExtensionUpdate,
   cloneFromGit,
@@ -46,10 +53,15 @@ import {
   parseGitHubRepoForReleases,
   shouldUsePublicGitHubArchiveFallback,
 } from './github.js';
+import { assertDirectorySymlinksAreSafe } from './archive-safety.js';
 import { downloadFromNpmRegistry } from './npm.js';
 import { redactUrlCredentials } from './redaction.js';
 import type { LoadExtensionContext } from './variableSchema.js';
 import { Override, type AllExtensionsEnablementConfig } from './override.js';
+import {
+  parseSkillStates,
+  resolveSkillDefaultEnabled,
+} from './skill-states.js';
 import {
   ExtensionPreferencesStore,
   type ExtensionScope,
@@ -62,11 +74,18 @@ import {
   type DiscoveredPlugin,
 } from './sourceRegistry.js';
 import {
+  InsecureArchiveUrlError,
   loadMarketplaceConfigFromSource,
+  resolveExistingLocalExtensionSource,
   parseInstallSource,
 } from './marketplace.js';
 import { convertCompatibleExtension } from './extension-converter.js';
-import { glob } from 'glob';
+import {
+  ensureLeadingAndTrailingSlash,
+  filterExtensionMcpServers,
+  filterMcpConfig,
+  loadCommandsFromDir,
+} from './extension-manager-helpers.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { ExtensionStorage } from './storage.js';
 import {
@@ -76,13 +95,16 @@ import {
 } from './i18n.js';
 import {
   getEnvContents,
+  clearWorkspaceExtensionSettings,
   maybePromptForSettings,
+  prepareWorkspaceExtensionSettings,
   promptForSetting,
   type PreparedExtensionSettingsMutation,
   validateExtensionSettingEnvVars,
 } from './extensionSettings.js';
 import type {
   ExtensionSetting,
+  ExtensionSettingsPathOptions,
   ResolvedExtensionSetting,
 } from './extensionSettings.js';
 import type {
@@ -99,20 +121,47 @@ import {
 } from '../telemetry/types.js';
 import { loadSkillsFromDir } from '../skills/skill-load.js';
 import { loadSubagentFromDir } from '../subagents/subagent-manager.js';
+import {
+  loadExtensionWorkflows,
+  type ExtensionWorkflowDefinition,
+} from '../agents/runtime/workflow-extension.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { refreshExtensionRuntime } from './extension-runtime-refresh.js';
 import {
   ExtensionStore,
+  ExtensionStoreInUseError,
+  canonicalizeWorkspacePath,
+  isExtensionVersionSlot,
+  type ClearWorkspaceActivationOptions,
   type ExtensionActivation,
   type ExtensionActivationResult,
   type ExtensionIdentity,
   type ExtensionStoreSnapshot,
   type InitialExtensionActivation,
+  type PruneUnusedVersionsOptions,
+  type PruneUnusedVersionsResult,
   type WorkspaceActivation,
 } from './extension-store.js';
+import * as workspaceManifest from './workspace-extension-manifest.js';
+import {
+  findWorkspaceExtensionDeclaration,
+  readWorkspaceExtensionsManifest,
+  type WorkspaceExtensionDeclaration,
+  type WorkspaceExtensionDiagnostic,
+  type WorkspaceExtensionsManifest,
+} from './workspace-extension-manifest.js';
+import {
+  computeDirectoryContentHash,
+  computeVersionKey,
+  formatVersionSlot,
+  getVersionedExtensionId,
+  includeVersionedArtifactPath,
+} from './extension-version-key.js';
 import {
   AGENT_PLUGIN_MANIFEST,
+  type AgentPluginVersion,
   getAgentPluginSchemaStatus,
+  loadAgentPluginHooks,
   loadAgentPluginManifest,
   loadAgentPluginMcpServers,
   loadAgentPluginSkills,
@@ -136,6 +185,7 @@ export type ExtensionPackageFormat = 'qwen' | 'agent-plugins-v1';
 
 interface LoadedExtensionManifest {
   format: ExtensionPackageFormat;
+  schemaVersion?: AgentPluginVersion;
   config: ExtensionConfig;
 }
 
@@ -160,6 +210,12 @@ export interface ExtensionChannelConfig {
 }
 
 export interface Extension {
+  /** Revision of this installed artifact, independent of activation in other workspaces. */
+  artifactGeneration?: number;
+  /** Version slot directory name when stored under `<QWEN_HOME>/extension-versions/<name>/<versionSlot>/`. */
+  versionSlot?: string;
+  /** Physical directory holding `.qwen-extension-install.json` (differs from `path` for linked extensions). */
+  installDir?: string;
   id: string;
   name: string;
   displayName?: string;
@@ -176,7 +232,15 @@ export interface Extension {
   resolvedSettings?: ResolvedExtensionSetting[];
   commands?: string[];
   skills?: SkillConfig[];
+  /** Runtime-only: missing skills may be discovery failures rather than removals. */
+  skillsDiscoveryHasErrors?: boolean;
   agents?: SubagentConfig[];
+  /** Workflow scripts this extension ships, addressed as `<name>:<meta.name>`. */
+  workflows?: ExtensionWorkflowDefinition[];
+  // R10-2: executor-block refusals for this extension's agent files, keyed by
+  // lowercased declared name, recorded at load so a by-name dispatch can refuse
+  // instead of falling through to a builtin of the same name.
+  agentExecutorRefusals?: Map<string, SubagentError>;
   hooks?: { [K in HookEventName]?: HookDefinition[] };
   channels?: Record<string, ExtensionChannelConfig>;
 }
@@ -196,7 +260,10 @@ export interface ExtensionConfig {
   contextFileName?: string | string[];
   commands?: string | string[];
   skills?: string | string[];
+  skillStates?: Record<string, boolean>;
   agents?: string | string[];
+  /** Workflow directories or `.js` files; defaults to `workflows/`. */
+  workflows?: string | string[];
   settings?: ExtensionSetting[];
   hooks?: { [K in HookEventName]?: HookDefinition[] };
   channels?: Record<string, ExtensionChannelConfig>;
@@ -254,10 +321,12 @@ export type ExtensionRequestOptions = {
   commands?: string[];
   skills?: SkillConfig[];
   subagents?: SubagentConfig[];
+  workflows?: ExtensionWorkflowDefinition[];
   previousExtensionConfig?: ExtensionConfig;
   previousCommands?: string[];
   previousSkills?: SkillConfig[];
   previousSubagents?: SubagentConfig[];
+  previousWorkflows?: ExtensionWorkflowDefinition[];
 };
 
 export interface ExtensionManagerOptions {
@@ -269,6 +338,24 @@ export interface ExtensionManagerOptions {
   /** Locale code for resolving localizable fields (e.g., 'en', 'zh'). Defaults to 'en'. */
   locale?: string;
   telemetrySettings?: TelemetrySettings;
+  /**
+   * Resolved usage-statistics opt-in for the throwaway telemetry Config used
+   * by lifecycle events (same chain as the main session:
+   * `QWEN_USAGE_STATISTICS_ENABLED` env ?? settings.privacy.usageStatisticsEnabled
+   * ?? true). Required for the `QwenLogger.getInstance` opt-out gate to close.
+   */
+  usageStatisticsEnabled?: boolean;
+  /**
+   * Resolved proxy URL forwarded to the throwaway telemetry Config so RUM
+   * uploads go through the configured proxy.
+   *
+   * Note: `QwenLogger` is a process-wide singleton bound to the first
+   * Config that opens its opt-in gate, so in a multi-workspace daemon the
+   * proxy of whichever workspace logs first wins for the process lifetime;
+   * later workspaces' values are ignored (pre-existing singleton behavior,
+   * newly visible now that the proxy differs per workspace).
+   */
+  proxy?: string;
   config?: Config;
   requestConsent?: (options?: ExtensionRequestOptions) => Promise<void>;
   requestSetting?: (setting: ExtensionSetting) => Promise<string>;
@@ -281,7 +368,11 @@ export interface ExtensionManagerOptions {
 
 export interface PrepareExtensionInstallOptions {
   installMetadata: ExtensionInstallMetadata;
-  initialActivation: InitialExtensionActivation;
+  initialActivation: InitialExtensionActivation & {
+    versioned?: true;
+    declarationOwned?: boolean;
+    skipManifestWrite?: boolean;
+  };
   gitCredential?: ExtensionGitCredential;
   localSourcePath?: string;
   requestConsent?: (options?: ExtensionRequestOptions) => Promise<void>;
@@ -307,11 +398,15 @@ export interface PreparedExtensionMutation {
   /** @internal */
   readonly previousConfig?: ExtensionConfig;
   /** @internal */
-  readonly initialActivation: InitialExtensionActivation;
+  readonly initialActivation: PrepareExtensionInstallOptions['initialActivation'];
   /** @internal */
   readonly stagingDirectory: string;
   /** @internal */
   readonly destinationDirectory: string;
+  /** @internal */
+  readonly versionSlot?: string;
+  /** @internal */
+  readonly idempotentReuse?: boolean;
   /** @internal */
   readonly currentDir: string;
   /** @internal */
@@ -340,6 +435,9 @@ export interface CommittedExtensionMutation {
   identity: { id: string; name: string };
   version: string;
   generation: number;
+  versionKey?: string;
+  versionSlot?: string;
+  sourceDigest?: string;
   extension?: Extension;
   warnings?: Array<{ code: string; error: string }>;
 }
@@ -350,6 +448,13 @@ export interface ExtensionStoreMutationResult extends ExtensionStoreSnapshot {
 }
 
 export type ExtensionCommitCallback = (generation: number) => void;
+
+export class UnsupportedTurnExtensionComponentError extends Error {
+  constructor() {
+    super('The active extension has no managed immutable artifact');
+    this.name = 'UnsupportedTurnExtensionComponentError';
+  }
+}
 
 export class PreparedExtensionConsumedError extends Error {
   readonly code = 'prepared_extension_consumed';
@@ -372,8 +477,12 @@ export class InvalidPreparedExtensionError extends Error {
 export class ExtensionNotUpdatableError extends Error {
   readonly code = 'extension_not_updatable';
 
-  constructor(name: string) {
-    super(`Extension "${name}" is not remotely updatable.`);
+  constructor(name: string, versioned = false) {
+    super(
+      versioned
+        ? `Install a new version of "${name}" with --scope workspace to switch this workspace to it.`
+        : `Extension "${name}" is not remotely updatable.`,
+    );
     this.name = 'ExtensionNotUpdatableError';
   }
 }
@@ -391,92 +500,27 @@ export interface ExtensionMutationEvent {
 export type ExtensionMutationListener = (event: ExtensionMutationEvent) => void;
 
 // ============================================================================
-// Helper Functions
-// ============================================================================
-
-function ensureLeadingAndTrailingSlash(dirPath: string): string {
-  let result = dirPath.replace(/\\/g, '/');
-  if (result.charAt(0) !== '/') {
-    result = '/' + result;
-  }
-  if (result.charAt(result.length - 1) !== '/') {
-    result = result + '/';
-  }
-  return result;
-}
-
-function getTelemetryConfig(
-  cwd: string,
-  telemetrySettings?: TelemetrySettings,
-) {
-  const config = new Config({
-    telemetry: telemetrySettings,
-    interactive: false,
-    targetDir: cwd,
-    cwd,
-    model: '',
-    debugMode: false,
-    chatRecording: false,
-  });
-  return config;
-}
-
-function filterMcpConfig(original: MCPServerConfig): MCPServerConfig {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { trust, ...rest } = original;
-  return Object.freeze(rest);
-}
-
-function getContextFileNames(config: ExtensionConfig): string[] {
-  if (!config.contextFileName || config.contextFileName.length === 0) {
-    return ['QWEN.md'];
-  } else if (!Array.isArray(config.contextFileName)) {
-    return [config.contextFileName];
-  }
-  return config.contextFileName;
-}
-
-async function loadCommandsFromDir(dir: string): Promise<string[]> {
-  const globOptions = {
-    nodir: true,
-    dot: true,
-    follow: true,
-  };
-
-  try {
-    const allFiles = await glob('**/*.{md,toml}', {
-      ...globOptions,
-      cwd: dir,
-    });
-
-    const commandNames = allFiles.map((file) => {
-      const ext = path.extname(file);
-      const relativePath = file.substring(0, file.length - ext.length);
-      const commandName = relativePath
-        .split(/[/\\]/)
-        .map((segment) => segment.replaceAll(':', '_'))
-        .join(':');
-
-      return commandName;
-    });
-
-    return commandNames;
-  } catch (error) {
-    const isEnoent = (error as NodeJS.ErrnoException).code === 'ENOENT';
-    const isAbortError = error instanceof Error && error.name === 'AbortError';
-    if (!isEnoent && !isAbortError) {
-      debugLogger.error(`Error loading commands from ${dir}:`, error);
-    }
-    return [];
-  }
-}
-
-// ============================================================================
 // ExtensionManager Class
 // ============================================================================
 
+/**
+ * The loaded-extension cache holds one row per identity, so its key cannot be
+ * the id alone: the id hashes the install source, and one repository installed
+ * two ways (git and github-release) legitimately yields a single id under two
+ * names. Name plus id is unique for both shapes — versioned siblings share a
+ * name but not an id, aliased sources share an id but not a name.
+ */
+function extensionCacheKey(extension: { id: string; name: string }): string {
+  return `${extension.name}\u0000${extension.id}`;
+}
+
 export class ExtensionManager {
   private extensionCache: Map<string, Extension> | null = null;
+  private storeSnapshot: ExtensionStoreSnapshot | undefined;
+  private runtimeGeneration: number | undefined;
+  private cacheInitialized = false;
+  private turnReaders = 0;
+  private refreshing = 0;
   private readonly mutationListeners = new Set<ExtensionMutationListener>();
   private nextMutationId = 0;
 
@@ -491,6 +535,7 @@ export class ExtensionManager {
   private readonly networkPolicy?: ExtensionInstallMetadata['networkPolicy'];
   private readonly preparedMutations = new WeakSet<PreparedExtensionMutation>();
   private discoverCache: DiscoveredPlugin[] | null = null;
+  private discoverCacheCwd: string | undefined;
   /** See `sourceFingerprint`. `undefined` until the first refresh commits. */
   private lastSourceFingerprint: string | undefined;
   private inFlightSourceRevalidation: Promise<boolean> | undefined;
@@ -504,8 +549,17 @@ export class ExtensionManager {
   }
 
   private config?: Config;
+  private readonly runtimeExtensionMcpServers = new WeakMap<
+    Extension,
+    Record<string, MCPServerConfig>
+  >();
   private telemetrySettings?: TelemetrySettings;
+  private usageStatisticsEnabled?: boolean;
+  private proxy?: string;
   private isWorkspaceTrusted: boolean;
+  private workspaceManifest: WorkspaceExtensionsManifest | null = null;
+  private workspaceManifestError?: string;
+  private workspaceManifestDiagnostics: WorkspaceExtensionDiagnostic[] = [];
   private readonly locale: string;
   private requestConsent: (options?: ExtensionRequestOptions) => Promise<void>;
   private requestSetting?: (setting: ExtensionSetting) => Promise<string>;
@@ -540,7 +594,47 @@ export class ExtensionManager {
     this.requestConsent = options.requestConsent || (() => Promise.resolve());
     this.config = options.config;
     this.telemetrySettings = options.telemetrySettings;
+    this.usageStatisticsEnabled = options.usageStatisticsEnabled;
+    this.proxy = options.proxy;
     this.isWorkspaceTrusted = options.isWorkspaceTrusted;
+  }
+
+  /**
+   * Throwaway Config used only to route extension lifecycle events through
+   * the telemetry loggers. Must carry the resolved usage-statistics opt-in
+   * and proxy, otherwise `QwenLogger.getInstance` (the sole opt-out gate)
+   * always opens and uploads bypass the configured proxy (#12770).
+   */
+  private getTelemetryConfig(cwd: string): Config {
+    // The Config constructor normalizes the proxy eagerly and throws for
+    // values a session would reject at startup (e.g. SOCKS). Telemetry must
+    // never abort the extension mutation this throwaway is built for, so
+    // drop an unsupported proxy and let the upload fall back to a direct
+    // connection — the pre-#12789 behavior for that case.
+    let proxy: string | undefined;
+    try {
+      proxy = normalizeProxyUrl(this.proxy);
+    } catch {
+      proxy = undefined;
+    }
+    return new Config({
+      telemetry: this.telemetrySettings,
+      usageStatisticsEnabled: this.usageStatisticsEnabled,
+      proxy,
+      // Telemetry-only Config: the RUM logger pins its own proxy agent from
+      // `config.getProxy()` at upload time, so the proxy must stay visible —
+      // but installing the process-global undici dispatcher (which nothing
+      // ever restores) would re-route the host process's plain `fetch` on
+      // every lifecycle event. In `qwen serve` that would leak one
+      // workspace's proxy into every other workspace the daemon hosts.
+      installProxyDispatcher: false,
+      interactive: false,
+      targetDir: cwd,
+      cwd,
+      model: '',
+      debugMode: false,
+      chatRecording: false,
+    });
   }
 
   setConfig(config: Config): void {
@@ -662,100 +756,112 @@ export class ExtensionManager {
     return enabled;
   }
 
-  /**
-   * Enables an extension at the specified scope.
-   */
+  private resolveWorkspaceId = (
+    name: string,
+    declaration: WorkspaceExtensionDeclaration,
+  ): string => resolveDeclaredExtensionId(name, declaration, this.workspaceDir);
+
+  private isCurrentTrustedWorkspace(workspacePath: string): boolean {
+    return (
+      this.isWorkspaceTrusted &&
+      canonicalizeWorkspacePath(workspacePath) ===
+        canonicalizeWorkspacePath(this.workspaceDir)
+    );
+  }
+
+  private syncCurrentWorkspaceManifest(
+    workspacePath: string,
+    manifest: WorkspaceExtensionsManifest | null,
+    clearError = false,
+  ): void {
+    if (!this.isCurrentTrustedWorkspace(workspacePath)) return;
+    this.workspaceManifest = manifest;
+    if (clearError) this.workspaceManifestError = undefined;
+  }
+
+  private async toggleWorkspaceManifestExtension(
+    name: string,
+    enabled: boolean,
+    currentDir: string,
+  ): Promise<ExtensionStoreSnapshot | null> {
+    if (!this.isWorkspaceTrusted) return null;
+    const updated =
+      await workspaceManifest.setWorkspaceExtensionDeclarationEnabled(
+        currentDir,
+        name,
+        enabled,
+      );
+    if (!updated) return null;
+    this.syncCurrentWorkspaceManifest(currentDir, updated);
+    return await this.extensionStore.readSnapshot();
+  }
+
   async enableExtension(
     name: string,
     scope: SettingScope,
     cwd?: string,
     onCommitted?: ExtensionCommitCallback,
   ): Promise<ExtensionStoreMutationResult> {
-    const currentDir = cwd ?? this.workspaceDir;
-    if (
-      scope === SettingScope.System ||
-      scope === SettingScope.SystemDefaults
-    ) {
-      throw new Error('System and SystemDefaults scopes are not supported.');
-    }
-    const extension = this.getLoadedExtensions().find(
-      (ext) => ext.name === name,
-    );
-    if (!extension) {
-      throw new Error(`Extension with name ${name} does not exist.`);
-    }
-
-    const endMutation = this.beginMutation('enableExtension');
-    try {
-      let snapshot: ExtensionStoreSnapshot;
-      if (scope === SettingScope.Workspace) {
-        snapshot = await this.extensionStore.setWorkspaceActivation(
-          { id: extension.id, name: extension.name },
-          currentDir,
-          'enabled',
-        );
-      } else {
-        const scopePath = os.homedir();
-        snapshot = await this.extensionStore.setLegacyPathActivation(
-          { id: extension.id, name: extension.name },
-          scopePath,
-          'enabled',
-        );
-      }
-      onCommitted?.(snapshot.generation);
-      const config = getTelemetryConfig(currentDir, this.telemetrySettings);
-      logExtensionEnable(config, new ExtensionEnableEvent(name, scope));
-      this.applyStoreActivation(snapshot);
-      const warning = await this.refreshToolsAfterActivation(name);
-      return warning ? { ...snapshot, warnings: [warning] } : snapshot;
-    } finally {
-      endMutation();
-    }
+    return this.setExtensionEnabled(name, scope, true, cwd, onCommitted);
   }
 
-  /**
-   * Disables an extension at the specified scope.
-   */
   async disableExtension(
     name: string,
     scope: SettingScope,
     cwd?: string,
     onCommitted?: ExtensionCommitCallback,
   ): Promise<ExtensionStoreMutationResult> {
-    const currentDir = cwd ?? this.workspaceDir;
-    const config = getTelemetryConfig(currentDir, this.telemetrySettings);
+    return this.setExtensionEnabled(name, scope, false, cwd, onCommitted);
+  }
+
+  private async setExtensionEnabled(
+    name: string,
+    scope: SettingScope,
+    enabled: boolean,
+    cwd?: string,
+    onCommitted?: ExtensionCommitCallback,
+  ): Promise<ExtensionStoreMutationResult> {
     if (
       scope === SettingScope.System ||
       scope === SettingScope.SystemDefaults
     ) {
       throw new Error('System and SystemDefaults scopes are not supported.');
     }
-    const extension = this.getLoadedExtensions().find(
-      (ext) => ext.name === name,
-    );
-    if (!extension) {
+    const workspaceScoped = scope === SettingScope.Workspace;
+    const currentDir = cwd ?? this.workspaceDir;
+    await this.refreshCache();
+    const extension = this.findExtensionForMutation(name, scope);
+    if (
+      !extension &&
+      !(
+        workspaceScoped &&
+        findWorkspaceExtensionDeclaration(this.workspaceManifest, name)
+      )
+    ) {
       throw new Error(`Extension with name ${name} does not exist.`);
     }
-
-    const endMutation = this.beginMutation('disableExtension');
+    const endMutation = this.beginMutation(
+      enabled ? 'enableExtension' : 'disableExtension',
+    );
     try {
-      let snapshot: ExtensionStoreSnapshot;
-      if (scope === SettingScope.Workspace) {
-        snapshot = await this.extensionStore.setWorkspaceActivation(
-          { id: extension.id, name: extension.name },
-          currentDir,
-          'disabled',
-        );
-      } else {
-        const scopePath = os.homedir();
-        snapshot = await this.extensionStore.setLegacyPathActivation(
-          { id: extension.id, name: extension.name },
-          scopePath,
-          'disabled',
-        );
-      }
+      const snapshot = await workspaceManifest.applyWorkspaceOrStoreToggle({
+        name,
+        workspaceScoped,
+        enabled,
+        currentDir,
+        homedir: os.homedir(),
+        isWorkspaceTrusted: this.isWorkspaceTrusted,
+        manifest: this.workspaceManifest,
+        extension,
+        extensionStore: this.extensionStore,
+        onManifestUpdated: (updated) =>
+          this.syncCurrentWorkspaceManifest(currentDir, updated),
+      });
       onCommitted?.(snapshot.generation);
-      logExtensionDisable(config, new ExtensionDisableEvent(name, scope));
+      const config = this.getTelemetryConfig(currentDir);
+      if (enabled)
+        logExtensionEnable(config, new ExtensionEnableEvent(name, scope));
+      else logExtensionDisable(config, new ExtensionDisableEvent(name, scope));
       this.applyStoreActivation(snapshot);
       const warning = await this.refreshToolsAfterActivation(name);
       return warning ? { ...snapshot, warnings: [warning] } : snapshot;
@@ -764,8 +870,275 @@ export class ExtensionManager {
     }
   }
 
+  /** Keep installed artifacts and this session's tool graph on the verified generation. */
+  async acquireTurnExtensionLease(
+    generation: number,
+  ): Promise<() => Promise<void>> {
+    if (
+      this.refreshing ||
+      !this.extensionCache ||
+      this.runtimeGeneration !== generation ||
+      this.storeSnapshot?.generation !== generation
+    ) {
+      throw new Error('Extension runtime generation unavailable');
+    }
+    if (
+      this.getLoadedExtensions().some(
+        (ext) =>
+          ext.isActive &&
+          (!ext.installMetadata ||
+            ext.installMetadata.type === 'link' ||
+            this.storeSnapshot?.extensions[ext.id]?.artifactGeneration ===
+              undefined),
+      )
+    ) {
+      throw new UnsupportedTurnExtensionComponentError();
+    }
+    this.turnReaders++;
+    try {
+      const release = await this.extensionStore.acquireTurnReader(
+        generation,
+        this.workspaceDir,
+      );
+      let held = true;
+      return async () => {
+        if (!held) return;
+        await release();
+        if (held) this.turnReaders--;
+        held = false;
+      };
+    } catch (error) {
+      this.turnReaders--;
+      throw error;
+    }
+  }
+
   async getExtensionStoreSnapshot(): Promise<ExtensionStoreSnapshot> {
     return await this.extensionStore.readSnapshot();
+  }
+
+  getWorkspaceEnvFilePath(
+    extensionId: string,
+    workspacePath: string = this.workspaceDir,
+  ): string {
+    return this.extensionStore.workspaceEnvFilePath(extensionId, workspacePath);
+  }
+
+  getUserSettingsDirectory(extensionName: string): string {
+    return this.extensionStore.userSettingsDirectory(extensionName);
+  }
+
+  getExtensionSettingsPathOptions(
+    extension: Pick<
+      Extension,
+      | 'id'
+      | 'name'
+      | 'path'
+      | 'installDir'
+      | 'versionSlot'
+      | 'config'
+      | 'installMetadata'
+    >,
+    workspaceDir = this.workspaceDir,
+    manifest: WorkspaceExtensionsManifest | null = this.workspaceManifest,
+  ): ExtensionSettingsPathOptions {
+    const options: ExtensionSettingsPathOptions = {
+      workspaceDir,
+      extensionDir: extension.installDir ?? extension.path,
+    };
+    const declaredSettings = this.isCurrentTrustedWorkspace(workspaceDir)
+      ? findWorkspaceExtensionDeclaration(manifest, extension.name)?.declaration
+          .settings
+      : undefined;
+    if (declaredSettings) {
+      options.projectDefaults = declaredSettings;
+    }
+    if (!extension.versionSlot) return options;
+    return {
+      ...options,
+      workspaceEnvFilePath: this.getWorkspaceEnvFilePath(
+        extension.id,
+        workspaceDir,
+      ),
+      userSettingsDir: this.getUserSettingsDirectory(extension.name),
+      userSettingsKey: extension.installMetadata
+        ? getExtensionId(extension.config, {
+            ...extension.installMetadata,
+            versionKey: undefined,
+          })
+        : extension.id,
+    };
+  }
+
+  async pruneUnusedVersions(
+    options: PruneUnusedVersionsOptions = {},
+    additionalProtectedIds?: ReadonlySet<string>,
+  ): Promise<PruneUnusedVersionsResult> {
+    const endMutation = this.beginMutation('pruneUnusedVersions');
+    try {
+      const protectedIds = new Set(
+        workspaceManifest.collectDeclaredExtensionIds(
+          this.readTrustedWorkspaceManifest().manifest,
+          this.resolveWorkspaceId,
+        ),
+      );
+      if (additionalProtectedIds) {
+        for (const id of additionalProtectedIds) {
+          protectedIds.add(id);
+        }
+      }
+      const result = await this.extensionStore.pruneUnusedVersions(
+        options,
+        protectedIds,
+      );
+      if (
+        !options.dryRun &&
+        (result.pruned.length > 0 || result.removedWorkspaceRefs > 0)
+      ) {
+        const warnings = [...(result.warnings ?? [])];
+        const prunedIds = new Set(result.pruned.map((item) => item.id));
+        for (const item of result.pruned) {
+          try {
+            await clearWorkspaceExtensionSettings(item.name, item.id);
+          } catch (error) {
+            warnings.push({
+              code: 'extension_private_data_cleanup_failed',
+              error: getErrorMessage(error),
+            });
+          }
+          this.dropCachedExtension(item.id);
+        }
+        for (const item of result.removedWorkspaces ?? []) {
+          if (prunedIds.has(item.id)) continue;
+          try {
+            await clearWorkspaceExtensionSettings(item.name, item.id, {
+              workspaceDir: item.workspacePath,
+              workspaceEnvFilePath: this.extensionStore.workspaceEnvFilePath(
+                item.id,
+                item.workspacePath,
+              ),
+            });
+          } catch (error) {
+            warnings.push({
+              code: 'extension_private_data_cleanup_failed',
+              error: getErrorMessage(error),
+            });
+          }
+        }
+        this.applyStoreActivation(result.snapshot);
+        if (warnings.length > 0) {
+          return { ...result, warnings };
+        }
+      }
+      return result;
+    } finally {
+      endMutation();
+    }
+  }
+
+  getExtensionSkillState(
+    extensionId: string,
+    skillName: string,
+    workspacePath: string = this.workspaceDir,
+    snapshot: ExtensionStoreSnapshot | undefined = this.storeSnapshot,
+  ): { defaultEnabled: boolean; workspaceEnabled: boolean | null } {
+    const extension = this.findWorkspaceExtensionById(
+      extensionId,
+      workspacePath,
+      snapshot,
+    );
+    const name = skillName.trim().toLowerCase();
+    if (
+      !extension.skills?.some(
+        (skill) => skill.name.trim().toLowerCase() === name,
+      )
+    ) {
+      throw new Error(
+        `Skill "${skillName}" does not belong to extension "${extension.name}".`,
+      );
+    }
+    return {
+      defaultEnabled: resolveSkillDefaultEnabled(
+        extension.config.skillStates,
+        name,
+      ),
+      workspaceEnabled: snapshot
+        ? this.extensionStore.getSkillWorkspaceOverride(
+            snapshot,
+            extensionId,
+            workspacePath,
+            name,
+          )
+        : null,
+    };
+  }
+
+  async setExtensionSkillStates(
+    extensionId: string,
+    workspacePath: string,
+    updates: ReadonlyArray<{ name: string; state: ExtensionActivation }>,
+    onCommitted?: ExtensionCommitCallback,
+    beforeCommit?: () => void,
+  ): Promise<ExtensionStoreMutationResult> {
+    if (!Array.isArray(updates) || updates.length < 1 || updates.length > 100) {
+      throw new Error('Expected between 1 and 100 skill states.');
+    }
+    const states = new Map<string, boolean>();
+    for (const update of updates) {
+      if (
+        !update ||
+        typeof update.name !== 'string' ||
+        (update.state !== 'enabled' && update.state !== 'disabled')
+      ) {
+        throw new Error('Invalid skill state.');
+      }
+      const name = update.name.trim().toLowerCase();
+      validateSkillName(name);
+      if (states.has(name)) {
+        throw new Error(`Duplicate skill name "${update.name}".`);
+      }
+      states.set(name, update.state === 'enabled');
+    }
+
+    const endMutation = this.beginMutation('setExtensionSkillStates');
+    try {
+      const previous = await this.refreshCacheWithSnapshot();
+      const extension = this.findWorkspaceExtensionById(
+        extensionId,
+        workspacePath,
+        previous,
+      );
+      for (const name of states.keys()) {
+        this.getExtensionSkillState(extensionId, name, workspacePath, previous);
+      }
+      const snapshot = await this.extensionStore.setSkillWorkspaceOverrides(
+        { id: extension.id, name: extension.name },
+        workspacePath,
+        Object.fromEntries(states),
+        previous.extensions[extensionId]?.artifactGeneration ?? 0,
+        beforeCommit,
+      );
+      onCommitted?.(snapshot.generation);
+      this.applyStoreActivation(snapshot);
+      try {
+        await this.config
+          ?.getSkillManager()
+          ?.refreshCache({ throwOnError: true });
+      } catch (error) {
+        return {
+          ...snapshot,
+          warnings: [
+            {
+              code: 'extension_runtime_refresh_failed',
+              error: getErrorMessage(error),
+            },
+          ],
+        };
+      }
+      return snapshot;
+    } finally {
+      endMutation();
+    }
   }
 
   async getExtensionActivation(
@@ -804,14 +1177,27 @@ export class ExtensionManager {
       identity.name,
       workspacePath,
     );
-    if (this.enabledExtensionNamesOverride.length === 0) {
-      return activation;
+    const cliOverride =
+      this.enabledExtensionNamesOverride.length > 0
+        ? this.isEnabled(identity.name)
+        : undefined;
+    if (this.isCurrentTrustedWorkspace(workspacePath)) {
+      return workspaceManifest.resolveWorkspaceManifestActivation(
+        this.workspaceManifest,
+        this.workspaceManifestError,
+        identity,
+        activation,
+        this.resolveWorkspaceId,
+        cliOverride,
+      );
     }
-    return {
-      ...activation,
-      effective: this.isEnabled(identity.name) ? 'enabled' : 'disabled',
-      source: 'cli_override',
-    };
+    return cliOverride === undefined
+      ? activation
+      : {
+          ...activation,
+          effective: cliOverride ? 'enabled' : 'disabled',
+          source: 'cli_override',
+        };
   }
 
   getExtensionActivationForNameFromSnapshot(
@@ -819,6 +1205,43 @@ export class ExtensionManager {
     snapshot: ExtensionStoreSnapshot,
     workspacePath: string = this.workspaceDir,
   ): ExtensionActivationResult {
+    if (this.isCurrentTrustedWorkspace(workspacePath)) {
+      const cliOverride =
+        this.enabledExtensionNamesOverride.length > 0
+          ? this.isEnabled(name)
+          : undefined;
+      const loadedIds = new Set(
+        this.getAllLoadedExtensions().map((extension) => extension.id),
+      );
+      const manifestResult =
+        workspaceManifest.resolveWorkspaceManifestActivationForName(
+          this.workspaceManifest,
+          this.workspaceManifestError,
+          name,
+          loadedIds,
+          this.resolveWorkspaceId,
+          (id) =>
+            this.getExtensionActivationForIdentityFromSnapshot(
+              id,
+              snapshot,
+              workspacePath,
+            ),
+          cliOverride,
+        );
+      if (manifestResult) return manifestResult;
+    }
+    const selectedId = this.extensionStore.getWorkspaceExtensionId(
+      snapshot,
+      name,
+      workspacePath,
+    );
+    if (selectedId) {
+      return this.getExtensionActivationForIdentityFromSnapshot(
+        { id: selectedId, name: snapshot.extensions[selectedId]!.name },
+        snapshot,
+        workspacePath,
+      );
+    }
     const entry = Object.entries(snapshot.extensions).find(
       ([, policy]) => policy.name.toLowerCase() === name.toLowerCase(),
     );
@@ -846,6 +1269,13 @@ export class ExtensionManager {
     onCommitted?: ExtensionCommitCallback,
   ): Promise<ExtensionStoreMutationResult> {
     const extension = this.findExtensionById(extensionId);
+    if (extension.versionSlot) {
+      this.findWorkspaceExtensionById(
+        extensionId,
+        this.workspaceDir,
+        this.storeSnapshot,
+      );
+    }
     const endMutation = this.beginMutation('setExtensionDefaultActivation');
     try {
       const snapshot = await this.extensionStore.setDefaultActivation(
@@ -868,7 +1298,12 @@ export class ExtensionManager {
   ): Promise<ExtensionStoreMutationResult> {
     const endMutation = this.beginMutation('setExtensionDefaultActivations');
     try {
-      const identities = this.resolveBatchExtensionIdentities(names);
+      const identities = this.resolveBatchExtensionIdentities(
+        names,
+        this.getAllLoadedExtensions().filter(
+          (extension) => !extension.versionSlot,
+        ),
+      );
       const snapshot = await this.extensionStore.setDefaultActivations(
         identities,
         activation,
@@ -889,7 +1324,14 @@ export class ExtensionManager {
     activation: InitialExtensionActivation,
     onCommitted?: ExtensionCommitCallback,
   ): Promise<ExtensionStoreMutationResult> {
-    const extension = this.findExtensionById(extensionId);
+    const extension =
+      activation.scope === 'workspace'
+        ? this.findWorkspaceExtensionById(
+            extensionId,
+            activation.workspacePath,
+            this.storeSnapshot,
+          )
+        : this.findExtensionById(extensionId);
     const endMutation = this.beginMutation('setExtensionActivationScope');
     try {
       const snapshot = await this.extensionStore.setActivationScope(
@@ -911,14 +1353,24 @@ export class ExtensionManager {
     activation: ExtensionActivation,
     onCommitted?: ExtensionCommitCallback,
   ): Promise<ExtensionStoreMutationResult> {
-    const extension = this.findExtensionById(extensionId);
+    const extension = this.findWorkspaceExtensionById(
+      extensionId,
+      workspacePath,
+      this.storeSnapshot,
+    );
     const endMutation = this.beginMutation('setExtensionWorkspaceActivation');
     try {
-      const snapshot = await this.extensionStore.setWorkspaceActivation(
-        { id: extension.id, name: extension.name },
-        workspacePath,
-        activation,
-      );
+      const snapshot =
+        (await this.toggleWorkspaceManifestExtension(
+          extension.name,
+          activation === 'enabled',
+          workspacePath,
+        )) ??
+        (await this.extensionStore.setWorkspaceActivation(
+          { id: extension.id, name: extension.name },
+          workspacePath,
+          activation,
+        ));
       onCommitted?.(snapshot.generation);
       this.applyStoreActivation(snapshot);
       const warning = await this.refreshToolsAfterActivation(extension.name);
@@ -933,25 +1385,48 @@ export class ExtensionManager {
     workspacePath: string,
     activation: WorkspaceActivation,
     onCommitted?: ExtensionCommitCallback,
+    clearOptions?: ClearWorkspaceActivationOptions,
   ): Promise<ExtensionStoreMutationResult> {
     const endMutation = this.beginMutation('setExtensionWorkspaceActivations');
     try {
-      const identities = this.resolveBatchExtensionIdentities(names);
-      let snapshot: ExtensionStoreSnapshot;
-      let updated = true;
-      if (activation === 'inherit') {
-        const outcome = await this.extensionStore.clearWorkspaceActivations(
-          identities,
-          workspacePath,
-        );
-        snapshot = outcome.snapshot;
-        updated = outcome.updated;
-      } else {
-        snapshot = await this.extensionStore.setWorkspaceActivations(
-          identities,
-          workspacePath,
+      let { snapshot, updated, storeIdentities } =
+        await workspaceManifest.applyWorkspaceManifestBatchActivation({
+          isWorkspaceTrusted: this.isWorkspaceTrusted,
+          manifest: this.workspaceManifest,
+          names,
           activation,
-        );
+          workspacePath,
+          extensionStore: this.extensionStore,
+          resolveStoreIdentities: (n) =>
+            this.resolveBatchExtensionIdentities(n),
+          validateStoreName: validateName,
+          removeEntry: (n) =>
+            this.removeWorkspaceManifestEntry(
+              n,
+              workspacePath,
+              false,
+              clearOptions,
+            ),
+          toggleEntry: (n, enabled) =>
+            this.toggleWorkspaceManifestExtension(n, enabled, workspacePath),
+        });
+      if (storeIdentities.length > 0) {
+        if (activation === 'inherit') {
+          const outcome = await this.extensionStore.clearWorkspaceActivations(
+            storeIdentities,
+            workspacePath,
+            clearOptions,
+          );
+          snapshot = outcome.snapshot;
+          updated = updated || outcome.updated;
+        } else {
+          snapshot = await this.extensionStore.setWorkspaceActivations(
+            storeIdentities,
+            workspacePath,
+            activation,
+          );
+          updated = true;
+        }
       }
       if (!updated) {
         this.applyStoreActivation(snapshot);
@@ -960,7 +1435,7 @@ export class ExtensionManager {
       onCommitted?.(snapshot.generation);
       this.applyStoreActivation(snapshot);
       const warning = await this.refreshToolsAfterActivation(
-        `${identities.length} extensions`,
+        `${names.length} extensions`,
       );
       return warning
         ? { ...snapshot, updated: true, warnings: [warning] }
@@ -972,33 +1447,90 @@ export class ExtensionManager {
 
   private resolveBatchExtensionIdentities(
     names: readonly string[],
+    extensions = this.getLoadedExtensions(),
   ): ExtensionIdentity[] {
     const loadedByName = new Map(
-      this.getLoadedExtensions().map((extension) => [
-        extension.name.toLowerCase(),
-        extension,
-      ]),
+      extensions.map((extension) => [extension.name.toLowerCase(), extension]),
     );
     return names.map((name) => {
       const loaded = loadedByName.get(name.toLowerCase());
       return loaded
-        ? { id: loaded.id, name: loaded.name }
+        ? {
+            id: loaded.id,
+            name: loaded.name,
+            ...(loaded.versionSlot ? { versionSlot: loaded.versionSlot } : {}),
+          }
         : { id: hashValue(name.toLowerCase()), name };
     });
+  }
+
+  private async removeWorkspaceManifestEntry(
+    name: string,
+    workspacePath: string,
+    clearLocalSettings: boolean,
+    clearOptions?: ClearWorkspaceActivationOptions,
+  ): Promise<ExtensionStoreSnapshot | null> {
+    if (!this.isWorkspaceTrusted) return null;
+    return workspaceManifest.removeWorkspaceManifestDeclarationEntry({
+      name,
+      workspacePath,
+      clearLocalSettings,
+      extensionStore: this.extensionStore,
+      resolveId: resolveDeclaredExtensionId,
+      onManifestUpdated: (m) =>
+        this.syncCurrentWorkspaceManifest(workspacePath, m),
+      ...(clearOptions ? { clearOptions } : {}),
+    });
+  }
+
+  private async tryUninstallWorkspaceManifest(
+    name: string,
+    workspacePath: string,
+    onCommitted?: ExtensionCommitCallback,
+  ): Promise<ExtensionStoreMutationResult | null> {
+    const snapshot = await this.removeWorkspaceManifestEntry(
+      name,
+      workspacePath,
+      true,
+    );
+    if (!snapshot) return null;
+    onCommitted?.(snapshot.generation);
+    this.applyStoreActivation(snapshot);
+    const warning = await this.refreshToolsAfterActivation(name);
+    return warning ? { ...snapshot, warnings: [warning] } : snapshot;
   }
 
   async clearExtensionWorkspaceActivation(
     extensionId: string,
     workspacePath: string,
     onCommitted?: ExtensionCommitCallback,
+    clearOptions?: ClearWorkspaceActivationOptions,
   ): Promise<ExtensionStoreMutationResult> {
-    const extension = this.findExtensionById(extensionId);
+    const extension = this.findWorkspaceExtensionById(
+      extensionId,
+      workspacePath,
+      this.storeSnapshot,
+    );
     const endMutation = this.beginMutation('clearExtensionWorkspaceActivation');
     try {
-      const snapshot = await this.extensionStore.clearWorkspaceActivation(
-        { id: extension.id, name: extension.name },
-        workspacePath,
-      );
+      const snapshot =
+        (await this.removeWorkspaceManifestEntry(
+          extension.name,
+          workspacePath,
+          false,
+          clearOptions,
+        )) ??
+        (await this.extensionStore.clearWorkspaceActivation(
+          {
+            id: extension.id,
+            name: extension.name,
+            ...(extension.versionSlot
+              ? { versionSlot: extension.versionSlot }
+              : {}),
+          },
+          workspacePath,
+          clearOptions,
+        ));
       onCommitted?.(snapshot.generation);
       this.applyStoreActivation(snapshot);
       const warning = await this.refreshToolsAfterActivation(extension.name);
@@ -1008,30 +1540,169 @@ export class ExtensionManager {
     }
   }
 
+  /**
+   * Resolve an id inside one workspace's effective view. A version slot bound
+   * to another workspace carries the same name, and writing this workspace's
+   * overrides into it would mis-scope the mutation and leave the other slot
+   * unprunable, so anything but this workspace's selected artifact is
+   * "does not exist".
+   */
+  private getDeclaredExtensionId(
+    name: string,
+    manifest: WorkspaceExtensionsManifest | null = this.workspaceManifest,
+  ): string | undefined {
+    const d = findWorkspaceExtensionDeclaration(manifest, name);
+    return d ? this.resolveWorkspaceId(d.name, d.declaration) : undefined;
+  }
+
+  private findWorkspaceExtensionById(
+    extensionId: string,
+    workspacePath: string,
+    snapshot: ExtensionStoreSnapshot | undefined,
+  ): Extension {
+    const extension = this.findExtensionById(extensionId);
+    if (this.isCurrentTrustedWorkspace(workspacePath)) {
+      const declaredId = this.getDeclaredExtensionId(extension.name);
+      if (declaredId) {
+        if (declaredId !== extensionId) {
+          throw new Error(`Extension with id ${extensionId} does not exist.`);
+        }
+        return extension;
+      }
+    }
+    if (snapshot) {
+      const selectedId = this.extensionStore.getWorkspaceExtensionId(
+        snapshot,
+        extension.name,
+        workspacePath,
+      );
+      if (selectedId !== extensionId) {
+        throw new Error(`Extension with id ${extensionId} does not exist.`);
+      }
+    } else if (extension.versionSlot) {
+      throw new Error(`Extension with id ${extensionId} does not exist.`);
+    }
+    return extension;
+  }
+
   private findExtensionById(extensionId: string): Extension {
-    const extension = this.getLoadedExtensions().find(
-      (candidate) => candidate.id === extensionId,
-    );
+    const extension =
+      this.getAllLoadedExtensions().find(
+        (candidate) => candidate.id === extensionId,
+      ) ??
+      this.getLoadedExtensions().find(
+        (candidate) => candidate.id === extensionId,
+      );
     if (!extension) {
       throw new Error(`Extension with id ${extensionId} does not exist.`);
     }
     return extension;
   }
 
-  private applyStoreActivation(snapshot: ExtensionStoreSnapshot): void {
-    for (const extension of this.getLoadedExtensions()) {
-      if (this.enabledExtensionNamesOverride.length > 0) {
-        extension.isActive = this.isEnabled(extension.name);
-        continue;
+  /**
+   * `uninstall` takes a name or a source path, both case-insensitively (see
+   * `uninstall.ts`), and a name can be installed more than once once versioned
+   * siblings exist. Match the documented identifier first, then narrow among
+   * the matches with the same workspace rule every other mutation uses.
+   */
+  private resolveUninstallIdentifier(
+    extensionIdentifier: string,
+    workspaceDir: string,
+  ): Extension | undefined {
+    const identifier = extensionIdentifier.toLowerCase();
+    const matches = this.getAllLoadedExtensions().filter(
+      (installed) =>
+        installed.config.name.toLowerCase() === identifier ||
+        installed.installMetadata?.source.toLowerCase() === identifier,
+    );
+    if (matches.length === 0) return undefined;
+    const name = matches[0]!.name;
+    const selectedId = this.storeSnapshot
+      ? this.extensionStore.getWorkspaceExtensionId(
+          this.storeSnapshot,
+          name,
+          workspaceDir,
+        )
+      : undefined;
+    if (selectedId === undefined) {
+      return matches.length === 1 ? matches[0] : undefined;
+    }
+    // The snapshot names exactly one artifact for this workspace and name. If
+    // it is missing from the loaded matches (a selected slot whose directory
+    // disappeared), fail closed instead of deleting a copy this workspace does
+    // not run.
+    return matches.find((installed) => installed.id === selectedId);
+  }
+
+  private findExtensionForMutation(
+    name: string,
+    scope: SettingScope,
+  ): Extension | undefined {
+    const candidates = this.getAllLoadedExtensions().filter(
+      (extension) => extension.name === name,
+    );
+    if (scope !== SettingScope.Workspace) {
+      return (
+        candidates.find((extension) => !extension.versionSlot) ??
+        this.selectWorkspaceExtensions(candidates, this.storeSnapshot)[0]
+      );
+    }
+    const declaredId = this.getDeclaredExtensionId(name);
+    if (declaredId) {
+      return this.getAllLoadedExtensions().find(
+        (extension) => extension.id === declaredId,
+      );
+    }
+    if (this.storeSnapshot) {
+      const selectedId = this.extensionStore.getWorkspaceExtensionId(
+        this.storeSnapshot,
+        name,
+        this.workspaceDir,
+      );
+      if (selectedId) {
+        return candidates.find((extension) => extension.id === selectedId);
       }
+    }
+    return candidates.find((extension) => !extension.versionSlot);
+  }
+
+  private readTrustedWorkspaceManifest(): {
+    manifest: WorkspaceExtensionsManifest | null;
+    error?: string;
+  } {
+    return this.isWorkspaceTrusted
+      ? readWorkspaceExtensionsManifest(this.workspaceDir)
+      : { manifest: null };
+  }
+
+  getWorkspaceExtensionManifest(): WorkspaceExtensionsManifest | null {
+    return this.workspaceManifest;
+  }
+
+  getWorkspaceExtensionDiagnostics(): readonly WorkspaceExtensionDiagnostic[] {
+    return this.workspaceManifestDiagnostics;
+  }
+  private applyStoreActivation(snapshot: ExtensionStoreSnapshot): void {
+    this.storeSnapshot = snapshot;
+    const allLoaded = this.getAllLoadedExtensions();
+    const loadedIds = new Set(allLoaded.map((extension) => extension.id));
+    for (const extension of allLoaded) {
+      extension.artifactGeneration =
+        snapshot.extensions[extension.id]?.artifactGeneration;
       extension.isActive =
-        this.extensionStore.getActivation(
+        this.getExtensionActivationForIdentityFromSnapshot(
+          { id: extension.id, name: extension.name },
           snapshot,
-          extension.id,
-          extension.name,
           this.workspaceDir,
         ).effective === 'enabled';
     }
+    this.workspaceManifestDiagnostics =
+      workspaceManifest.collectWorkspaceManifestDiagnostics(
+        this.workspaceManifest,
+        this.workspaceManifestError,
+        loadedIds,
+        this.resolveWorkspaceId,
+      );
   }
 
   private async refreshToolsAfterActivation(
@@ -1069,11 +1740,35 @@ export class ExtensionManager {
   }
 
   getExtensionScope(name: string): ExtensionScope | undefined {
+    if (findWorkspaceExtensionDeclaration(this.workspaceManifest, name)) {
+      return 'project';
+    }
+    const snapshot = this.storeSnapshot;
+    const selected =
+      snapshot &&
+      this.extensionStore.getWorkspaceExtensionId(
+        snapshot,
+        name,
+        this.workspaceDir,
+      );
+    if (selected && snapshot?.extensions[selected]?.versionSlot)
+      return 'project';
     return this.preferencesStore.getScope(name);
   }
 
   getExtensionScopes(): Record<string, ExtensionScope> {
-    return this.preferencesStore.getScopes();
+    const scopes: Record<string, ExtensionScope> = {
+      ...this.preferencesStore.getScopes(),
+    };
+    for (const name of Object.keys(this.workspaceManifest?.extensions ?? {})) {
+      scopes[name] = 'project';
+    }
+    for (const extension of this.getLoadedExtensions()) {
+      if (extension.versionSlot) {
+        scopes[extension.name] = 'project';
+      }
+    }
+    return scopes;
   }
 
   setExtensionScope(name: string, scope: ExtensionScope): void {
@@ -1115,32 +1810,53 @@ export class ExtensionManager {
     return this.sourceRegistryStore.read();
   }
 
+  parseInstallSource(
+    source: string,
+    cwd?: string,
+  ): Promise<ExtensionInstallMetadata> {
+    return parseInstallSource(source, {
+      networkPolicy: this.networkPolicy,
+      ...(cwd === undefined ? {} : { cwd }),
+    });
+  }
+
   /**
    * Adds a marketplace source. Loads the marketplace config to resolve a
    * human-readable name (falling back to the raw source). Throws if no
    * marketplace config can be resolved from the source.
    */
-  async addSource(source: string): Promise<ExtensionSource> {
+  async addSource(
+    source: string,
+    options?: { cwd?: string },
+  ): Promise<ExtensionSource> {
     const trimmed = source.trim();
     if (!trimmed) {
       throw new Error('Marketplace source cannot be empty.');
     }
-    const config = await loadMarketplaceConfigFromSource(
-      trimmed,
-      this.networkPolicy,
-    );
+    const cwd = options?.cwd;
+    const normalized = await resolveExistingLocalExtensionSource(trimmed, cwd);
+    const config =
+      cwd === undefined
+        ? await loadMarketplaceConfigFromSource(normalized, this.networkPolicy)
+        : await loadMarketplaceConfigFromSource(
+            normalized,
+            this.networkPolicy,
+            cwd,
+          );
     if (!config) {
       // A "marketplace" is a Claude-format collection (.claude-plugin/
       // marketplace.json). A single extension repo (Gemini/Claude/git/npm) is
       // not a marketplace — guide the user to install it directly instead.
       let isInstallableExtension = false;
+      let probeError: unknown;
       try {
-        await parseInstallSource(trimmed, {
-          networkPolicy: this.networkPolicy,
-        });
+        await this.parseInstallSource(trimmed, cwd);
         isInstallableExtension = true;
-      } catch {
-        // Not a recognizable install source either.
+      } catch (error) {
+        // Not a recognizable install source either; remember why so a
+        // policy rejection below can surface its real reason instead of the
+        // misleading "no marketplace" message.
+        probeError = error;
       }
       const redacted = redactUrlCredentials(trimmed);
       if (isInstallableExtension) {
@@ -1148,6 +1864,15 @@ export class ExtensionManager {
           `"${redacted}" looks like a single extension, not a marketplace. ` +
             `Install it directly with: /extensions install ${redacted}`,
         );
+      }
+      // A policy rejection (e.g. an insecure archive URL) is the actionable
+      // diagnosis for this source — rethrow it so the user sees the reason
+      // instead of the generic "No marketplace found" guidance. Note the
+      // marketplace probe above has already attempted the fetch by this
+      // point; rethrowing here only changes the reported reason, not the
+      // request behaviour.
+      if (probeError instanceof InsecureArchiveUrlError) {
+        throw probeError;
       }
       throw new Error(
         `No marketplace found at "${redacted}". ` +
@@ -1160,8 +1885,8 @@ export class ExtensionManager {
       const now = new Date().toISOString();
       const entry: ExtensionSource = {
         name: config.name || trimmed,
-        source: trimmed,
-        type: parseExtensionSourceType(trimmed),
+        source: normalized,
+        type: parseExtensionSourceType(normalized),
         addedAt: now,
         lastUpdatedAt: now,
       };
@@ -1204,8 +1929,17 @@ export class ExtensionManager {
     return updated;
   }
 
-  loadSource(source: string): Promise<ClaudeMarketplaceConfig | null> {
-    return loadMarketplaceConfigFromSource(source, this.networkPolicy);
+  loadSource(
+    source: string,
+    options?: { cwd?: string },
+  ): Promise<ClaudeMarketplaceConfig | null> {
+    return options?.cwd === undefined
+      ? loadMarketplaceConfigFromSource(source, this.networkPolicy)
+      : loadMarketplaceConfigFromSource(
+          source,
+          this.networkPolicy,
+          options.cwd,
+        );
   }
 
   /**
@@ -1216,22 +1950,35 @@ export class ExtensionManager {
    */
   async discoverPlugins(options?: {
     refresh?: boolean;
+    cwd?: string;
   }): Promise<DiscoveredPlugin[]> {
     const installedNames = new Set(
       this.getLoadedExtensions().map((ext) => ext.name),
     );
-    if (this.discoverCache && !options?.refresh) {
+    const cwd =
+      options?.cwd === undefined ? undefined : path.resolve(options.cwd);
+    if (
+      this.discoverCache &&
+      this.discoverCacheCwd === cwd &&
+      !options?.refresh
+    ) {
       return this.discoverCache.map((plugin) => ({
         ...plugin,
         installed: installedNames.has(plugin.name),
       }));
     }
-    const result = await discoverPlugins(
-      this.getSources(),
-      installedNames,
-      this.networkPolicy,
-    );
+    const sources = this.getSources();
+    const result =
+      cwd === undefined
+        ? await discoverPlugins(sources, installedNames, this.networkPolicy)
+        : await discoverPlugins(
+            sources,
+            installedNames,
+            this.networkPolicy,
+            cwd,
+          );
     this.discoverCache = result;
+    this.discoverCacheCwd = cwd;
     return result;
   }
 
@@ -1262,42 +2009,63 @@ export class ExtensionManager {
   async refreshCacheWithSnapshot(options?: {
     names?: string[];
   }): Promise<ExtensionStoreSnapshot> {
-    const requestedNames = options?.names?.filter(Boolean) ?? [];
+    // A read-only refresh can reuse the cache while the Store is pinned.
+    // Replacing the Extension objects here would change an executing tool graph.
+    if (this.turnReaders && this.storeSnapshot) return this.storeSnapshot;
+    this.refreshing++;
+    try {
+      return await this.loadExtensionCache(options);
+    } finally {
+      this.refreshing--;
+    }
+  }
+
+  private async loadExtensionCache(options?: {
+    names?: string[];
+  }): Promise<ExtensionStoreSnapshot> {
+    const requestedNames = new Set(
+      options?.names?.filter(Boolean).map((name) => name.toLowerCase()),
+    );
     // Captured before the load, not after: an install landing mid-refresh must
     // leave the committed fingerprint stale so the next check still sees it.
     // Stamping post-load would mask that change until something else moved.
     const dirFingerprintBeforeLoad =
-      requestedNames.length === 0 ? this.extensionDirFingerprint() : undefined;
+      requestedNames.size === 0 ? this.extensionDirFingerprint() : undefined;
+    const manifestResult = this.readTrustedWorkspaceManifest();
     const { value: extensions, snapshot } =
       await this.extensionStore.readConsistent(async () => {
-        let loaded: Extension[];
-        if (requestedNames.length > 0) {
-          loaded = (
-            await Promise.all(
-              requestedNames.map((name) => this.loadExtensionByName(name)),
-            )
-          ).filter((extension): extension is Extension => extension !== null);
-        } else {
-          // Default: load all extensions from QWEN_HOME-aware user extensions dir.
-          loaded = await this.loadExtensionsFromExtensionsDir(
-            this.configDir,
-            this.workspaceDir,
-          );
-        }
+        const loaded = await this.loadAllInstalledExtensions(
+          this.workspaceDir,
+          {
+            ...(requestedNames.size > 0 ? { names: requestedNames } : {}),
+            // Hydration reads the candidate manifest for settings defaults
+            // without publishing it to manager state before the load settles.
+            workspaceManifest: manifestResult.manifest,
+          },
+        );
         return {
           value: loaded,
           extensions: loaded.map((extension) => ({
             id: extension.id,
             name: extension.name,
+            versionSlot: extension.versionSlot,
           })),
         };
       });
+    this.workspaceManifest = manifestResult.manifest;
+    this.workspaceManifestError = manifestResult.error;
     const nextCache = new Map<string, Extension>();
     extensions.forEach((extension) => {
-      nextCache.set(extension.name, extension);
+      nextCache.set(extensionCacheKey(extension), extension);
     });
     this.extensionCache = nextCache;
-    this.applyStoreActivation(snapshot);
+    const adopted = await this.markDeclaredSlotsOwned(snapshot);
+    this.applyStoreActivation(adopted);
+    if (!this.cacheInitialized) {
+      this.runtimeGeneration =
+        requestedNames.size === 0 ? adopted.generation : undefined;
+      this.cacheInitialized = true;
+    }
     // Only a full refresh establishes a baseline. A name-filtered refresh leaves
     // the cache partial, so claiming the whole directory is up to date would let
     // `refreshCacheIfSourcesChanged` report "unchanged" over a partial set.
@@ -1306,7 +2074,118 @@ export class ExtensionManager {
         dirFingerprintBeforeLoad,
       );
     }
-    return snapshot;
+    return adopted;
+  }
+
+  private async markDeclaredSlotsOwned(
+    snapshot: ExtensionStoreSnapshot,
+  ): Promise<ExtensionStoreSnapshot> {
+    return workspaceManifest.adoptDeclaredWorkspaceSlots({
+      isWorkspaceTrusted: this.isWorkspaceTrusted,
+      manifest: this.workspaceManifest,
+      loadedExtensions: this.getAllLoadedExtensions(),
+      extensionStore: this.extensionStore,
+      snapshot,
+      workspacePath: this.workspaceDir,
+      resolveId: this.resolveWorkspaceId,
+    });
+  }
+
+  /**
+   * Loads the extension catalog — identity fields only (id, name, version,
+   * install metadata, activation policy) — and returns it with the store's
+   * snapshot. Skills, commands, agents, hooks, and context files are NOT
+   * loaded, so this costs one manifest read per extension instead of a full
+   * subresource scan. The inclusion set matches the full load exactly: the
+   * manifest head rejects the same manifests the full load's catch rejects.
+   *
+   * Unlike `refreshCacheWithSnapshot`, this touches no manager state: no
+   * `extensionCache` write (the entries carry no subresources, so caching
+   * them would poison a shared manager) and no fingerprint baseline commit
+   * (which would make a later `refreshCacheIfSourcesChanged` on a shared
+   * manager report "unchanged" over a manifest-only cache). That also keeps
+   * the per-request cost down — no fingerprint walk on this path.
+   *
+   * The fingerprint still governs invalidation for full refreshes and is
+   * unaffected by this method: it covers only install metadata and manifests
+   * — never skill files — so a skill-only edit does not change the catalog's
+   * inputs either, which is exactly the desired behavior.
+   */
+  async refreshCatalogSnapshot(options?: {
+    names?: string[];
+  }): Promise<{ snapshot: ExtensionStoreSnapshot; extensions: Extension[] }> {
+    const requestedNames = options?.names?.filter(Boolean) ?? [];
+    const { value: extensions, snapshot } =
+      await this.extensionStore.readConsistent(async () => {
+        // Default: load all extensions from QWEN_HOME-aware user extensions
+        // dir, then filter names from the manifest-only result so a filtered
+        // catalog never falls back to a full subresource load.
+        const loadedAll = await this.loadAllInstalledExtensions(
+          this.workspaceDir,
+          { manifestOnly: true },
+        );
+        const loaded =
+          requestedNames.length > 0
+            ? loadedAll.filter((extension) =>
+                requestedNames.some(
+                  (name) => name.toLowerCase() === extension.name.toLowerCase(),
+                ),
+              )
+            : loadedAll;
+        return {
+          value: loaded,
+          extensions: loaded.map((extension) => ({
+            id: extension.id,
+            name: extension.name,
+            versionSlot: extension.versionSlot,
+          })),
+        };
+      });
+    const { manifest, error } = this.readTrustedWorkspaceManifest();
+    this.workspaceManifest = manifest;
+    this.workspaceManifestError = error;
+    return {
+      snapshot,
+      extensions: this.selectWorkspaceExtensions(
+        extensions,
+        snapshot,
+        manifest,
+        Boolean(error),
+      ),
+    };
+  }
+
+  async refreshExtensionDetailsSnapshot(name: string): Promise<{
+    snapshot: ExtensionStoreSnapshot;
+    extension: Extension | null;
+  }> {
+    const { manifest, error } = this.readTrustedWorkspaceManifest();
+    const { value: extensions, snapshot } =
+      await this.extensionStore.readConsistent(async () => {
+        const loaded = await this.loadAllInstalledExtensions(
+          this.workspaceDir,
+          { detailName: name, workspaceManifest: manifest },
+        );
+        return {
+          value: loaded,
+          extensions: loaded.map(({ id, name, versionSlot }) => ({
+            id,
+            name,
+            versionSlot,
+          })),
+        };
+      });
+    this.workspaceManifest = manifest;
+    this.workspaceManifestError = error;
+    const [extension] = this.selectWorkspaceExtensions(
+      extensions.filter(
+        (entry) => entry.name.toLowerCase() === name.toLowerCase(),
+      ),
+      snapshot,
+      manifest,
+      Boolean(error),
+    );
+    return { snapshot, extension: extension ?? null };
   }
 
   private static stampPath(target: string, followSymlinks = true): string {
@@ -1347,9 +2226,7 @@ export class ExtensionManager {
     } catch {
       return 'dir:-';
     }
-    const parts: string[] = [];
-    for (const entry of entries) {
-      const extensionRoot = path.join(this.configDir, entry);
+    const stampExtensionRoot = (extensionRoot: string): string => {
       const installMetadata = this.loadInstallMetadata(extensionRoot);
       const effectiveRoot =
         installMetadata?.type === 'link' &&
@@ -1373,17 +2250,39 @@ export class ExtensionManager {
           followManifestSymlink = false;
         }
       }
-      const stamp = ExtensionManager.stampPath(
-        manifestPath,
-        followManifestSymlink,
-      );
+      return ExtensionManager.stampPath(manifestPath, followManifestSymlink);
+    };
+    const parts: string[] = [];
+    for (const entry of entries) {
+      const stamp = stampExtensionRoot(path.join(this.configDir, entry));
       // Entries with no manifest are not extensions — notably the enablement
       // file, which lives in this directory and is created lazily by the store.
-      // Counting them would make the store's own bookkeeping look like an
-      // install and cost one spurious refresh.
       if (stamp === '-') continue;
       parts.push(`ext:${entry}:${stamp}`);
     }
+    let versionedNames: string[] = [];
+    try {
+      versionedNames = fs.readdirSync(this.extensionStore.versionsDir);
+    } catch {
+      versionedNames = [];
+    }
+    for (const extName of versionedNames) {
+      const extDir = path.join(this.extensionStore.versionsDir, extName);
+      let slots: string[] = [];
+      try {
+        slots = fs.readdirSync(extDir);
+      } catch {
+        continue;
+      }
+      for (const slot of slots) {
+        const stamp = stampExtensionRoot(path.join(extDir, slot));
+        if (stamp === '-') continue;
+        parts.push(`ver:${extName}/${slot}:${stamp}`);
+      }
+    }
+    parts.push(
+      `manifest:${this.isWorkspaceTrusted ? ExtensionManager.stampPath(workspaceManifest.getWorkspaceExtensionsManifestPath(this.workspaceDir), false) : 'untrusted'}`,
+    );
     // Sorted so directory iteration order cannot make an unchanged set look
     // moved.
     return parts.sort().join('|');
@@ -1447,49 +2346,213 @@ export class ExtensionManager {
     return await revalidation;
   }
 
-  getLoadedExtensions(): Extension[] {
+  /**
+   * Returns all installed extension instances across both the primary user
+   * directory and the versioned store (management view).
+   */
+  getAllLoadedExtensions(): Extension[] {
     if (!this.extensionCache) {
       return [];
     }
-    return [...this.extensionCache!.values()];
+    return [...this.extensionCache.values()];
+  }
+
+  /** Drops every cached identity carrying this id (see `extensionCacheKey`). */
+  private dropCachedExtension(extensionId: string): void {
+    if (!this.extensionCache) return;
+    const suffix = `\u0000${extensionId}`;
+    for (const key of [...this.extensionCache.keys()]) {
+      if (key.endsWith(suffix)) this.extensionCache.delete(key);
+    }
+  }
+
+  /**
+   * Returns the workspace-scoped effective extension view: at most one entry
+   * per case-insensitive extension name, preferring the active version for the
+   * current workspace, then a non-versioned primary copy.
+   */
+  getLoadedExtensions(): Extension[] {
+    return this.selectWorkspaceExtensions(
+      this.getAllLoadedExtensions(),
+      this.storeSnapshot,
+    );
+  }
+
+  getExtensionsForUpdate(): Extension[] {
+    const byName = new Map(
+      this.getLoadedExtensions().map((extension) => [
+        extension.name,
+        extension,
+      ]),
+    );
+    for (const extension of this.getAllLoadedExtensions()) {
+      if (!extension.versionSlot) byName.set(extension.name, extension);
+    }
+    return [...byName.values()];
+  }
+
+  getRuntimeMcpServers(
+    extension: Extension,
+  ): Record<string, MCPServerConfig> | undefined {
+    return (
+      this.runtimeExtensionMcpServers.get(extension) ??
+      filterExtensionMcpServers(extension.config.mcpServers)
+    );
+  }
+
+  selectWorkspaceExtensions(
+    extensions: readonly Extension[],
+    snapshot: ExtensionStoreSnapshot | undefined,
+    manifest: WorkspaceExtensionsManifest | null = this.workspaceManifest,
+    manifestInvalid: boolean = manifest === null &&
+      Boolean(this.workspaceManifestError),
+  ): Extension[] {
+    const byName = new Map<string, Extension>();
+    const selected = snapshot
+      ? this.extensionStore.getWorkspaceExtensionIds(
+          snapshot,
+          this.workspaceDir,
+        )
+      : undefined;
+    for (const extension of extensions) {
+      const key = extension.name.toLowerCase();
+      const declaredId = this.getDeclaredExtensionId(extension.name, manifest);
+      if (declaredId) {
+        if (extension.id === declaredId) byName.set(key, extension);
+        continue;
+      }
+      if (manifestInvalid) continue;
+      if (selected) {
+        // The snapshot names exactly one artifact per workspace and name.
+        // Never seed a name from an arbitrary slot: another workspace's
+        // version, or this workspace's selected slot whose artifact is
+        // missing, must stay invisible rather than surface as this
+        // workspace's extension and be mutated through it.
+        const selectedId = selected.get(key);
+        if (selectedId !== undefined) {
+          if (extension.id === selectedId) byName.set(key, extension);
+          continue;
+        }
+        if (extension.versionSlot) continue;
+        if (!byName.has(key)) byName.set(key, extension);
+        continue;
+      }
+      const existing = byName.get(key);
+      if (!existing) {
+        byName.set(key, extension);
+        continue;
+      }
+      if (extension.isActive !== existing.isActive) {
+        if (extension.isActive) byName.set(key, extension);
+        continue;
+      }
+      if (!extension.versionSlot && existing.versionSlot) {
+        byName.set(key, extension);
+      }
+    }
+    return [...byName.values()];
+  }
+
+  private async loadAllInstalledExtensions(
+    workspaceDir: string,
+    options: {
+      manifestOnly?: boolean;
+      detailName?: string;
+      names?: ReadonlySet<string>;
+      workspaceManifest?: WorkspaceExtensionsManifest | null;
+    } = {},
+  ): Promise<Extension[]> {
+    const [primary, versioned] = await Promise.allSettled([
+      this.loadExtensionsFromExtensionsDir(
+        this.configDir,
+        workspaceDir,
+        options,
+      ),
+      this.loadExtensionsFromVersionsDir(
+        this.extensionStore.versionsDir,
+        workspaceDir,
+        options,
+      ),
+    ]);
+    // Drain both scans before a failure can release the store read lock.
+    if (primary.status === 'rejected') throw primary.reason;
+    if (versioned.status === 'rejected') throw versioned.reason;
+    return [...primary.value, ...versioned.value];
+  }
+
+  private async loadExtensionsFromVersionsDir(
+    versionsDir: string,
+    workspaceDir: string,
+    options: {
+      manifestOnly?: boolean;
+      detailName?: string;
+      names?: ReadonlySet<string>;
+      workspaceManifest?: WorkspaceExtensionsManifest | null;
+    } = {},
+  ): Promise<Extension[]> {
+    let extNames: string[];
+    try {
+      extNames = fs.readdirSync(versionsDir);
+    } catch {
+      return [];
+    }
+    const slots = extNames.flatMap((extName) => {
+      const extNameDir = path.join(versionsDir, extName);
+      try {
+        if (!fs.statSync(extNameDir).isDirectory()) return [];
+        return fs
+          .readdirSync(extNameDir, { withFileTypes: true })
+          .filter(
+            (slot) => slot.isDirectory() && isExtensionVersionSlot(slot.name),
+          )
+          .map((slot) => ({
+            dir: path.join(extNameDir, slot.name),
+            versionSlot: slot.name,
+          }));
+      } catch {
+        return [];
+      }
+    });
+    return this.loadExtensionDirs(slots, workspaceDir, options);
+  }
+
+  private async loadExtensionDirs(
+    entries: ReadonlyArray<{ dir: string; versionSlot?: string }>,
+    workspaceDir: string,
+    options: {
+      manifestOnly?: boolean;
+      detailName?: string;
+      names?: ReadonlySet<string>;
+      workspaceManifest?: WorkspaceExtensionsManifest | null;
+    },
+  ): Promise<Extension[]> {
+    const extensions: Extension[] = [];
+    const batchSize = 4;
+    for (let offset = 0; offset < entries.length; offset += batchSize) {
+      // Drain in-flight loads before a failure can release the store read lock.
+      const results = await Promise.allSettled(
+        entries
+          .slice(offset, offset + batchSize)
+          .map((entry) =>
+            this.loadExtension(
+              { extensionDir: entry.dir, workspaceDir },
+              entry.versionSlot
+                ? { ...options, versionSlot: entry.versionSlot }
+                : options,
+            ),
+          ),
+      );
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value != null) extensions.push(result.value);
+      }
+    }
+    return extensions;
   }
 
   // ==========================================================================
   // Extension loading methods
   // ==========================================================================
-
-  /**
-   * Loads an extension by name.
-   */
-  async loadExtensionByName(
-    name: string,
-    workspaceDir?: string,
-  ): Promise<Extension | null> {
-    const cwd = workspaceDir ?? this.workspaceDir;
-    const userExtensionsDir = this.configDir;
-    if (!fs.existsSync(userExtensionsDir)) {
-      return null;
-    }
-
-    for (const subdir of fs.readdirSync(userExtensionsDir)) {
-      const extensionDir = path.join(userExtensionsDir, subdir);
-      if (!fs.statSync(extensionDir).isDirectory()) {
-        continue;
-      }
-      const extension = await this.loadExtension({
-        extensionDir,
-        workspaceDir: cwd,
-      });
-      if (
-        extension &&
-        extension.config.name.toLowerCase() === name.toLowerCase()
-      ) {
-        return extension;
-      }
-    }
-
-    return null;
-  }
 
   async loadExtensionsFromDir(dir: string): Promise<Extension[]> {
     const storage = new Storage(dir);
@@ -1502,6 +2565,12 @@ export class ExtensionManager {
   private async loadExtensionsFromExtensionsDir(
     extensionsDir: string,
     workspaceDir: string,
+    options: {
+      manifestOnly?: boolean;
+      detailName?: string;
+      names?: ReadonlySet<string>;
+      workspaceManifest?: WorkspaceExtensionsManifest | null;
+    } = {},
   ): Promise<Extension[]> {
     let subdirs: string[];
     try {
@@ -1509,30 +2578,35 @@ export class ExtensionManager {
     } catch {
       return [];
     }
-
-    const extensions: Extension[] = [];
-    for (const subdir of subdirs) {
-      const extensionDir = path.join(extensionsDir, subdir);
-      const extension = await this.loadExtension({
-        extensionDir,
-        workspaceDir,
-      });
-      if (extension != null) {
-        extensions.push(extension);
-      }
-    }
-    return extensions;
+    return this.loadExtensionDirs(
+      subdirs.map((subdir) => ({
+        dir: path.join(extensionsDir, subdir),
+      })),
+      workspaceDir,
+      options,
+    );
   }
 
-  async loadExtension(
+  /**
+   * Loads everything an extension's manifest itself provides: install
+   * metadata, the parsed (and env-resolved) config, the extension id, and the
+   * base `Extension` object. Everything sourced from subresource directories
+   * (skills, commands, agents, hooks, context files) is left to the caller.
+   *
+   * The agent-plugins-v1 MCP load always runs here because its throws are
+   * part of this head's rejection set — skipping it would change which
+   * extensions a caller sees. With `createDataDir` (the default) a
+   * successful load also mkdirs the plugin data root; catalog-style callers
+   * pass `false` so a read-only refresh performs no write.
+   */
+  private async loadExtensionManifestHead(
     context: LoadExtensionContext,
-    options: { throwOnError?: boolean } = {},
-  ): Promise<Extension | null> {
-    const { extensionDir, workspaceDir } = context;
-    if (!fs.statSync(extensionDir).isDirectory()) {
-      return null;
-    }
-
+    options: { createDataDir?: boolean; names?: ReadonlySet<string> } = {},
+  ): Promise<{
+    extension: Extension;
+    loadedManifest: LoadedExtensionManifest;
+  }> {
+    const { extensionDir } = context;
     const installMetadata = this.loadInstallMetadata(extensionDir);
     let effectiveExtensionPath = extensionDir;
 
@@ -1545,75 +2619,254 @@ export class ExtensionManager {
     }
 
     try {
-      const loadedManifest = this.loadExtensionManifest({
-        extensionDir: effectiveExtensionPath,
-        workspaceDir,
-      });
-      let config = loadedManifest.config;
-      if (loadedManifest.format === 'qwen') {
-        config = resolveEnvVarsInObject(config);
-      }
-      const extensionId = getExtensionId(config, installMetadata);
-      if (loadedManifest.format === 'agent-plugins-v1') {
-        config = {
-          ...config,
-          mcpServers: await loadAgentPluginMcpServers(
-            effectiveExtensionPath,
-            this.extensionStore.agentPluginDataRoot(extensionId),
-            { createDataDir: true },
-          ),
-        };
-      }
-
-      const extension: Extension = {
-        id: extensionId,
-        name: config.name,
-        displayName: config.displayName,
-        version:
-          config.version ||
-          installMetadata?.marketplaceConfig?.metadata?.version ||
-          '1.0.0',
-        path: effectiveExtensionPath,
-        format: loadedManifest.format,
+      return await this.loadExtensionManifestHeadResolved(
+        context,
         installMetadata,
-        isActive: this.isEnabled(config.name, this.workspaceDir),
-        config,
-        settings: config.settings,
-        contextFiles: [],
+        effectiveExtensionPath,
+        options,
+      );
+    } catch (error) {
+      // Name the path where the failure actually happened — the linked
+      // source for linked installs, not the install dir that only holds the
+      // metadata sidecar. loadExtension's catch surfaces this for its skip
+      // warning.
+      const withManifestPath = error as Error & { manifestPath?: string };
+      if (!withManifestPath.manifestPath) {
+        withManifestPath.manifestPath = effectiveExtensionPath;
+      }
+      throw error;
+    }
+  }
+
+  private async loadExtensionManifestHeadResolved(
+    context: LoadExtensionContext,
+    installMetadata: ExtensionInstallMetadata | undefined,
+    effectiveExtensionPath: string,
+    options: { createDataDir?: boolean; names?: ReadonlySet<string> },
+  ): Promise<{
+    extension: Extension;
+    loadedManifest: LoadedExtensionManifest;
+  }> {
+    const { workspaceDir } = context;
+    const loadedManifest = this.loadExtensionManifest({
+      extensionDir: effectiveExtensionPath,
+      workspaceDir,
+    });
+    let config = loadedManifest.config;
+    if (loadedManifest.format === 'qwen') {
+      config = resolveEnvVarsInObjectWithHooks(config, undefined, {
+        preserveQoderPluginRoot: installMetadata?.originSource === 'Qoder',
+      });
+    }
+    const extensionId = getExtensionId(config, installMetadata);
+    if (loadedManifest.format === 'agent-plugins-v1') {
+      // The MCP load runs on the manifest-only path too (with its data-dir
+      // creation disabled): its throws are part of the head's rejection set,
+      // so skipping it there would make the catalog list extensions the full
+      // load skips — e.g. a plugin whose mcp.json is a path-escaping symlink.
+      // With createDataDir (the default) a successful load also mkdirs the
+      // plugin data root for stdio servers.
+      config = {
+        ...config,
+        mcpServers: await loadAgentPluginMcpServers(
+          effectiveExtensionPath,
+          this.extensionStore.agentPluginDataRoot(extensionId),
+          {
+            schemaVersion: loadedManifest.schemaVersion,
+            createDataDir:
+              options.createDataDir !== false &&
+              (options.names?.has(config.name.toLowerCase()) ?? true),
+          },
+        ),
       };
+    }
 
-      if (config.mcpServers) {
-        extension.mcpServers = Object.fromEntries(
-          Object.entries(config.mcpServers).map(([key, value]) => [
-            key,
-            filterMcpConfig(value),
-          ]),
-        );
+    const extension: Extension = {
+      id: extensionId,
+      name: config.name,
+      displayName: config.displayName,
+      version:
+        config.version ||
+        installMetadata?.marketplaceConfig?.metadata?.version ||
+        '1.0.0',
+      path: effectiveExtensionPath,
+      installDir: context.extensionDir,
+      format: loadedManifest.format,
+      installMetadata,
+      isActive: this.isEnabled(config.name, this.workspaceDir),
+      config,
+      settings: config.settings,
+      contextFiles: [],
+    };
+
+    if (config.mcpServers) {
+      extension.mcpServers = filterExtensionMcpServers(config.mcpServers);
+    }
+
+    if (loadedManifest.format === 'qwen' && config.channels) {
+      extension.channels = config.channels;
+    }
+
+    return { extension, loadedManifest };
+  }
+
+  async loadExtension(
+    context: LoadExtensionContext,
+    options: {
+      throwOnError?: boolean;
+      manifestOnly?: boolean;
+      detailName?: string;
+      names?: ReadonlySet<string>;
+      versionSlot?: string;
+      workspaceManifest?: WorkspaceExtensionsManifest | null;
+    } = {},
+  ): Promise<Extension | null> {
+    const { extensionDir } = context;
+    if (!fs.statSync(extensionDir).isDirectory()) {
+      return null;
+    }
+
+    let extension: Extension | undefined;
+    try {
+      // Destructured separately so `extension` stays visible in the catch
+      // below for the skip warning's path.
+      const head = await this.loadExtensionManifestHead(context, {
+        createDataDir:
+          !options.manifestOnly && options.detailName === undefined,
+        names: options.names,
+      });
+      extension = head.extension;
+      if (options.versionSlot) extension.versionSlot = options.versionSlot;
+      if (options.names && !options.names.has(extension.name.toLowerCase())) {
+        return null;
       }
 
-      if (loadedManifest.format === 'qwen' && config.channels) {
-        extension.channels = config.channels;
+      if (
+        options.manifestOnly ||
+        (options.detailName !== undefined &&
+          extension.name.toLowerCase() !== options.detailName.toLowerCase())
+      ) {
+        // Catalog-style loads: everything after the head is subresource work
+        // the catalog never reads, and skipping it here keeps the inclusion
+        // set identical to the full load — the head throws for the same
+        // manifests the full load's catch would reject, so both paths list
+        // exactly the same extensions.
+        return extension;
       }
 
+      const { loadedManifest } = head;
+      const config = extension.config;
+      const effectiveExtensionPath = extension.path;
+      if (
+        options.versionSlot &&
+        this.isWorkspaceTrusted &&
+        loadedManifest.config.mcpServers &&
+        config.settings?.length
+      ) {
+        try {
+          const stored = await getEnvContents(
+            config,
+            extension.id,
+            this.getExtensionSettingsPathOptions(
+              extension,
+              context.workspaceDir,
+              options.workspaceManifest,
+            ),
+          );
+          const values = Object.fromEntries(
+            config.settings
+              .map((setting) => setting.envVar)
+              .filter(
+                (key) =>
+                  Object.hasOwn(stored, key) && !isInternalSecretEnvVar(key),
+              )
+              .map((key) => [key, stored[key]!]),
+          );
+          this.runtimeExtensionMcpServers.set(
+            extension,
+            Object.fromEntries(
+              Object.entries(loadedManifest.config.mcpServers).map(
+                ([name, server]) => {
+                  const hydrated = resolveEnvVarsInObject(server, values);
+                  return [
+                    name,
+                    filterMcpConfig({
+                      ...hydrated,
+                      ...(server.command
+                        ? { env: { ...values, ...hydrated.env } }
+                        : {}),
+                    }),
+                  ];
+                },
+              ),
+            ),
+          );
+        } catch {
+          debugLogger.warn(
+            `Could not read runtime settings for extension "${extension.name}".`,
+          );
+        }
+      }
+
+      const onSkillsDiscoveryError = () => {
+        head.extension.skillsDiscoveryHasErrors = true;
+      };
       if (loadedManifest.format === 'agent-plugins-v1') {
+        if (loadedManifest.schemaVersion === '1.1.0') {
+          extension.hooks = loadAgentPluginHooks(
+            effectiveExtensionPath,
+            this.extensionStore.agentPluginDataRoot(extension.id),
+            extension.name,
+          );
+        }
         extension.commands = [];
-        extension.skills = await loadAgentPluginSkills(effectiveExtensionPath);
+        extension.skills = await loadAgentPluginSkills(
+          effectiveExtensionPath,
+          onSkillsDiscoveryError,
+        );
         extension.agents = [];
+        // The Agent Plugins v1 schema defines no workflows.
+        extension.workflows = [];
       } else {
-        extension.commands = await loadCommandsFromDir(
-          `${effectiveExtensionPath}/commands`,
-        );
-        extension.contextFiles = getContextFileNames(config)
-          .map((contextFileName) =>
-            path.join(effectiveExtensionPath, contextFileName),
-          )
-          .filter((contextFilePath) => fs.existsSync(contextFilePath));
-        extension.skills = await loadSkillsFromDir(
-          `${effectiveExtensionPath}/skills`,
-        );
-        extension.agents = await loadSubagentFromDir(
-          `${effectiveExtensionPath}/agents`,
-        );
+        const agentExecutorRefusals = new Map<string, SubagentError>();
+        const results = await Promise.allSettled([
+          loadCommandsFromDir(`${effectiveExtensionPath}/commands`).then(
+            (commands) => {
+              head.extension.commands = commands;
+              head.extension.contextFiles = getExtensionContextFileNames(
+                head.extension,
+              )
+                .map((contextFileName) =>
+                  path.join(effectiveExtensionPath, contextFileName),
+                )
+                .filter((contextFilePath) => fs.existsSync(contextFilePath));
+            },
+          ),
+          loadSkillsFromDir(
+            `${effectiveExtensionPath}/skills`,
+            onSkillsDiscoveryError,
+          ).then((skills) => {
+            head.extension.skills = skills;
+          }),
+          loadSubagentFromDir(
+            `${effectiveExtensionPath}/agents`,
+            agentExecutorRefusals,
+          ).then((agents) => {
+            head.extension.agents = agents;
+            head.extension.agentExecutorRefusals = agentExecutorRefusals;
+          }),
+          loadExtensionWorkflows(
+            effectiveExtensionPath,
+            { name: config.name, displayName: config.displayName },
+            config.workflows,
+          ).then((workflows) => {
+            head.extension.workflows = workflows;
+          }),
+        ]);
+        // Drain reads before a failure can release the store's read lock.
+        for (const result of results) {
+          if (result.status === 'rejected') throw result.reason;
+        }
       }
 
       if (
@@ -1621,10 +2874,16 @@ export class ExtensionManager {
         config.hooks &&
         typeof config.hooks !== 'string'
       ) {
-        // Process the hooks to substitute variables like ${CLAUDE_PLUGIN_ROOT}
-        extension.hooks = this.substituteHookVariables(
+        // Inline qwen-extension.json hooks already passed through
+        // resolveEnvVarsInObjectWithHooks (which stripped spoofed display
+        // fields and synthesized the real placeholders), so preserve them.
+        extension.hooks = substituteHookVariables(
           config.hooks,
           effectiveExtensionPath,
+          {
+            preserveDisplayFields: true,
+            origin: extension.installMetadata?.originSource,
+          },
         );
       }
 
@@ -1651,7 +2910,7 @@ export class ExtensionManager {
 
           try {
             const hooksContent = fs.readFileSync(hooksFilePath, 'utf-8');
-            const parsedHooks = JSON.parse(hooksContent);
+            const parsedHooks = JSON.parse(hooksContent.replace(/^\uFEFF/, ''));
 
             let hooksData;
             if (parsedHooks.hooks && typeof parsedHooks.hooks === 'object') {
@@ -1666,9 +2925,10 @@ export class ExtensionManager {
             }
 
             // Process the hooks to substitute variables like ${CLAUDE_PLUGIN_ROOT}
-            extension.hooks = this.substituteHookVariables(
+            extension.hooks = substituteHookVariables(
               hooksData,
               effectiveExtensionPath,
+              { origin: extension.installMetadata?.originSource },
             );
           } catch (error) {
             debugLogger.warn(
@@ -1682,22 +2942,12 @@ export class ExtensionManager {
     } catch (e) {
       if (options.throwOnError) throw e;
       debugLogger.warn(
-        `Warning: Skipping extension in ${effectiveExtensionPath}: ${getErrorMessage(
+        `Warning: Skipping extension in ${(e as Error & { manifestPath?: string }).manifestPath ?? extension?.path ?? extensionDir}: ${getErrorMessage(
           e,
         )}`,
       );
       return null;
     }
-  }
-
-  /**
-   * Substitute variables in hook configurations, particularly ${CLAUDE_PLUGIN_ROOT}
-   */
-  private substituteHookVariables(
-    hooks: { [K in HookEventName]?: HookDefinition[] } | undefined,
-    extensionPath: string,
-  ): { [K in HookEventName]?: HookDefinition[] } | undefined {
-    return substituteHookVariables(hooks, extensionPath);
   }
 
   loadInstallMetadata(
@@ -1724,9 +2974,12 @@ export class ExtensionManager {
     const agentPluginStatus = getAgentPluginSchemaStatus(extensionDir);
     if (agentPluginStatus !== 'unrelated') {
       try {
+        const { schemaVersion, ...config } =
+          loadAgentPluginManifest(extensionDir);
         return {
           format: 'agent-plugins-v1',
-          config: loadAgentPluginManifest(extensionDir),
+          schemaVersion,
+          config,
         };
       } catch (error) {
         throw new Error(
@@ -1741,7 +2994,9 @@ export class ExtensionManager {
     }
     try {
       const configContent = fs.readFileSync(configFilePath, 'utf-8');
-      const rawConfig = recursivelyHydrateStrings(JSON.parse(configContent), {
+      const parsedConfig = JSON.parse(configContent.replace(/^\uFEFF/, ''));
+      const skillStates = parseSkillStates(parsedConfig?.skillStates);
+      const rawConfig = recursivelyHydrateStrings(parsedConfig, {
         extensionPath: extensionDir,
         CLAUDE_PLUGIN_ROOT: extensionDir,
         workspacePath: workspaceDir,
@@ -1750,6 +3005,7 @@ export class ExtensionManager {
       }) as unknown as RawExtensionConfig;
 
       const config = resolveExtensionConfigLocale(rawConfig, this.locale);
+      if (skillStates !== undefined) config.skillStates = skillStates;
 
       if (!config.name) {
         throw new Error(
@@ -1781,8 +3037,11 @@ export class ExtensionManager {
     requestSetting?: (setting: ExtensionSetting) => Promise<string>,
     cwd?: string,
     previousExtensionConfig?: ExtensionConfig,
-    initialActivation: InitialExtensionActivation = { scope: 'user' },
+    initialActivation: PrepareExtensionInstallOptions['initialActivation'] = {
+      scope: 'user',
+    },
     signal?: AbortSignal,
+    validateIdentity?: (identity: ExtensionIdentity) => void,
   ): Promise<Extension> {
     if (!previousExtensionConfig) {
       const endMutation = this.beginMutation('installExtension');
@@ -1796,6 +3055,7 @@ export class ExtensionManager {
           ...(cwd ? { cwd } : {}),
           ...(signal ? { signal } : {}),
         });
+        validateIdentity?.(prepared.identity);
         const committed = await this.commitPreparedExtensionInternal(
           prepared,
           false,
@@ -1861,6 +3121,9 @@ export class ExtensionManager {
     extension: Extension,
     signal?: AbortSignal,
   ): Promise<PreparedExtensionMutation> {
+    if (extension.versionSlot) {
+      throw new ExtensionNotUpdatableError(extension.name, true);
+    }
     const installMetadata = this.loadInstallMetadata(extension.path);
     if (!installMetadata?.type || installMetadata.type === 'link') {
       throw new Error(`Extension ${extension.name} cannot be updated.`);
@@ -1881,7 +3144,10 @@ export class ExtensionManager {
       };
     }
     return (await this.installExtensionInternal(
-      { ...installMetadata },
+      // An update must resolve the latest release, not re-resolve the version
+      // recorded from the previous install (`releaseTag`); the npm downloader
+      // otherwise pins to that stale tag.
+      { ...installMetadata, releaseTag: undefined },
       undefined,
       undefined,
       undefined,
@@ -1892,6 +3158,50 @@ export class ExtensionManager {
       false,
       undefined,
       gitCredential,
+    )) as PreparedExtensionMutation;
+  }
+
+  /**
+   * Stage a replacement for a local installation whose original archive may
+   * have been removed. Keep the installed source identity so the store can
+   * preserve workspace activations and settings during the update.
+   */
+  async prepareLocalArchiveUpdate(options: {
+    extension: Extension;
+    archivePath: string;
+    archiveSha256: string;
+    signal?: AbortSignal;
+  }): Promise<PreparedExtensionMutation> {
+    const { extension, archivePath, signal } = options;
+    const installMetadata = this.loadInstallMetadata(extension.path);
+    if (
+      installMetadata?.type !== 'local' ||
+      !path.isAbsolute(archivePath) ||
+      !isSupportedArchivePath(archivePath)
+    ) {
+      throw new ExtensionNotUpdatableError(extension.name);
+    }
+    const previousConfig = this.loadExtensionConfig({
+      extensionDir: extension.path,
+    });
+    if (
+      !previousConfig ||
+      previousConfig.version !== extension.version ||
+      getExtensionId(previousConfig, installMetadata) !== extension.id
+    ) {
+      throw new Error('Installed extension changed before preparation.');
+    }
+    return (await this.installExtensionInternal(
+      { ...installMetadata, archiveSha256: options.archiveSha256 },
+      undefined,
+      undefined,
+      undefined,
+      previousConfig,
+      { scope: 'user' },
+      signal,
+      true,
+      false,
+      archivePath,
     )) as PreparedExtensionMutation;
   }
 
@@ -1917,7 +3227,10 @@ export class ExtensionManager {
       return { upToDate: true, extension: options.extension };
     }
     if (state === ExtensionUpdateState.NOT_UPDATABLE) {
-      throw new ExtensionNotUpdatableError(options.extension.name);
+      throw new ExtensionNotUpdatableError(
+        extension.name,
+        extension.versionSlot !== undefined,
+      );
     }
     if (state !== ExtensionUpdateState.UPDATE_AVAILABLE) {
       throw new Error(
@@ -1943,7 +3256,7 @@ export class ExtensionManager {
       | undefined,
     cwd: string | undefined,
     previousExtensionConfig: ExtensionConfig | undefined,
-    initialActivation: InitialExtensionActivation,
+    initialActivation: PrepareExtensionInstallOptions['initialActivation'],
     signal: AbortSignal | undefined,
     prepareOnly: boolean,
     emitMutation: boolean,
@@ -1967,10 +3280,7 @@ export class ExtensionManager {
       installMetadata.installId = randomBytes(32).toString('hex');
     }
     const currentDir = cwd ?? this.workspaceDir;
-    const telemetryConfig = getTelemetryConfig(
-      currentDir,
-      this.telemetrySettings,
-    );
+    const telemetryConfig = this.getTelemetryConfig(currentDir);
     let extension: Extension | null;
     const redactedInstallSource =
       gitCredential?.persistence === 'one_time'
@@ -1978,16 +3288,33 @@ export class ExtensionManager {
         : redactUrlCredentials(installMetadata.source);
 
     const isUpdate = !!previousExtensionConfig;
-    const expectedArtifactGeneration = previousExtensionConfig
-      ? ((await this.extensionStore.readSnapshot()).extensions[
+    const previousPolicy = previousExtensionConfig
+      ? (await this.extensionStore.readSnapshot()).extensions[
           getExtensionId(previousExtensionConfig, installMetadata)
-        ]?.artifactGeneration ?? 0)
+        ]
       : undefined;
+    if (previousPolicy?.versionSlot && previousExtensionConfig) {
+      throw new ExtensionNotUpdatableError(previousExtensionConfig.name, true);
+    }
+    const expectedArtifactGeneration = isUpdate
+      ? (previousPolicy?.artifactGeneration ?? 0)
+      : undefined;
+    // Recheck the version after capturing the generation that guards commit.
+    if (
+      previousExtensionConfig &&
+      localSourcePathOverride &&
+      this.loadExtensionConfig({
+        extensionDir: path.join(this.configDir, previousExtensionConfig.name),
+      })?.version !== previousExtensionConfig.version
+    ) {
+      throw new Error('Installed extension changed during preparation.');
+    }
     let newExtensionConfig: ExtensionConfig | null = null;
     let localSourcePath: string | undefined;
     let tempDir: string | undefined;
     let convertedSourcePath: string | undefined;
     let stagingPath: string | undefined;
+    let archiveSymlinksValidated = false;
     let preparedSettings: PreparedExtensionSettingsMutation | undefined;
     let preparedGitCredential: PreparedStoredGitCredential | undefined;
 
@@ -2070,6 +3397,7 @@ export class ExtensionManager {
                   tempDir,
                   signal,
                 );
+              archiveSymlinksValidated = true;
             } else {
               installMetadata.gitCommit = await cloneFromGit(
                 installMetadata,
@@ -2121,13 +3449,17 @@ export class ExtensionManager {
       signal?.throwIfAborted();
       try {
         const sourceBeforeConversion = localSourcePath;
-        const { extensionDir, originSource, externalContent } =
-          await convertCompatibleExtension(
-            sourceBeforeConversion,
-            installMetadata.pluginName,
-            installMetadata.networkPolicy,
-            signal,
-          );
+        const {
+          extensionDir,
+          originSource,
+          externalContent,
+          contentSourceDir,
+        } = await convertCompatibleExtension(
+          sourceBeforeConversion,
+          installMetadata.pluginName,
+          installMetadata.networkPolicy,
+          signal,
+        );
         signal?.throwIfAborted();
 
         if (extensionDir !== sourceBeforeConversion) {
@@ -2162,19 +3494,78 @@ export class ExtensionManager {
           };
         }
 
-        newExtensionConfig = this.loadExtensionConfig({
+        const manifest = this.loadExtensionManifest({
           extensionDir: localSourcePath,
           workspaceDir: currentDir,
         });
+        newExtensionConfig = manifest.config;
         const isAgentPlugin = originSource === 'AgentPlugins';
+        if (
+          archiveSymlinksValidated &&
+          localSourcePath !== sourceBeforeConversion
+        ) {
+          // A converted tree can contain different symlinks from its source.
+          await assertDirectorySymlinksAreSafe(localSourcePath, signal);
+        }
+        const skipSymlinks = isAgentPlugin && !archiveSymlinksValidated;
+        const useVersionedSlot =
+          !isUpdate &&
+          initialActivation.scope === 'workspace' &&
+          initialActivation.versioned === true;
+        if (useVersionedSlot) {
+          if (
+            installMetadata.type === 'link' &&
+            initialActivation.scope === 'workspace' &&
+            initialActivation.declarationOwned
+          ) {
+            // The declaration resolves links against the canonical checkout.
+            // Use that same source for the installed ID, not a path alias.
+            installMetadata.source = canonicalizeWorkspacePath(
+              installMetadata.source,
+            );
+          }
+          // Hash the isolated pre-conversion plugin source (not the marketplace
+          // root and not converted manifests with per-install hook paths) so
+          // sibling plugins and temp paths never alter a plugin's identity.
+          const contentHash =
+            installMetadata.type === 'local' ||
+            installMetadata.type === 'archive-url' ||
+            (installMetadata.externalContent &&
+              installMetadata.type !== 'link' &&
+              installMetadata.credentialPersistence !== 'stored' &&
+              installMetadata.type !== 'snapshot')
+              ? await computeDirectoryContentHash(
+                  contentSourceDir ??
+                    (externalContent
+                      ? localSourcePath
+                      : sourceBeforeConversion),
+                  skipSymlinks,
+                )
+              : undefined;
+          const versionKey = computeVersionKey(
+            newExtensionConfig,
+            installMetadata,
+            contentHash,
+          );
+          if (versionKey) {
+            installMetadata.versionKey = versionKey;
+          }
+        }
         const extensionId = getExtensionId(newExtensionConfig, installMetadata);
         if (isAgentPlugin) {
+          const data = this.extensionStore.agentPluginDataRoot(extensionId);
           newExtensionConfig = {
             ...newExtensionConfig,
-            mcpServers: await loadAgentPluginMcpServers(
-              localSourcePath,
-              this.extensionStore.agentPluginDataRoot(extensionId),
-            ),
+            ...(manifest.schemaVersion === '1.1.0' && {
+              hooks: loadAgentPluginHooks(
+                localSourcePath,
+                data,
+                newExtensionConfig.name,
+              ),
+            }),
+            mcpServers: await loadAgentPluginMcpServers(localSourcePath, data, {
+              schemaVersion: manifest.schemaVersion,
+            }),
           };
         }
 
@@ -2198,15 +3589,31 @@ export class ExtensionManager {
         }
 
         const newExtensionName = newExtensionConfig.name;
-        const previous = this.getLoadedExtensions().find(
-          (installed) =>
-            installed.name.toLowerCase() === newExtensionName.toLowerCase(),
-        );
+        if (useVersionedSlot) {
+          await this.refreshCache();
+        }
+        const allLoaded = this.getAllLoadedExtensions();
+        const previous = isUpdate
+          ? (allLoaded.find((installed) => installed.id === extensionId) ??
+            allLoaded.find(
+              (installed) =>
+                installed.name.toLowerCase() === newExtensionName.toLowerCase(),
+            ))
+          : useVersionedSlot
+            ? allLoaded.find((installed) => installed.id === extensionId)
+            : allLoaded.find(
+                (installed) =>
+                  !installed.versionSlot &&
+                  installed.name.toLowerCase() ===
+                    newExtensionName.toLowerCase(),
+              );
+        const isIdempotentReuse =
+          useVersionedSlot && !isUpdate && !!previous && !!previous.versionSlot;
         if (isUpdate && !previous) {
           throw new Error(
             `Extension "${newExtensionName}" was not already installed, cannot update it.`,
           );
-        } else if (!isUpdate && previous) {
+        } else if (!isUpdate && previous && !isIdempotentReuse) {
           throw new Error(
             `Extension "${newExtensionName}" is already installed. Please uninstall it first.`,
           );
@@ -2227,6 +3634,28 @@ export class ExtensionManager {
           : await loadSubagentFromDir(`${localSourcePath}/agents`);
         const previousSubagents = previous?.agents ?? [];
 
+        // Resolve environment variables the way loading does, so consent lists
+        // the workflows that will load, without rewriting the saved manifest.
+        // A copied install replaces each symlink with its target, so consent
+        // follows links there; a linked extension loads the source as-is.
+        const workflowConfig = resolveEnvVarsInObject({
+          name: newExtensionConfig.name,
+          displayName: newExtensionConfig.displayName,
+          workflows: newExtensionConfig.workflows,
+        });
+        const workflows = isAgentPlugin
+          ? []
+          : await loadExtensionWorkflows(
+              localSourcePath,
+              {
+                name: workflowConfig.name,
+                displayName: workflowConfig.displayName,
+              },
+              workflowConfig.workflows,
+              { followSymlinks: installMetadata.type !== 'link' },
+            );
+        const previousWorkflows = previous?.workflows ?? [];
+
         if (requestConsent) {
           await requestConsent({
             extensionConfig: newExtensionConfig,
@@ -2237,6 +3666,8 @@ export class ExtensionManager {
             previousCommands,
             previousSkills,
             previousSubagents,
+            workflows,
+            previousWorkflows,
             originSource,
           });
         } else {
@@ -2249,29 +3680,137 @@ export class ExtensionManager {
             previousCommands,
             previousSkills,
             previousSubagents,
+            workflows,
+            previousWorkflows,
             originSource,
           });
         }
 
-        const destinationPath = path.join(this.configDir, newExtensionName);
+        let versionSlot: string | undefined;
+        let destinationPath: string;
+        if (isIdempotentReuse && previous?.versionSlot) {
+          versionSlot = previous.versionSlot;
+          destinationPath = previous.installDir ?? previous.path;
+        } else if (useVersionedSlot) {
+          versionSlot = formatVersionSlot(
+            newExtensionConfig,
+            installMetadata,
+            extensionId,
+          );
+          destinationPath = this.extensionStore.resolveVersionedDirectory(
+            newExtensionName,
+            versionSlot,
+          );
+        } else {
+          destinationPath = path.join(this.configDir, newExtensionName);
+        }
         if (isUpdate && previous?.id !== extensionId) {
           throw new Error(
             `Extension "${newExtensionName}" changed its stable id during update.`,
           );
+        }
+        const settingsMetadata =
+          isIdempotentReuse && previous?.installMetadata
+            ? previous.installMetadata
+            : installMetadata;
+        const existingDeclaration =
+          workspaceManifest.resolveExistingWorkspaceDeclaration(
+            this.isWorkspaceTrusted,
+            initialActivation,
+            newExtensionName,
+            useVersionedSlot,
+            installMetadata,
+          );
+        const commitWorkspaceSettings =
+          initialActivation.scope === 'workspace' && useVersionedSlot
+            ? await prepareWorkspaceExtensionSettings(
+                newExtensionConfig,
+                extensionId,
+                requestSetting || this.requestSetting || promptForSetting,
+                {
+                  workspaceDir: initialActivation.workspacePath,
+                  workspaceEnvFilePath: this.getWorkspaceEnvFilePath(
+                    extensionId,
+                    initialActivation.workspacePath,
+                  ),
+                  userSettingsDir:
+                    this.getUserSettingsDirectory(newExtensionName),
+                  userSettingsKey: getExtensionId(newExtensionConfig, {
+                    ...settingsMetadata,
+                    versionKey: undefined,
+                  }),
+                  ...(existingDeclaration?.settings
+                    ? { projectDefaults: existingDeclaration.settings }
+                    : {}),
+                },
+              )
+            : undefined;
+        if (isIdempotentReuse && prepareOnly) {
+          signal?.throwIfAborted();
+          const cleanupPaths = [
+            tempDir,
+            convertedSourcePath !== tempDir ? convertedSourcePath : undefined,
+            localSourcePath !== tempDir &&
+            localSourcePath !== convertedSourcePath &&
+            installMetadata.type !== 'link' &&
+            installMetadata.type !== 'local'
+              ? localSourcePath
+              : undefined,
+          ].filter((value): value is string => !!value);
+          const prepared: PreparedExtensionMutation = {
+            operation: 'install',
+            identity: { id: extensionId, name: newExtensionName },
+            version: previous!.version,
+            installMetadata,
+            config: newExtensionConfig,
+            initialActivation,
+            stagingDirectory: '',
+            destinationDirectory: destinationPath,
+            versionSlot,
+            idempotentReuse: true,
+            commitSettings: commitWorkspaceSettings,
+            currentDir,
+            cleanupPaths,
+            settingsActivated: true,
+            gitCredentialActivated: true,
+            consumed: false,
+            disposed: false,
+          };
+          this.preparedMutations.add(prepared);
+          ownershipTransferred = true;
+          return prepared;
         }
         let previousSettings: Record<string, string> | undefined;
         if (isUpdate) {
           previousSettings = await getEnvContents(
             previousExtensionConfig,
             extensionId,
+            {
+              workspaceDir: currentDir,
+              extensionDir: previous?.installDir ?? destinationPath,
+              ...(previous?.versionSlot
+                ? {
+                    userSettingsDir:
+                      this.extensionStore.userSettingsDirectory(
+                        newExtensionName,
+                      ),
+                    workspaceEnvFilePath:
+                      this.extensionStore.workspaceEnvFilePath(
+                        extensionId,
+                        currentDir,
+                      ),
+                  }
+                : {}),
+            },
           );
         }
         stagingPath = await this.extensionStore.createStagingDirectory();
 
         if (installMetadata.type !== 'link') {
           await copyExtension(localSourcePath, stagingPath, {
-            skipSymlinks: isAgentPlugin,
+            skipSymlinks,
             excludeRootGitDirectory: remoteGitInstall,
+            filter: useVersionedSlot ? includeVersionedArtifactPath : undefined,
           });
         }
         await removeGitCredentialSelector(stagingPath);
@@ -2289,7 +3828,7 @@ export class ExtensionManager {
           }
         }
 
-        if (isUpdate) {
+        if (!useVersionedSlot) {
           preparedSettings = await maybePromptForSettings(
             newExtensionConfig,
             extensionId,
@@ -2299,19 +3838,8 @@ export class ExtensionManager {
             path.join(stagingPath, EXTENSION_SETTINGS_FILENAME),
             true,
           );
-        } else {
-          preparedSettings = await maybePromptForSettings(
-            newExtensionConfig,
-            extensionId,
-            requestSetting || this.requestSetting || promptForSetting,
-            undefined,
-            undefined,
-            path.join(stagingPath, EXTENSION_SETTINGS_FILENAME),
-            true,
-          );
         }
 
-        // Perform variable replacement in extension files (e.g., ${CLAUDE_PLUGIN_ROOT}) for Claude extensions
         const hooksDir = path.join(stagingPath, 'hooks');
         const configHooksPath =
           typeof newExtensionConfig.hooks === 'string'
@@ -2319,9 +3847,15 @@ export class ExtensionManager {
               ? newExtensionConfig.hooks
               : path.join(stagingPath, newExtensionConfig.hooks)
             : null;
-
         const usesPluginVariables =
           originSource === 'Claude' || originSource === 'Qoder';
+        if (usesPluginVariables) {
+          try {
+            replacePluginRootInMarkdown(stagingPath, destinationPath);
+          } catch (error) {
+            debugLogger.error('Plugin root markdown replacement failed', error);
+          }
+        }
         if (
           usesPluginVariables &&
           (fs.existsSync(hooksDir) ||
@@ -2334,7 +3868,11 @@ export class ExtensionManager {
           }
         }
 
-        const metadataString = JSON.stringify(installMetadata, null, 2);
+        const persistedMetadata =
+          useVersionedSlot && installMetadata.sourceDigest !== undefined
+            ? { ...installMetadata, sourceDigest: undefined }
+            : installMetadata;
+        const metadataString = JSON.stringify(persistedMetadata, null, 2);
         const metadataPath = path.join(stagingPath, INSTALL_METADATA_FILENAME);
         await atomicWriteFile(metadataPath, metadataString);
 
@@ -2373,14 +3911,17 @@ export class ExtensionManager {
             initialActivation,
             stagingDirectory: stagingPath,
             destinationDirectory: destinationPath,
+            ...(versionSlot ? { versionSlot } : {}),
             currentDir,
             cleanupPaths,
-            ...(preparedSettings
-              ? {
-                  commitSettings: preparedSettings.commit,
-                  discardSettings: preparedSettings.discard,
-                }
-              : {}),
+            ...(commitWorkspaceSettings
+              ? { commitSettings: commitWorkspaceSettings }
+              : preparedSettings
+                ? {
+                    commitSettings: preparedSettings.commit,
+                    discardSettings: preparedSettings.discard,
+                  }
+                : {}),
             ...(preparedGitCredential
               ? {
                   credentialStorage: preparedGitCredential.storageType,
@@ -2399,36 +3940,51 @@ export class ExtensionManager {
           ownershipTransferred = true;
           return prepared;
         }
+        const canReuseIdempotently =
+          useVersionedSlot && !isUpdate && Boolean(installMetadata.versionKey);
         const snapshot = await this.extensionStore.commitArtifact({
           operation: isUpdate ? 'update' : 'install',
           identity: { id: extensionId, name: newExtensionName },
           stagingDirectory: stagingPath,
           destinationDirectory: destinationPath,
+          ...(canReuseIdempotently ? { idempotent: true } : {}),
+          ...(versionSlot ? { versionSlot } : {}),
           ...(!isUpdate ? { initialActivation } : {}),
+          ...(!isUpdate && installMetadata.sourceDigest
+            ? { sourceDigest: installMetadata.sourceDigest }
+            : {}),
           ...(expectedArtifactGeneration === undefined
             ? {}
             : { expectedArtifactGeneration }),
         });
         preparedGitCredential?.commit();
         preparedGitCredential = undefined;
-        await preparedSettings?.commit().catch((error) => {
-          debugLogger.warn(
-            `Extension "${newExtensionName}" settings compatibility cleanup failed: ${getErrorMessage(error)}`,
-          );
-        });
+        await (commitWorkspaceSettings ?? preparedSettings?.commit)?.().catch(
+          (error) => {
+            debugLogger.warn(
+              `Extension "${newExtensionName}" settings compatibility cleanup failed: ${getErrorMessage(error)}`,
+            );
+          },
+        );
         preparedSettings = undefined;
+        if (canReuseIdempotently && stagingPath) {
+          await fs.promises
+            .rm(stagingPath, { recursive: true, force: true })
+            .catch(() => undefined);
+        }
         stagingPath = undefined;
 
         try {
           extension = await this.loadExtension(
             {
               extensionDir: destinationPath,
+              workspaceDir: currentDir,
             },
-            { throwOnError: true },
+            { throwOnError: true, versionSlot },
           );
           if (!extension) throw new Error('Extension not found after commit.');
         } catch (reloadError) {
-          this.extensionCache?.delete(newExtensionName);
+          this.dropCachedExtension(extensionId);
           this.applyStoreActivation(snapshot);
           const warnings = [
             {
@@ -2457,9 +4013,8 @@ export class ExtensionManager {
         }
 
         if (this.extensionCache) {
-          this.extensionCache.set(extension.name, extension);
+          this.extensionCache.set(extensionCacheKey(extension), extension);
         }
-
         if (isUpdate) {
           logExtensionUpdateEvent(
             telemetryConfig,
@@ -2621,45 +4176,8 @@ export class ExtensionManager {
         )
       : () => undefined;
     try {
-      let snapshot: ExtensionStoreSnapshot;
-      try {
-        const stagedExtension = await this.loadExtension(
-          {
-            extensionDir: prepared.stagingDirectory,
-            workspaceDir: prepared.currentDir,
-          },
-          { throwOnError: true },
-        );
-        if (!stagedExtension) {
-          throw new Error('Prepared extension could not be loaded.');
-        }
-        if (
-          stagedExtension.id !== prepared.identity.id ||
-          stagedExtension.name !== prepared.identity.name ||
-          stagedExtension.version !== prepared.version
-        ) {
-          throw new Error('Prepared extension identity changed before commit.');
-        }
-        snapshot = await this.extensionStore.commitArtifact({
-          operation: prepared.operation,
-          identity: prepared.identity,
-          stagingDirectory: prepared.stagingDirectory,
-          destinationDirectory: prepared.destinationDirectory,
-          ...(prepared.operation === 'install'
-            ? { initialActivation: prepared.initialActivation }
-            : {
-                expectedArtifactGeneration:
-                  prepared.expectedArtifactGeneration ?? 0,
-              }),
-        });
-        prepared.commitGitCredential?.();
-        prepared.gitCredentialActivated = true;
-        prepared.settingsActivated = true;
-      } catch (error) {
-        const telemetryConfig = getTelemetryConfig(
-          prepared.currentDir,
-          this.telemetrySettings,
-        );
+      const logMutation = (outcome: 'success' | 'error') => {
+        const telemetryConfig = this.getTelemetryConfig(prepared.currentDir);
         if (prepared.operation === 'update' && prepared.previousConfig) {
           logExtensionUpdateEvent(
             telemetryConfig,
@@ -2669,7 +4187,7 @@ export class ExtensionManager {
               prepared.version,
               prepared.previousConfig.version,
               prepared.installMetadata.type,
-              'error',
+              outcome,
             ),
           );
         } else {
@@ -2679,10 +4197,99 @@ export class ExtensionManager {
               prepared.identity.name,
               prepared.version,
               redactUrlCredentials(prepared.installMetadata.source),
-              'error',
+              outcome,
             ),
           );
         }
+      };
+      let snapshot: ExtensionStoreSnapshot;
+      try {
+        if (!prepared.idempotentReuse) {
+          const stagedExtension = await this.loadExtension(
+            {
+              extensionDir: prepared.stagingDirectory,
+              workspaceDir: prepared.currentDir,
+            },
+            { throwOnError: true },
+          );
+          if (!stagedExtension) {
+            throw new Error('Prepared extension could not be loaded.');
+          }
+          if (
+            stagedExtension.id !== prepared.identity.id ||
+            stagedExtension.name !== prepared.identity.name ||
+            stagedExtension.version !== prepared.version
+          ) {
+            throw new Error(
+              'Prepared extension identity changed before commit.',
+            );
+          }
+        }
+        const canReuseIdempotently =
+          prepared.idempotentReuse ||
+          (prepared.operation === 'install' &&
+            Boolean(prepared.versionSlot) &&
+            Boolean(prepared.installMetadata.versionKey));
+        const { identity, initialActivation } = prepared;
+        const workspaceInstall =
+          workspaceManifest.prepareWorkspaceInstallDeclaration(
+            this.isWorkspaceTrusted,
+            prepared.operation,
+            prepared.versionSlot,
+            initialActivation,
+            prepared.installMetadata,
+          );
+        const previousActivation = workspaceInstall
+          ? (await this.extensionStore.readSnapshot()).extensions[identity.id]
+              ?.workspaceOverrides[
+              canonicalizeWorkspacePath(workspaceInstall.workspacePath)
+            ]
+          : undefined;
+        snapshot = await this.extensionStore.commitArtifact({
+          operation: prepared.operation,
+          identity,
+          ...(prepared.idempotentReuse
+            ? { idempotent: true }
+            : {
+                stagingDirectory: prepared.stagingDirectory,
+                ...(canReuseIdempotently ? { idempotent: true } : {}),
+              }),
+          destinationDirectory: prepared.destinationDirectory,
+          ...(prepared.versionSlot
+            ? { versionSlot: prepared.versionSlot }
+            : {}),
+          ...(prepared.operation === 'install'
+            ? {
+                initialActivation,
+                ...(prepared.installMetadata.sourceDigest
+                  ? { sourceDigest: prepared.installMetadata.sourceDigest }
+                  : {}),
+              }
+            : {
+                expectedArtifactGeneration:
+                  prepared.expectedArtifactGeneration ?? 0,
+              }),
+        });
+        if (workspaceInstall) {
+          snapshot = await workspaceManifest.commitWorkspaceInstallDeclaration({
+            extensionStore: this.extensionStore,
+            identity,
+            ...workspaceInstall,
+            snapshot,
+            previousActivation,
+            onManifestUpdated: (m) =>
+              this.syncCurrentWorkspaceManifest(
+                workspaceInstall.workspacePath,
+                m,
+                true,
+              ),
+          });
+        }
+        prepared.commitGitCredential?.();
+        prepared.gitCredentialActivated = true;
+        prepared.settingsActivated = true;
+      } catch (error) {
+        logMutation('error');
         throw error;
       }
       const warnings: NonNullable<CommittedExtensionMutation['warnings']> = [];
@@ -2701,14 +4308,15 @@ export class ExtensionManager {
           (await this.loadExtension(
             {
               extensionDir: prepared.destinationDirectory,
+              workspaceDir: prepared.currentDir,
             },
-            { throwOnError: true },
+            { throwOnError: true, versionSlot: prepared.versionSlot },
           )) ?? undefined;
         if (!extension) throw new Error('Extension not found after commit.');
-        this.extensionCache?.set(extension.name, extension);
+        this.extensionCache?.set(extensionCacheKey(extension), extension);
         this.applyStoreActivation(snapshot);
       } catch (error) {
-        this.extensionCache?.delete(prepared.identity.name);
+        this.dropCachedExtension(prepared.identity.id);
         this.applyStoreActivation(snapshot);
         warnings.push({
           code: 'extension_reload_failed',
@@ -2716,33 +4324,7 @@ export class ExtensionManager {
         });
       }
 
-      const telemetryConfig = getTelemetryConfig(
-        prepared.currentDir,
-        this.telemetrySettings,
-      );
-      if (prepared.operation === 'update' && prepared.previousConfig) {
-        logExtensionUpdateEvent(
-          telemetryConfig,
-          new ExtensionUpdateEvent(
-            prepared.identity.name,
-            prepared.identity.id,
-            prepared.version,
-            prepared.previousConfig.version,
-            prepared.installMetadata.type,
-            'success',
-          ),
-        );
-      } else {
-        logExtensionInstallEvent(
-          telemetryConfig,
-          new ExtensionInstallEvent(
-            prepared.identity.name,
-            prepared.version,
-            redactUrlCredentials(prepared.installMetadata.source),
-            'success',
-          ),
-        );
-      }
+      logMutation('success');
       try {
         await this.refreshTools();
       } catch (error) {
@@ -2761,6 +4343,13 @@ export class ExtensionManager {
         identity: prepared.identity,
         version: prepared.version,
         generation: snapshot.generation,
+        ...(prepared.installMetadata.versionKey
+          ? { versionKey: prepared.installMetadata.versionKey }
+          : {}),
+        ...(prepared.versionSlot ? { versionSlot: prepared.versionSlot } : {}),
+        ...(prepared.installMetadata.sourceDigest
+          ? { sourceDigest: prepared.installMetadata.sourceDigest }
+          : {}),
         ...(extension ? { extension } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
       };
@@ -2800,7 +4389,10 @@ export class ExtensionManager {
     const credentialErrors = credentialCleanup.flatMap((result) =>
       result.status === 'rejected' ? [result.reason] : [],
     );
-    const paths = [prepared.stagingDirectory, ...prepared.cleanupPaths];
+    const paths = [
+      ...(prepared.stagingDirectory ? [prepared.stagingDirectory] : []),
+      ...prepared.cleanupPaths,
+    ];
     let failedPaths = paths;
     let pathErrors: unknown[] = [];
     for (let attempt = 0; attempt < 2 && failedPaths.length > 0; attempt++) {
@@ -2833,34 +4425,91 @@ export class ExtensionManager {
     const endMutation = this.beginMutation('uninstallExtension');
     try {
       const currentDir = cwd ?? this.workspaceDir;
-      const telemetryConfig = getTelemetryConfig(
-        currentDir,
-        this.telemetrySettings,
-      );
-      const installedExtensions = this.getLoadedExtensions();
-      const extension = installedExtensions.find(
-        (installed) =>
-          installed.config.name.toLowerCase() ===
-            extensionIdentifier.toLowerCase() ||
-          installed.installMetadata?.source.toLowerCase() ===
-            extensionIdentifier.toLowerCase(),
-      );
+      const extension = isUpdate
+        ? this.getLoadedExtensions().find(
+            (installed) =>
+              installed.config.name.toLowerCase() ===
+                extensionIdentifier.toLowerCase() ||
+              installed.installMetadata?.source.toLowerCase() ===
+                extensionIdentifier.toLowerCase(),
+          )
+        : this.resolveUninstallIdentifier(extensionIdentifier, currentDir);
+      if (!isUpdate) {
+        const result = await this.tryUninstallWorkspaceManifest(
+          extension?.name ?? extensionIdentifier,
+          currentDir,
+          onCommitted,
+        );
+        if (result) return result;
+      }
+      const policy = extension
+        ? (await this.extensionStore.readSnapshot()).extensions[extension.id]
+        : undefined;
+      if (extension && policy?.versionSlot) {
+        extension.versionSlot = policy.versionSlot;
+        extension.installDir =
+          this.extensionStore.resolveArtifactDirectory(policy);
+      }
       if (!extension) {
-        throw new Error(`Extension not found.`);
+        throw new Error(
+          `Extension not found. Use uninstall --slot to target another installed version.`,
+        );
       }
       return await this.uninstallExtensionPolicy(
         { id: extension.id, name: extension.name },
-        extension.installMetadata?.type === 'link'
-          ? path.join(this.configDir, extension.name)
-          : extension.path,
+        extension.installDir ??
+          (extension.installMetadata?.type === 'link'
+            ? path.join(this.configDir, extension.name)
+            : extension.path),
         isUpdate,
-        telemetryConfig,
+        currentDir,
         onCommitted,
         extension.installMetadata?.credentialPersistence === 'stored',
       );
     } finally {
       endMutation();
     }
+  }
+
+  async syncWorkspaceExtensions(options?: {
+    requestConsent?: (options?: ExtensionRequestOptions) => Promise<void>;
+    requestSetting?: (setting: ExtensionSetting) => Promise<string>;
+  }) {
+    if (!this.isWorkspaceTrusted) {
+      throw new Error(
+        'Cannot sync workspace extensions in an untrusted workspace.',
+      );
+    }
+    await this.refreshCache();
+    const result = await workspaceManifest.syncWorkspaceManifestDeclarations({
+      manifest: this.workspaceManifest,
+      manifestError: this.workspaceManifestError,
+      workspaceDir: this.workspaceDir,
+      extensionStore: this.extensionStore,
+      getAllLoadedExtensions: () => this.getAllLoadedExtensions(),
+      resolveExpectedId: (name, meta) =>
+        getExtensionId({ name, version: '' }, meta),
+      install: (metadata, validateIdentity) =>
+        this.installExtension(
+          metadata,
+          options?.requestConsent,
+          options?.requestSetting,
+          this.workspaceDir,
+          undefined,
+          {
+            scope: 'workspace',
+            workspacePath: this.workspaceDir,
+            versioned: true,
+            skipManifestWrite: true,
+          },
+          undefined,
+          validateIdentity,
+        ),
+      extractCommittedWarnings: (error) =>
+        isExtensionCommittedWithWarningsError(error) ? error : undefined,
+    });
+    await this.refreshCache();
+    return result;
   }
 
   async uninstallExtensionById(
@@ -2874,13 +4523,33 @@ export class ExtensionManager {
       const snapshot = await this.extensionStore.readSnapshot();
       const policy = snapshot.extensions[extensionId];
       if (!policy || policy.declarationOnly) return snapshot;
-      const extension = this.getLoadedExtensions().find(
+      const currentDir = cwd ?? this.workspaceDir;
+      const declaredName =
+        !isUpdate && this.isWorkspaceTrusted
+          ? workspaceManifest.findDeclaredExtensionNameById(
+              currentDir,
+              policy.name,
+              extensionId,
+              resolveDeclaredExtensionId,
+            )
+          : undefined;
+      if (declaredName) {
+        const result = await this.tryUninstallWorkspaceManifest(
+          declaredName,
+          currentDir,
+          onCommitted,
+        );
+        if (result) return result;
+      }
+      const extension = this.getAllLoadedExtensions().find(
         (candidate) => candidate.id === extensionId,
       );
       const destinationDirectory =
-        extension && extension.installMetadata?.type !== 'link'
-          ? extension.path
-          : path.join(this.configDir, policy.name);
+        extension?.installDir ??
+        (extension?.installMetadata?.type === 'link'
+          ? undefined
+          : extension?.path) ??
+        this.extensionStore.resolveArtifactDirectory(policy);
       const installMetadata =
         extension?.installMetadata ??
         this.loadInstallMetadata(destinationDirectory);
@@ -2888,7 +4557,7 @@ export class ExtensionManager {
         { id: extensionId, name: policy.name },
         destinationDirectory,
         isUpdate,
-        getTelemetryConfig(cwd ?? this.workspaceDir, this.telemetrySettings),
+        currentDir,
         onCommitted,
         installMetadata?.credentialPersistence === 'stored',
       );
@@ -2901,13 +4570,15 @@ export class ExtensionManager {
     identity: { id: string; name: string },
     destinationDirectory: string,
     isUpdate: boolean,
-    telemetryConfig: Config,
+    workspaceDir: string,
     onCommitted?: ExtensionCommitCallback,
     hasStoredGitCredential = false,
   ): Promise<ExtensionStoreMutationResult> {
+    const snapshot = await this.extensionStore.readSnapshot();
     let deleteGitCredential: (() => Promise<void>) | undefined;
     let credentialCleanupError: unknown;
-    if (hasStoredGitCredential && !isUpdate) {
+    const policy = snapshot.extensions[identity.id];
+    if (hasStoredGitCredential && !isUpdate && !policy?.versionSlot) {
       try {
         deleteGitCredential =
           await prepareStoredGitCredentialDeletion(destinationDirectory);
@@ -2915,38 +4586,81 @@ export class ExtensionManager {
         credentialCleanupError = error;
       }
     }
-    const snapshot = await this.extensionStore.commitArtifact({
-      operation: 'uninstall',
-      identity,
-      destinationDirectory,
-    });
-    onCommitted?.(snapshot.generation);
-    this.extensionCache?.delete(identity.name);
-    if (isUpdate) return snapshot;
-    const warnings: NonNullable<ExtensionStoreMutationResult['warnings']> = [];
-    if (deleteGitCredential) {
+    const pruned =
+      policy?.versionSlot && !isUpdate
+        ? await this.pruneUnusedVersions({
+            uninstall: { identity, workspacePath: workspaceDir },
+          })
+        : undefined;
+    if (pruned?.removedWorkspaceRefs === 0) {
+      throw new Error(
+        `Extension "${identity.name}" is not installed in this workspace. ` +
+          (policy?.declarationOwned
+            ? `This version is retained for workspace declarations at ${destinationDirectory}.`
+            : 'Use extensions prune to reclaim unused versions.'),
+      );
+    }
+    const uninstallSnapshot =
+      pruned?.snapshot ??
+      (await this.extensionStore.commitArtifact({
+        operation: 'uninstall',
+        identity,
+        destinationDirectory,
+      }));
+    onCommitted?.(uninstallSnapshot.generation);
+    const artifactRemoved = !uninstallSnapshot.extensions[identity.id];
+    if (artifactRemoved) this.dropCachedExtension(identity.id);
+    if (isUpdate) return uninstallSnapshot;
+    const warnings = [...(pruned?.warnings ?? [])];
+    if (policy?.versionSlot && (pruned?.removedWorkspaceRefs ?? 0) > 0) {
+      // ponytail: best-effort workspace keychain cleanup on uninstall; no persisted retry queue
+      try {
+        await clearWorkspaceExtensionSettings(identity.name, identity.id, {
+          workspaceDir,
+          workspaceEnvFilePath: this.extensionStore.workspaceEnvFilePath(
+            identity.id,
+            workspaceDir,
+          ),
+        });
+      } catch (error) {
+        warnings.push({
+          code: 'extension_private_data_cleanup_failed',
+          error: getErrorMessage(error),
+        });
+      }
+    }
+    if (artifactRemoved && deleteGitCredential) {
       try {
         await deleteGitCredential();
       } catch (error) {
         credentialCleanupError = error;
       }
     }
-    if (credentialCleanupError) {
+    if (artifactRemoved && credentialCleanupError) {
       warnings.push({
         code: 'extension_credential_cleanup_failed',
         error: getErrorMessage(credentialCleanupError),
       });
     }
-    try {
-      this.preferencesStore.clear(identity.name);
-    } catch (error) {
-      debugLogger.warn(
-        `Extension "${identity.name}" was uninstalled, but preference cleanup failed: ${getErrorMessage(error)}`,
-      );
-      warnings.push({
-        code: 'extension_preferences_cleanup_failed',
-        error: getErrorMessage(error),
-      });
+    const hasRemainingSameName = Object.values(
+      uninstallSnapshot.extensions,
+    ).some(
+      (policy) =>
+        !policy.declarationOnly &&
+        policy.name.toLowerCase() === identity.name.toLowerCase(),
+    );
+    if (!hasRemainingSameName) {
+      try {
+        this.preferencesStore.clear(identity.name);
+      } catch (error) {
+        debugLogger.warn(
+          `Extension "${identity.name}" was uninstalled, but preference cleanup failed: ${getErrorMessage(error)}`,
+        );
+        warnings.push({
+          code: 'extension_preferences_cleanup_failed',
+          error: getErrorMessage(error),
+        });
+      }
     }
     try {
       await this.refreshTools();
@@ -2960,10 +4674,12 @@ export class ExtensionManager {
       });
     }
     logExtensionUninstall(
-      telemetryConfig,
+      this.getTelemetryConfig(workspaceDir),
       new ExtensionUninstallEvent(identity.name, 'success'),
     );
-    return warnings.length > 0 ? { ...snapshot, warnings } : snapshot;
+    return warnings.length > 0
+      ? { ...uninstallSnapshot, warnings }
+      : uninstallSnapshot;
   }
 
   async performWorkspaceExtensionMigration(
@@ -3005,8 +4721,8 @@ export class ExtensionManager {
     signal?: AbortSignal,
     schedule: <T>(task: () => Promise<T>) => Promise<T> = async (task) =>
       await task(),
+    extensions: readonly Extension[] = this.getExtensionsForUpdate(),
   ): Promise<void> {
-    const extensions = this.getLoadedExtensions();
     const promises: Array<Promise<void>> = [];
     for (const extension of extensions) {
       if (!extension.installMetadata) {
@@ -3048,6 +4764,10 @@ export class ExtensionManager {
   ): Promise<ExtensionUpdateInfo | undefined> {
     if (currentState === ExtensionUpdateState.UPDATING) {
       return undefined;
+    }
+    if (extension.versionSlot && extension.installMetadata?.type !== 'link') {
+      callback(extension.name, ExtensionUpdateState.NOT_UPDATABLE);
+      throw new ExtensionNotUpdatableError(extension.name, true);
     }
     callback(extension.name, ExtensionUpdateState.UPDATING);
     const installMetadata = this.loadInstallMetadata(extension.path);
@@ -3117,7 +4837,7 @@ export class ExtensionManager {
     callback: (extensionName: string, state: ExtensionUpdateState) => void,
     enableExtensionReloading: boolean = true,
   ): Promise<ExtensionUpdateInfo[]> {
-    const extensions = this.getLoadedExtensions();
+    const extensions = this.getExtensionsForUpdate();
     return (
       await Promise.all(
         extensions
@@ -3139,7 +4859,22 @@ export class ExtensionManager {
   }
 
   async refreshTools(): Promise<void> {
-    await refreshExtensionRuntime(this.config);
+    if (this.turnReaders) throw new ExtensionStoreInUseError();
+    this.refreshing++;
+    this.runtimeGeneration = undefined;
+    const generation = this.storeSnapshot?.generation;
+    let complete = true;
+    try {
+      await refreshExtensionRuntime(this.config, () => {
+        complete = false;
+      });
+      this.runtimeGeneration =
+        complete && generation === this.storeSnapshot?.generation
+          ? generation
+          : undefined;
+    } finally {
+      this.refreshing--;
+    }
   }
 }
 
@@ -3149,6 +4884,7 @@ export async function copyExtension(
   options: {
     skipSymlinks?: boolean;
     excludeRootGitDirectory?: boolean;
+    filter?: (relativePath: string) => boolean;
   } = {},
 ): Promise<void> {
   const copySource = options.skipSymlinks
@@ -3159,9 +4895,10 @@ export async function copyExtension(
     dereference: !options.skipSymlinks,
     filter: async (src: string) => {
       try {
+        const relativePath = path.relative(copySource, src);
         if (
-          options.excludeRootGitDirectory &&
-          path.relative(copySource, src) === '.git'
+          (options.excludeRootGitDirectory && relativePath === '.git') ||
+          options.filter?.(relativePath) === false
         ) {
           return false;
         }
@@ -3220,7 +4957,31 @@ export function getExtensionId(
   if (installMetadata?.pluginName) {
     idValue += `:${installMetadata.pluginName}`;
   }
-  return hashValue(idValue);
+  const baseId = hashValue(idValue);
+  if (installMetadata?.versionKey) {
+    return getVersionedExtensionId(
+      installMetadata.type === 'local' || installMetadata.type === 'archive-url'
+        ? ''
+        : baseId,
+      installMetadata.versionKey,
+    );
+  }
+  return baseId;
+}
+
+export function resolveDeclaredExtensionId(
+  name: string,
+  declaration: WorkspaceExtensionDeclaration,
+  workspaceDir: string,
+): string {
+  return getExtensionId(
+    { name, version: '' },
+    workspaceManifest.resolveDeclaredInstallMetadata(
+      name,
+      declaration,
+      workspaceDir,
+    ),
+  );
 }
 
 export function hashValue(value: string): string {

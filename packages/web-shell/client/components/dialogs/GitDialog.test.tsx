@@ -9,6 +9,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nProvider } from '../../i18n';
+import {
+  AutofixPrContext,
+  type AutofixPrContextValue,
+} from '../autofixPr/AutofixPrContext';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -24,10 +28,13 @@ const {
   workspaceGitPush,
   workspaceGitBranches,
   workspaceGitHubDefaultBranch,
+  workspaceGitHubPullRequestTemplate,
   workspaceGit,
   workspaceGitHubCreatePullRequest,
   updateSessionMetadata,
   btwSession,
+  workspaceGitWorktrees,
+  listWorkspaceSessions,
   workspaceClient,
   mockState,
 } = vi.hoisted(() => {
@@ -38,10 +45,13 @@ const {
   const workspaceGitPush = vi.fn();
   const workspaceGitBranches = vi.fn();
   const workspaceGitHubDefaultBranch = vi.fn();
+  const workspaceGitHubPullRequestTemplate = vi.fn();
   const workspaceGit = vi.fn();
   const workspaceGitHubCreatePullRequest = vi.fn();
   const updateSessionMetadata = vi.fn();
   const btwSession = vi.fn();
+  const workspaceGitWorktrees = vi.fn();
+  const listWorkspaceSessions = vi.fn();
   const workspaceClient = {
     btwSession,
     workspaceByCwd: () => ({
@@ -54,9 +64,14 @@ const {
       workspaceGitPush,
       workspaceGitBranches,
       workspaceGitHubDefaultBranch,
+      workspaceGitHubPullRequestTemplate,
       workspaceGit,
       workspaceGitHubCreatePullRequest,
       updateSessionMetadata,
+      workspaceGitWorktrees,
+      workspaceGitWorktreeStatus: vi.fn(),
+      workspaceGitRemoveWorktree: vi.fn(),
+      listWorkspaceSessions,
     }),
   };
   const mockState = { capabilities: undefined as unknown };
@@ -68,18 +83,23 @@ const {
     workspaceGitPush,
     workspaceGitBranches,
     workspaceGitHubDefaultBranch,
+    workspaceGitHubPullRequestTemplate,
     workspaceGit,
     workspaceGitHubCreatePullRequest,
     updateSessionMetadata,
     btwSession,
+    workspaceGitWorktrees,
+    listWorkspaceSessions,
     workspaceClient,
     mockState,
   };
 });
 
-vi.mock('@qwen-code/webui/daemon-react-sdk', async (importOriginal) => {
+vi.mock('@qwen-code/web-shell/daemon-react-sdk', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('@qwen-code/webui/daemon-react-sdk')>();
+    await importOriginal<
+      typeof import('@qwen-code/web-shell/daemon-react-sdk')
+    >();
   return {
     ...actual,
     useWorkspace: () => ({
@@ -100,7 +120,12 @@ async function flush() {
   });
 }
 
-function mount(initialView: 'diff' | 'log' | 'prs' = 'diff', gitCwd?: string) {
+function mount(
+  initialView: 'diff' | 'log' | 'prs' | 'worktrees' = 'diff',
+  gitCwd?: string,
+  sessionId?: string,
+  workspaceCwd = '/repo',
+) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -108,8 +133,9 @@ function mount(initialView: 'diff' | 'log' | 'prs' = 'diff', gitCwd?: string) {
     root.render(
       <I18nProvider language="en">
         <GitDialog
-          workspaceCwd="/repo"
+          workspaceCwd={workspaceCwd}
           gitCwd={gitCwd}
+          sessionId={sessionId}
           initialView={initialView}
           onClose={vi.fn()}
         />
@@ -179,7 +205,11 @@ describe('GitDialog', () => {
     ).toHaveLength(1);
     expect(historyTab?.getAttribute('aria-selected')).toBe('true');
     expect(panel?.getAttribute('aria-labelledby')).toBe('git-dialog-tab-log');
-    expect(workspaceGitLog).toHaveBeenCalledWith(50, 0, undefined);
+    expect(workspaceGitLog).toHaveBeenCalledWith(50, 0, undefined, undefined, {
+      all: false,
+      search: undefined,
+      sessionId: undefined,
+    });
   });
 
   it('supports arrow-key tab navigation', async () => {
@@ -236,10 +266,13 @@ describe('GitDialog', () => {
       entries: [],
       hasMore: false,
     });
-    mount('diff', '/worktrees/feature-x');
+    mount('diff', '/worktrees/feature-x', 'session-worktree');
     await flush();
 
-    expect(workspaceGitDiff).toHaveBeenCalledWith('/worktrees/feature-x');
+    expect(workspaceGitDiff).toHaveBeenCalledWith(
+      '/worktrees/feature-x',
+      'session-worktree',
+    );
 
     const historyTab = document.getElementById('git-dialog-tab-log');
     await act(async () => {
@@ -247,7 +280,13 @@ describe('GitDialog', () => {
     });
     await flush();
 
-    expect(workspaceGitLog).toHaveBeenCalledWith(50, 0, '/worktrees/feature-x');
+    expect(workspaceGitLog).toHaveBeenCalledWith(
+      50,
+      0,
+      '/worktrees/feature-x',
+      undefined,
+      { all: false, search: undefined, sessionId: 'session-worktree' },
+    );
   });
 
   it('shows the pull requests tab only when the daemon advertises the capability', async () => {
@@ -298,6 +337,61 @@ describe('GitDialog', () => {
     expect(prsTab?.getAttribute('aria-selected')).toBe('true');
     expect(workspaceGitHubPullRequests).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('Fix the flaky test');
+  });
+
+  it('shows the Worktrees tab only when the daemon advertises the capability', async () => {
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      filesCount: 0,
+      linesAdded: 0,
+      linesRemoved: 0,
+      files: [],
+      hiddenCount: 0,
+    });
+    mount('worktrees');
+    await flush();
+    expect(document.getElementById('git-dialog-tab-worktrees')).toBeNull();
+    // Without the capability the request clamps to the diff view.
+    expect(
+      document
+        .getElementById('git-dialog-tab-diff')
+        ?.getAttribute('aria-selected'),
+    ).toBe('true');
+    act(() => root.unmount());
+    container.remove();
+
+    mockState.capabilities = { features: ['workspace_git_worktrees'] };
+    workspaceGitWorktrees.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      worktrees: [
+        {
+          path: '/repo',
+          head: 'a'.repeat(40),
+          branch: 'main',
+          detached: false,
+          bare: false,
+          isMain: true,
+          isWorkspace: true,
+        },
+      ],
+    });
+    listWorkspaceSessions.mockResolvedValue([]);
+    mount('worktrees');
+    await flush();
+
+    const tab = document.getElementById('git-dialog-tab-worktrees');
+    expect(tab?.getAttribute('aria-selected')).toBe('true');
+    expect(workspaceGitWorktrees).toHaveBeenCalledTimes(1);
+    // A row, not a phrase: "this workspace" is also a substring of the
+    // "Git is not available for this workspace" placeholder, so asserting it
+    // passes even when the tab renders nothing.
+    expect(
+      document.body.querySelectorAll('[data-testid="git-worktree-row"]'),
+    ).toHaveLength(1);
   });
 
   it('falls back to the diff view when PRs are requested without the capability', async () => {
@@ -414,6 +508,7 @@ describe('GitDialog', () => {
           <GitDialog
             workspaceCwd="/repo"
             gitCwd="/worktrees/wt"
+            sessionId="session-worktree"
             initialView="commit"
             onClose={vi.fn()}
           />
@@ -456,10 +551,12 @@ describe('GitDialog', () => {
       'fix: test commit',
       { all: true },
       '/worktrees/wt',
+      'session-worktree',
     );
     expect(workspaceGitPush).toHaveBeenCalledWith(
       { setUpstream: true },
       '/worktrees/wt',
+      'session-worktree',
     );
   });
 
@@ -704,6 +801,7 @@ describe('GitDialog', () => {
       'fix: commit only',
       { all: true },
       undefined,
+      undefined,
     );
     expect(workspaceGitPush).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('Committed abc1234');
@@ -849,6 +947,7 @@ describe('GitDialog', () => {
         base: 'main',
       },
       undefined,
+      undefined,
     );
     expect(document.body.textContent).toContain('#99');
   });
@@ -927,7 +1026,11 @@ describe('GitDialog', () => {
     await flush();
 
     expect(updateSessionMetadata).toHaveBeenCalledWith('sess-1', {
-      pr: { number: 99, url: 'https://github.com/o/r/pull/99' },
+      pr: {
+        number: 99,
+        url: 'https://github.com/o/r/pull/99',
+        state: 'open',
+      },
     });
   });
 
@@ -1005,7 +1108,11 @@ describe('GitDialog', () => {
     await flush();
 
     expect(updateSessionMetadata).toHaveBeenCalledWith('sess-1', {
-      pr: { number: 99, url: 'https://github.com/o/r/pull/99' },
+      pr: {
+        number: 99,
+        url: 'https://github.com/o/r/pull/99',
+        state: 'open',
+      },
     });
     // The binding failure is a warning only — the created PR status stays.
     expect(document.body.textContent).toContain('#99');
@@ -1107,7 +1214,644 @@ describe('GitDialog', () => {
     await flush();
 
     expect(updateSessionMetadata).toHaveBeenCalledWith('sess-fresh', {
-      pr: { number: 99, url: 'https://github.com/o/r/pull/99' },
+      pr: {
+        number: 99,
+        url: 'https://github.com/o/r/pull/99',
+        state: 'open',
+      },
     });
+  });
+
+  it('offers an autofix button right after creating a PR and closes the dialog on click', async () => {
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      isGitRepo: true,
+      files: [],
+    });
+    workspaceGit.mockResolvedValue({ branch: 'feat/autofix', detached: false });
+    workspaceGitHubDefaultBranch.mockResolvedValue({ branch: 'origin/main' });
+    workspaceGitBranches.mockResolvedValue({
+      local: [{ name: 'main' }],
+      remote: [{ name: 'origin/main' }],
+    });
+    workspaceGitHubCreatePullRequest.mockResolvedValue({
+      number: 108,
+      url: 'https://github.com/o/r/pull/108',
+    });
+    updateSessionMetadata.mockResolvedValue({});
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    const startInNewSession = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    const autofixCtx: AutofixPrContextValue = {
+      watchIndex: new Map(),
+      lists: new Map(),
+      error: null,
+      loaded: true,
+      reload: vi.fn().mockResolvedValue(undefined),
+      canStartInWorkspace: () => true,
+      startInNewSession,
+      startInSession: vi.fn().mockResolvedValue(undefined),
+      openWatch: vi.fn().mockResolvedValue(undefined),
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <AutofixPrContext.Provider value={autofixCtx}>
+            <GitDialog
+              workspaceCwd="/repo"
+              initialView="commit"
+              onClose={onClose}
+            />
+          </AutofixPrContext.Provider>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const createPrBtn = Array.from(
+      document.body.querySelectorAll('[data-web-shell-dialog] button'),
+    ).find((b) => b.textContent?.includes('Create Pull Request'));
+    await act(async () => {
+      createPrBtn!.click();
+    });
+    await flush();
+
+    const titleInput = document.body.querySelector<HTMLInputElement>(
+      '[data-web-shell-dialog] input',
+    )!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value',
+      )?.set;
+      setter?.call(titleInput, 'feat: new PR');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await flush();
+
+    const submitBtn = Array.from(
+      document.body.querySelectorAll('[data-web-shell-dialog] button'),
+    ).find(
+      (b) =>
+        b.textContent?.includes('Create') &&
+        !b.textContent?.includes('Pull Request'),
+    );
+    await act(async () => {
+      submitBtn!.click();
+    });
+    await flush();
+
+    const autofixBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="autofix-pr-action"]',
+    );
+    expect(autofixBtn?.textContent).toBe('Watch and fix');
+    await act(async () => {
+      autofixBtn!.click();
+      await Promise.resolve();
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(startInNewSession).toHaveBeenCalledWith({
+      prompt: '/autofix-pr https://github.com/o/r/pull/108',
+      workspaceCwd: '/repo',
+      sessionTitle: 'Watch PR #108',
+    });
+  });
+
+  it('keeps GitDialog open when starting Watch in the PRs tab, and closes when jumping to a linked session', async () => {
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      pullRequests: [
+        {
+          number: 204,
+          title: 'Multi-PR triage item',
+          url: 'https://github.com/o/r/pull/204',
+          author: 'octocat',
+          headRefName: 'feat/triage',
+          state: 'open',
+          reviewDecision: 'changes_requested',
+          checks: 'failing',
+          updatedAt: Math.floor(Date.now() / 1000) - 60,
+        },
+      ],
+    });
+    listWorkspaceSessions.mockResolvedValue([
+      {
+        sessionId: 'sess-linked-204',
+        workspaceCwd: '/repo',
+        displayName: 'Triage PR 204',
+        prs: [
+          {
+            number: 204,
+            url: 'https://github.com/o/r/pull/204',
+            state: 'open',
+          },
+        ],
+      },
+    ]);
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    const startInNewSession = vi.fn().mockResolvedValue(undefined);
+    const onOpenSession = vi.fn();
+    const onClose = vi.fn();
+    const autofixCtx: AutofixPrContextValue = {
+      watchIndex: new Map(),
+      lists: new Map(),
+      error: null,
+      loaded: true,
+      reload: vi.fn().mockResolvedValue(undefined),
+      canStartInWorkspace: () => true,
+      startInNewSession,
+      startInSession: vi.fn().mockResolvedValue(undefined),
+      openWatch: vi.fn().mockResolvedValue(undefined),
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <AutofixPrContext.Provider value={autofixCtx}>
+            <GitDialog
+              workspaceCwd="/repo"
+              initialView="prs"
+              sessionId="sess-active"
+              onOpenSession={onOpenSession}
+              onClose={onClose}
+            />
+          </AutofixPrContext.Provider>
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    // Starting Watch from the PRs list must NOT close GitDialog.
+    const watchBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="autofix-pr-action"]',
+    );
+    expect(watchBtn).toBeTruthy();
+    await act(async () => {
+      watchBtn!.click();
+      await Promise.resolve();
+    });
+    expect(startInNewSession).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Jumping to a linked session DOES close GitDialog and open that session.
+    const linkedBadge = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="github-pr-linked-session-204"]',
+    );
+    expect(linkedBadge).toBeTruthy();
+    await act(async () => {
+      linkedBadge!.click();
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onOpenSession).toHaveBeenCalledWith('sess-linked-204');
+  });
+
+  it('includes the workspace label in the dialog subtitle for Pull requests', async () => {
+    mockState.capabilities = {
+      features: ['workspace_github_prs'],
+      workspaces: [
+        {
+          id: 'ws-1',
+          cwd: '/repo',
+          displayName: 'Core API',
+          primary: true,
+          trusted: true,
+        },
+      ],
+    };
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      fetchedAt: Date.now(),
+      pullRequests: [
+        {
+          number: 42,
+          title: 'PR one',
+          url: 'https://github.com/o/r/pull/42',
+          author: 'octocat',
+          headRefName: 'feat/one',
+          state: 'open',
+          reviewDecision: 'approved',
+          checks: 'passing',
+          updatedAt: Math.floor(Date.now() / 1000) - 60,
+        },
+      ],
+    });
+    mount('prs');
+    await flush();
+
+    const dialog = document.body.querySelector('[data-web-shell-dialog]');
+    expect(dialog?.textContent).toContain('Core API · 1 open');
+  });
+
+  it('disambiguates same-basename workspace labels in the dialog subtitle', async () => {
+    mockState.capabilities = {
+      features: ['workspace_github_prs'],
+      workspaces: [
+        { id: 'ws-1', cwd: '/work/core/repo', primary: true, trusted: true },
+        { id: 'ws-2', cwd: '/work/web/repo', primary: false, trusted: true },
+      ],
+    };
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/work/core/repo',
+      available: true,
+      fetchedAt: Date.now(),
+      pullRequests: [],
+    });
+    mount('prs', undefined, undefined, '/work/core/repo');
+    await flush();
+
+    const dialog = document.body.querySelector('[data-web-shell-dialog]');
+    expect(dialog?.textContent).toContain('repo (core) · 0 open');
+  });
+
+  it('opens the PR form directly from the Pull Requests tab, loads the repo template, and submits a draft PR', async () => {
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      pullRequests: [],
+    });
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      filesCount: 1,
+      linesAdded: 10,
+      linesRemoved: 2,
+      files: [{ path: 'src/app.ts', added: 10, removed: 2, isBinary: false }],
+      hiddenCount: 0,
+    });
+    workspaceGitLog.mockResolvedValue({
+      available: true,
+      entries: [{ shortSha: 'a1b2c3d', subject: 'feat: draft support' }],
+    });
+    workspaceGit.mockResolvedValue({ branch: 'feat/draft', detached: false });
+    workspaceGitHubDefaultBranch.mockResolvedValue({ branch: 'origin/main' });
+    workspaceGitHubPullRequestTemplate.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      template: '## Custom Motivation\n\n## Custom Rollout',
+    });
+    workspaceGitBranches.mockResolvedValue({
+      local: [
+        { name: 'feat/draft', isHead: true, upstream: 'origin/feat/draft' },
+      ],
+      remote: [{ name: 'origin/main' }],
+    });
+    btwSession.mockResolvedValue({
+      answer:
+        'feat: add draft pull requests\n\n## Custom Motivation\nAllows drafting.',
+    });
+    workspaceGitHubCreatePullRequest.mockResolvedValue({
+      number: 120,
+      url: 'https://github.com/o/r/pull/120',
+    });
+    updateSessionMetadata.mockResolvedValue({});
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <GitDialog
+            workspaceCwd="/repo"
+            initialView="prs"
+            sessionId="sess-1"
+            onClose={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    // Click "+ New PR" directly from the Pull Requests tab.
+    const newPrBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="prs-new-pr-button"]',
+    );
+    expect(newPrBtn).toBeTruthy();
+    await act(async () => {
+      newPrBtn!.click();
+    });
+    await flush();
+    await flush();
+
+    // Skipping redundant commit-message generation means btwSession ran once,
+    // strictly for PR generation with the discovered repository template.
+    expect(btwSession).toHaveBeenCalledTimes(1);
+    const prPrompt = btwSession.mock.calls[0]?.[1] as string;
+    expect(prPrompt).toContain('## Custom Motivation');
+    expect(prPrompt).toContain('## Custom Rollout');
+    expect(prPrompt).not.toContain('中文说明');
+
+    expect(
+      document.body.querySelector('[data-testid="pr-template-loaded-hint"]')
+        ?.textContent,
+    ).toContain('Repository PR template loaded');
+
+    // Toggle "Create as draft" checkbox.
+    const draftCheckbox = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="pr-create-draft-checkbox"]',
+    )!;
+    expect(draftCheckbox).toBeTruthy();
+    await act(async () => {
+      draftCheckbox.click();
+    });
+    await flush();
+
+    const submitBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="pr-create-submit"]',
+    )!;
+    expect(submitBtn.textContent).toContain('Create draft');
+
+    await act(async () => {
+      submitBtn.click();
+    });
+    await flush();
+
+    expect(workspaceGitHubCreatePullRequest).toHaveBeenCalledWith(
+      {
+        title: 'feat: add draft pull requests',
+        body: '## Custom Motivation\nAllows drafting.',
+        base: 'main',
+        draft: true,
+      },
+      undefined,
+      undefined,
+    );
+    expect(
+      document.body.querySelector('[data-testid="pr-create-status"]')
+        ?.textContent,
+    ).toContain('Draft Pull Request #120 created');
+  });
+
+  it('degrades gracefully to the generic PR prompt when the daemon template route fails (404)', async () => {
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      filesCount: 0,
+      linesAdded: 0,
+      linesRemoved: 0,
+      files: [],
+      hiddenCount: 0,
+    });
+    workspaceGitLog.mockResolvedValue({
+      available: true,
+      entries: [{ shortSha: '999aaaa', subject: 'fix: fallback prompt' }],
+    });
+    workspaceGit.mockResolvedValue({ branch: 'fix/fallback', detached: false });
+    workspaceGitHubDefaultBranch.mockResolvedValue({ branch: 'origin/main' });
+    workspaceGitHubPullRequestTemplate.mockRejectedValue(
+      new Error('404 Not Found'),
+    );
+    workspaceGitBranches.mockResolvedValue({
+      local: [{ name: 'main' }],
+      remote: [{ name: 'origin/main' }],
+    });
+    btwSession.mockResolvedValue({
+      answer: 'fix: fallback prompt\n\n## Summary\nFallback works.',
+    });
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <GitDialog
+            workspaceCwd="/repo"
+            initialView="commit"
+            sessionId="sess-1"
+            onClose={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const createPrBtn = Array.from(
+      document.body.querySelectorAll('[data-web-shell-dialog] button'),
+    ).find((b) => b.textContent?.includes('Create Pull Request'));
+    await act(async () => {
+      createPrBtn!.click();
+    });
+    await flush();
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="pr-template-loaded-hint"]'),
+    ).toBeNull();
+    const prPrompt = btwSession.mock.calls.at(-1)?.[1] as string;
+    expect(prPrompt).toContain('## Summary');
+    expect(prPrompt).toContain('## Changes');
+    expect(prPrompt).toContain('## Verification');
+    expect(prPrompt).not.toContain('中文说明');
+  });
+
+  it('clears stale generating state when + New PR skips commit generation after an aborted run', async () => {
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      filesCount: 1,
+      linesAdded: 1,
+      linesRemoved: 0,
+      files: [{ path: 'src/a.ts', added: 1, removed: 0, isBinary: false }],
+      hiddenCount: 0,
+    });
+    workspaceGitLog.mockResolvedValue({ available: true, entries: [] });
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      pullRequests: [],
+    });
+    workspaceGitHubDefaultBranch.mockResolvedValue({ branch: 'origin/main' });
+    workspaceGitHubPullRequestTemplate.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      template: null,
+    });
+    workspaceGitBranches.mockResolvedValue({ local: [], remote: [] });
+    workspaceGit.mockResolvedValue({ branch: 'feat/x', detached: false });
+    btwSession.mockReturnValue(new Promise(() => {}));
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <GitDialog
+            workspaceCwd="/repo"
+            initialView="commit"
+            sessionId="sess-1"
+            onClose={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    const generatingTextarea = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-web-shell-dialog] textarea',
+    )!;
+    expect(generatingTextarea.disabled).toBe(true);
+    expect(generatingTextarea.placeholder).toBe('Generating commit message…');
+
+    await act(async () => {
+      document.getElementById('git-dialog-tab-prs')!.click();
+    });
+    await flush();
+
+    const newPrBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="prs-new-pr-button"]',
+    )!;
+    expect(newPrBtn).toBeTruthy();
+    await act(async () => {
+      newPrBtn.click();
+    });
+    await flush();
+
+    const idleTextarea = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-web-shell-dialog] textarea',
+    )!;
+    expect(idleTextarea.disabled).toBe(false);
+    expect(idleTextarea.placeholder).toBe(
+      'Commit message (⌘/Ctrl+Enter to commit)',
+    );
+    expect(idleTextarea.value).toBe('');
+  });
+
+  it('preserves PR form state and draft selection across tab switches', async () => {
+    workspaceGitDiff.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      filesCount: 0,
+      linesAdded: 0,
+      linesRemoved: 0,
+      files: [],
+      hiddenCount: 0,
+    });
+    workspaceGitLog.mockResolvedValue({
+      available: true,
+      entries: [{ shortSha: 'abc1234', subject: 'feat: add x' }],
+    });
+    workspaceGitHubPullRequests.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      available: true,
+      pullRequests: [],
+    });
+    workspaceGitHubDefaultBranch.mockResolvedValue({ branch: 'origin/main' });
+    workspaceGitHubPullRequestTemplate.mockResolvedValue({
+      v: 1,
+      workspaceCwd: '/repo',
+      template: null,
+    });
+    workspaceGitBranches.mockResolvedValue({
+      local: [{ name: 'feat/x', isHead: true, upstream: 'origin/feat/x' }],
+      remote: [{ name: 'origin/main' }],
+    });
+    workspaceGit.mockResolvedValue({ branch: 'feat/x', detached: false });
+    btwSession.mockResolvedValue({
+      answer: 'feat: add x\n\n## Summary\nBody.',
+    });
+    workspaceGitHubCreatePullRequest.mockResolvedValue({
+      number: 99,
+      url: 'https://github.com/o/r/pull/99',
+    });
+    updateSessionMetadata.mockResolvedValue({});
+    mockState.capabilities = { features: ['workspace_github_prs'] };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <I18nProvider language="en">
+          <GitDialog
+            workspaceCwd="/repo"
+            initialView="prs"
+            sessionId="sess-1"
+            onClose={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="prs-new-pr-button"]')!
+        .click();
+    });
+    await flush();
+    await flush();
+
+    expect(btwSession).toHaveBeenCalledTimes(1);
+    const checkbox = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="pr-create-draft-checkbox"]',
+    )!;
+    await act(async () => {
+      checkbox.click();
+    });
+    const titleInput = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="git-pr-create-form"] input',
+    )!;
+    expect(titleInput.value).toBe('feat: add x');
+
+    await act(async () => {
+      document.getElementById('git-dialog-tab-diff')!.click();
+    });
+    await flush();
+    await act(async () => {
+      document.getElementById('git-dialog-tab-commit')!.click();
+    });
+    await flush();
+
+    const checkboxAfter = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="pr-create-draft-checkbox"]',
+    )!;
+    expect(checkboxAfter).toBeTruthy();
+    expect(checkboxAfter.checked).toBe(true);
+    expect(
+      document.body.querySelector<HTMLInputElement>(
+        '[data-testid="git-pr-create-form"] input',
+      )?.value,
+    ).toBe('feat: add x');
+    expect(btwSession).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="pr-create-submit"]')!
+        .click();
+    });
+    await flush();
+
+    expect(workspaceGitHubCreatePullRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ draft: true }),
+      undefined,
+      undefined,
+    );
   });
 });

@@ -4,11 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  CompressionStatus,
-  type ChatCompressionInfo,
-  type GeminiClient,
-} from '@qwen-code/qwen-code-core';
+import type { ChatCompressionInfo, LlmClient } from '@qwen-code/qwen-code-core';
+import { CompressionStatus } from '@qwen-code/qwen-code-core/core/turn.js';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { compressFastCommand } from './compressFastCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
@@ -23,10 +20,10 @@ describe('compressFastCommand', () => {
     context = createMockCommandContext({
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });
@@ -75,10 +72,10 @@ describe('compressFastCommand', () => {
       },
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });
@@ -108,10 +105,10 @@ describe('compressFastCommand', () => {
       },
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });
@@ -129,13 +126,65 @@ describe('compressFastCommand', () => {
       {
         messageType: 'info',
         content: 'Compressing context (fast)...',
+        contextCompression: { phase: 'progress' },
       },
       {
         messageType: 'info',
         content: 'Context compressed (200 -> 100).',
+        contextCompression: {
+          phase: 'done',
+          originalTokenCount: 200,
+          newTokenCount: 100,
+          originalTokenCountIsEstimated: false,
+          newTokenCountIsEstimated: false,
+        },
       },
     ]);
     expect(mockTryCompressChatFast).toHaveBeenCalledWith();
+  });
+
+  it('should mark the ACP no-op result as terminal', async () => {
+    mockTryCompressChatFast.mockResolvedValue({
+      originalTokenCount: 100,
+      newTokenCount: 100,
+      compressionStatus: CompressionStatus.NOOP,
+    } satisfies ChatCompressionInfo);
+
+    const ctx = createMockCommandContext({
+      executionMode: 'acp',
+      services: {
+        config: {
+          getLlmClient: () =>
+            ({
+              tryCompressChatFast: mockTryCompressChatFast,
+            }) as unknown as LlmClient,
+        },
+      },
+    });
+
+    const result = await compressFastCommand.action!(ctx, '');
+    expect(result?.type).toBe('stream_messages');
+    const messages = [];
+    if (result?.type === 'stream_messages') {
+      for await (const message of result.messages) {
+        messages.push(message);
+      }
+    }
+
+    expect(messages).toEqual([
+      {
+        messageType: 'info',
+        content: 'Compressing context (fast)...',
+        contextCompression: { phase: 'progress' },
+      },
+      {
+        messageType: 'info',
+        content: 'No compression needed.',
+        // Terminal, so a client replaces its pending row in place instead of
+        // merging this frame into it and losing the sentence.
+        contextCompression: { phase: 'noop' },
+      },
+    ]);
   });
 
   it('should display compression result on success (interactive)', async () => {
@@ -225,10 +274,10 @@ describe('compressFastCommand', () => {
       executionMode: 'non_interactive',
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });
@@ -266,10 +315,10 @@ describe('compressFastCommand', () => {
       executionMode: 'non_interactive',
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });
@@ -294,10 +343,10 @@ describe('compressFastCommand', () => {
       executionMode: 'non_interactive',
       services: {
         config: {
-          getGeminiClient: () =>
+          getLlmClient: () =>
             ({
               tryCompressChatFast: mockTryCompressChatFast,
-            }) as unknown as GeminiClient,
+            }) as unknown as LlmClient,
         },
       },
     });

@@ -5,254 +5,158 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import type { Content, Part } from '@google/genai';
 import { SessionReferenceService } from './session-reference-service.js';
-import type { ResumedSessionData } from './sessionService.js';
+import type { ChatRecord } from './chatRecordingService.js';
+import {
+  content,
+  fnCall,
+  fnResponse,
+  modelText,
+  userText,
+} from '../test-utils/model-fixtures.js';
 
-function fakeResumed(messages: unknown[]): ResumedSessionData {
-  return {
-    conversation: {
-      sessionId: 's1',
-      projectHash: 'h',
-      startTime: '',
-      lastUpdated: '',
-      messages: messages as never,
-    },
-    filePath: '/tmp/s1.jsonl',
-    lastCompletedUuid: null,
-  } as ResumedSessionData;
-}
-
-function makeSvc(resumed: ResumedSessionData | undefined) {
-  const svc = new SessionReferenceService('/proj');
-  (svc as unknown as { loadSession: () => Promise<unknown> }).loadSession = vi
+async function resolveS1(messages: unknown[], nextCursor?: string) {
+  const readSessionReferencePage = vi
     .fn()
-    .mockResolvedValue(resumed);
-  return svc;
+    .mockResolvedValue({ records: messages as ChatRecord[], nextCursor });
+  const svc = new SessionReferenceService({ readSessionReferencePage });
+  const signal = new AbortController().signal;
+  const res = await svc.readPage('s1', 'cursor', signal);
+  expect(readSessionReferencePage).toHaveBeenCalledWith('s1', 'cursor', signal);
+  return { res };
 }
+
+const user = (text: string) => ({ type: 'user', message: userText(text) });
+
+const assistant = (message: Content) => ({ type: 'assistant', message });
+
+const toolResult = (
+  toolCallResult: Record<string, unknown>,
+  ...parts: Part[]
+) => ({
+  type: 'tool_result',
+  toolCallResult,
+  message: content('user', ...parts),
+});
 
 describe('SessionReferenceService', () => {
-  it('returns notFound when session is missing', async () => {
-    const svc = makeSvc(undefined);
-    expect(await svc.resolve('missing')).toEqual({ notFound: true });
-  });
-
   it('keeps user + assistant text and drops thoughts', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        { type: 'user', message: { role: 'user', parts: [{ text: 'hi' }] } },
-        {
-          type: 'assistant',
-          message: {
-            role: 'model',
-            parts: [{ thought: true, text: 'reason' }, { text: 'hello' }],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      user('hi'),
+      assistant(
+        content('model', { thought: true, text: 'reason' }, { text: 'hello' }),
+      ),
+    ]);
     expect(res.text).toContain('User: hi');
     expect(res.text).toContain('Assistant: hello');
     expect(res.text).not.toContain('reason');
   });
 
-  it('uses clean user display metadata for referenced text and title', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: {
-            role: 'user',
-            parts: [
-              { text: 'expanded model prompt' },
-              {
-                text: [
-                  '<qwen:user-prompt-submit-context>',
-                  'hook-only context',
-                  '</qwen:user-prompt-submit-context>',
-                ].join('\n'),
-              },
-            ],
+  it('uses clean user display metadata for referenced text', async () => {
+    const { res } = await resolveS1([
+      {
+        type: 'user',
+        message: content(
+          'user',
+          { text: 'expanded model prompt' },
+          {
+            text: [
+              '<qwen:user-prompt-submit-context>',
+              'hook-only context',
+              '</qwen:user-prompt-submit-context>',
+            ].join('\n'),
           },
-          systemPayload: {
-            displayText: 'raw @file prompt',
-            hookContext: 'hook-only context',
-          },
+        ),
+        systemPayload: {
+          displayText: 'raw @file prompt',
+          hookContext: 'hook-only context',
         },
-      ]),
-    );
+      },
+    ]);
 
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-
-    expect(res.meta.title).toBe('raw @file prompt');
     expect(res.text).toContain('User: raw @file prompt');
     expect(res.text).not.toContain('hook-only context');
   });
 
-  it('keeps notification model text instead of its display label', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          subtype: 'notification',
-          message: {
-            role: 'user',
-            parts: [{ text: 'notification model text' }],
-          },
-          systemPayload: { displayText: 'Background agent completed' },
-        },
-      ]),
-    );
+  it('uses the visible notification label instead of its model envelope', async () => {
+    const { res } = await resolveS1([
+      {
+        type: 'user',
+        subtype: 'notification',
+        message: userText('notification model text'),
+        systemPayload: { displayText: 'Background agent completed' },
+      },
+    ]);
 
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-
-    expect(res.text).toContain('User: notification model text');
-    expect(res.text).not.toContain('Background agent completed');
+    expect(res.text).toContain('User: Background agent completed');
+    expect(res.text).not.toContain('notification model text');
   });
 
   it('collapses tool calls to one-line summaries without result bodies', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1' },
-          message: {
-            role: 'user',
-            parts: [
-              {
-                functionResponse: {
-                  name: 'read_file',
-                  response: { huge: 'BODY' },
-                },
-              },
-            ],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult({ callId: 'c1' }, fnResponse('read_file', { huge: 'BODY' })),
+    ]);
     expect(res.text).toContain('[tool: read_file — ok]');
     expect(res.text).not.toContain('BODY');
   });
 
   it('marks a failed tool call as error', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1', error: new Error('boom') },
-          message: {
-            role: 'user',
-            parts: [{ functionResponse: { name: 'write_file', response: {} } }],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult(
+        { callId: 'c1', error: new Error('boom') },
+        fnResponse('write_file', {}),
+      ),
+    ]);
     expect(res.text).toContain('[tool: write_file — error]');
   });
 
   it('marks a cancelled tool call as cancelled, not ok', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1', status: 'cancelled' },
-          message: {
-            role: 'user',
-            parts: [{ functionResponse: { name: 'read_file', response: {} } }],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult(
+        { callId: 'c1', status: 'cancelled' },
+        fnResponse('read_file', {}),
+      ),
+    ]);
     expect(res.text).toContain('[tool: read_file — cancelled]');
     expect(res.text).not.toContain('[tool: read_file — ok]');
   });
 
   it('maps a successful tool call status to the ok display label', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1', status: 'success' },
-          message: {
-            role: 'user',
-            parts: [{ functionResponse: { name: 'read_file', response: {} } }],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult(
+        { callId: 'c1', status: 'success' },
+        fnResponse('read_file', {}),
+      ),
+    ]);
     expect(res.text).toContain('[tool: read_file — ok]');
     expect(res.text).not.toContain('success');
   });
 
   it('surfaces an error tool_result that has no functionResponse parts', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: {
-            callId: 'c1',
-            error: new Error('permission denied'),
-          },
-          message: {
-            role: 'user',
-            parts: [],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult({ callId: 'c1', error: new Error('permission denied') }),
+    ]);
     // No functionResponse names to derive a tool line from; the record
     // contributes nothing to the slimmed output. Verify it does not throw
     // and the session still resolves.
-    expect(res.text).toContain('Referenced session');
+    expect(JSON.parse(res.text)).toMatchObject({ excerpt: '' });
   });
 
   it('keeps assistant text on a turn that ALSO calls a tool', async () => {
     // An assistant turn that calls a tool is a SINGLE record carrying both the
     // text and the functionCall parts; the paired tool_result carries the
     // response. The assistant preamble must not be dropped.
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'assistant',
-          message: {
-            role: 'model',
-            parts: [
-              { text: "I'll read the config to check X" },
-              { functionCall: { name: 'read_file', args: {} } },
-            ],
-          },
-        },
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1' },
-          message: {
-            role: 'user',
-            parts: [
-              {
-                functionResponse: {
-                  name: 'read_file',
-                  response: { huge: 'BODY' },
-                },
-              },
-            ],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      assistant(
+        content(
+          'model',
+          { text: "I'll read the config to check X" },
+          fnCall('read_file', {}),
+        ),
+      ),
+      toolResult({ callId: 'c1' }, fnResponse('read_file', { huge: 'BODY' })),
+    ]);
     expect(res.text).toContain("Assistant: I'll read the config to check X");
     // exactly one tool line (from the response side), not duplicated
     expect(res.text.match(/\[tool: read_file — ok\]/g)).toHaveLength(1);
@@ -260,258 +164,66 @@ describe('SessionReferenceService', () => {
   });
 
   it('emits one tool line per parallel tool call in a single turn', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'tool_result',
-          toolCallResult: { callId: 'c1' },
-          message: {
-            role: 'user',
-            parts: [
-              { functionResponse: { name: 'read_file', response: {} } },
-              { functionResponse: { name: 'grep', response: {} } },
-            ],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
+    const { res } = await resolveS1([
+      toolResult(
+        { callId: 'c1' },
+        fnResponse('read_file', {}),
+        fnResponse('grep', {}),
+      ),
+    ]);
     expect(res.text).toContain('[tool: read_file — ok]');
     expect(res.text).toContain('[tool: grep — ok]');
   });
 
-  it('retains the newest turn even when it alone exceeds the budget', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'old turn' }] },
-        },
-        {
-          type: 'assistant',
-          message: {
-            role: 'model',
-            parts: [{ text: 'huge newest turn ' + 'y'.repeat(4000) }],
-          },
-        },
-      ]),
+  it('fits escaped UTF-8 and returns every character before advancing to older records', async () => {
+    const longReply = '<大🙂'.repeat(6_000) + ' latest';
+    const readSessionReferencePage = vi.fn().mockResolvedValue({
+      records: [user('old turn'), assistant(modelText(longReply))],
+      getCurrentCursor: () => 'current-page',
+      nextCursor: 'older-page',
+    });
+    const service = new SessionReferenceService({ readSessionReferencePage });
+    const signal = new AbortController().signal;
+    const excerpts: string[] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < 20; i++) {
+      const page = await service.readPage('s1', cursor, signal);
+      expect(Buffer.byteLength(page.text)).toBeLessThanOrEqual(8_000);
+      const result = JSON.parse(page.text);
+      expect(result.next_cursor).toBe(page.nextCursor);
+      expect(result.truncated).toBe(page.truncated);
+      excerpts.push(result.excerpt);
+      cursor = page.nextCursor;
+      if (cursor === 'older-page') {
+        expect(page.truncated).toBe(false);
+        break;
+      }
+      expect(page.truncated).toBe(true);
+      expect(cursor).toMatch(/^current-page\.[1-9]\d*$/);
+    }
+    expect(excerpts[0]).toContain('latest');
+    expect(cursor).toBe('older-page');
+    expect(excerpts.reverse().join('')).toBe(
+      `User: old turn\nAssistant: ${longReply}`,
     );
-    const res = await svc.resolve('s1', { budgetTokens: 50, title: 's1' });
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.truncated).toBe(true);
-    expect(res.text).toContain('[earlier turns omitted]');
-    // the newest turn is still present, not collapsed to just the marker
-    expect(res.text).toContain('huge newest turn');
-    expect(res.text).not.toContain('old turn');
-  });
-
-  it('tail-trims to budget and marks truncated', async () => {
-    const many = Array.from({ length: 50 }, (_, i) => ({
-      type: 'user',
-      message: {
-        role: 'user',
-        parts: [{ text: `turn ${i} ` + 'x'.repeat(400) }],
-      },
-    }));
-    const svc = makeSvc(fakeResumed(many));
-    const res = await svc.resolve('s1', { budgetTokens: 200, title: 's1' });
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.truncated).toBe(true);
-    expect(res.text).toContain('[earlier turns omitted]');
-    expect(res.text).toContain('turn 49'); // newest retained
-    expect(res.text).not.toContain('turn 0 '); // oldest dropped
-  });
-
-  it('emits a placeholder when there is no textual content', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        { type: 'system', subtype: 'custom_title', message: undefined },
-      ]),
+    expect(readSessionReferencePage.mock.calls.slice(1)).toEqual(
+      excerpts.slice(1).map(() => ['s1', 'current-page', signal]),
     );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.text).toContain('(no textual content)');
-    expect(res.truncated).toBe(false);
   });
 
-  it('includes header overhead in approxTokens', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'hello' }] },
-        },
-      ]),
+  it('returns a valid empty page for records with no visible text', async () => {
+    const { res } = await resolveS1([
+      { type: 'system', subtype: 'custom_title' },
+    ]);
+    expect(JSON.parse(res.text)).toMatchObject({
+      excerpt: '',
+      truncated: false,
+    });
+  });
+
+  it('rejects a cursor that cannot fit in a subsequent tool call', async () => {
+    await expect(resolveS1([user('hi')], 'a'.repeat(4_097))).rejects.toThrow(
+      'exceeds the page budget',
     );
-    const res = await svc.resolve('s1', { title: 'Test' });
-    if ('notFound' in res) throw new Error('unexpected');
-    // approxTokens must account for the header overhead, not just the body.
-    const bodyOnly = svc['estimate'](['User: hello']);
-    expect(res.meta.approxTokens).toBeGreaterThan(bodyOnly);
-  });
-
-  it('excludes omission marker cost from approxTokens when not truncated', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'hello' }] },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1', { title: 'Test' });
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.truncated).toBe(false);
-    const header = '--- Referenced session "Test" (slimmed, read-only) ---';
-    const expected =
-      svc['estimate'](['User: hello']) + svc['estimate']([header]);
-    expect(res.meta.approxTokens).toBe(expected);
-  });
-
-  it('includes omission marker cost in approxTokens when truncated', async () => {
-    const many = Array.from({ length: 50 }, (_, i) => ({
-      type: 'user',
-      message: {
-        role: 'user',
-        parts: [{ text: `turn ${i} ` + 'x'.repeat(400) }],
-      },
-    }));
-    const svc = makeSvc(fakeResumed(many));
-    const res = await svc.resolve('s1', { budgetTokens: 200, title: 's1' });
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.truncated).toBe(true);
-    const header = '--- Referenced session "s1" (slimmed, read-only) ---';
-    const overhead = svc['estimate']([header, '[earlier turns omitted]']);
-    const kept = res.text
-      .replace(header + '\n', '')
-      .replace('[earlier turns omitted]\n', '')
-      .split('\n');
-    expect(res.meta.approxTokens).toBe(svc['estimate'](kept) + overhead);
-  });
-});
-
-describe('title derivation', () => {
-  it('derives title from first user message when no explicit title given', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'Fix the auth bug' }] },
-        },
-        {
-          type: 'assistant',
-          message: { role: 'model', parts: [{ text: 'Sure' }] },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('Fix the auth bug');
-    expect(res.text).toContain('Referenced session "Fix the auth bug"');
-  });
-
-  it('prefers a custom_title system record over the first user message', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'system',
-          subtype: 'custom_title',
-          systemPayload: { customTitle: 'Auth bug investigation' },
-          message: undefined,
-        },
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'Fix the auth bug' }] },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('Auth bug investigation');
-  });
-
-  it('uses the last custom_title when a session has been renamed', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'system',
-          subtype: 'custom_title',
-          systemPayload: { customTitle: 'Fix the auth bug' },
-          message: undefined,
-        },
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'hello' }] },
-        },
-        {
-          type: 'system',
-          subtype: 'custom_title',
-          systemPayload: { customTitle: 'Auth investigation' },
-          message: undefined,
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('Auth investigation');
-  });
-
-  it('truncates a long first user message to 80 chars', async () => {
-    const long = 'A'.repeat(120);
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: long }] },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toHaveLength(80);
-    expect(res.meta.title.endsWith('...')).toBe(true);
-  });
-
-  it('uses only the first line of a multi-line user message', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: {
-            role: 'user',
-            parts: [{ text: 'Short title\nLonger body text' }],
-          },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('Short title');
-  });
-
-  it('falls back to sessionId when there are no user messages', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        { type: 'system', subtype: 'custom_title', message: undefined },
-      ]),
-    );
-    const res = await svc.resolve('s1');
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('s1');
-  });
-
-  it('prefers an explicit title over derivation', async () => {
-    const svc = makeSvc(
-      fakeResumed([
-        {
-          type: 'user',
-          message: { role: 'user', parts: [{ text: 'First message' }] },
-        },
-      ]),
-    );
-    const res = await svc.resolve('s1', { title: 'Custom Title' });
-    if ('notFound' in res) throw new Error('unexpected');
-    expect(res.meta.title).toBe('Custom Title');
   });
 });

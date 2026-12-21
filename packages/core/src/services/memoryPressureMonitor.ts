@@ -7,7 +7,7 @@
 import * as os from 'node:os';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { getHeapStatistics } from 'node:v8';
+import { getHeapSizeLimit } from '../utils/heap-size-limit.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { getErrorMessage } from '../utils/errors.js';
 import type { Config } from '../config/config.js';
@@ -271,7 +271,7 @@ export class MemoryPressureMonitor extends EventEmitter {
     validateMemoryPressureConfig(this.config);
     this.effectiveMemoryLimit = this.computeEffectiveMemoryLimit();
     this.diagnosticsDumper = new MemoryDiagnosticsDumper(coreConfig);
-    const heapSizeLimit = getHeapStatistics().heap_size_limit;
+    const heapSizeLimit = getHeapSizeLimit();
     debugLogger.info(
       `Effective memory limit: ${formatMiB(this.effectiveMemoryLimit)} MiB; ` +
         `V8 heap limit: ${formatMiB(heapSizeLimit)} MiB`,
@@ -436,7 +436,7 @@ export class MemoryPressureMonitor extends EventEmitter {
 
     const rssRatio =
       this.effectiveMemoryLimit > 0 ? mem.rss / this.effectiveMemoryLimit : 0;
-    const heapSizeLimit = getHeapStatistics().heap_size_limit;
+    const heapSizeLimit = getHeapSizeLimit();
     const heapRatio = heapSizeLimit > 0 ? mem.heapUsed / heapSizeLimit : 0;
     const ratio = Math.max(rssRatio, heapRatio);
 
@@ -673,7 +673,7 @@ export class MemoryPressureMonitor extends EventEmitter {
   private executeStep(step: CleanupStep): void {
     switch (step) {
       case 'clear_file_cache': {
-        this.coreConfig.getFileReadCache().clear();
+        this.coreConfig.getFileReadCache().dropEntries();
         debugLogger.debug('FileReadCache cleared');
         break;
       }
@@ -707,7 +707,7 @@ export class MemoryPressureMonitor extends EventEmitter {
       }
       case 'compact_history': {
         try {
-          const client = this.coreConfig.getGeminiClient?.();
+          const client = this.coreConfig.getLlmClient?.();
           if (!client?.isInitialized?.()) {
             debugLogger.debug(
               '[COMPACT_HISTORY] skipped: client not initialized',
@@ -719,6 +719,7 @@ export class MemoryPressureMonitor extends EventEmitter {
           const settings = this.coreConfig.getClearContextOnIdle();
           const projectRoot = this.coreConfig.getProjectRoot();
           const targetDir = this.coreConfig.getTargetDir?.() ?? projectRoot;
+          const owner = this.coreConfig.getProjectMemoryOwner?.();
           const result = microcompactHistory(
             history,
             Date.now() - 1,
@@ -731,11 +732,24 @@ export class MemoryPressureMonitor extends EventEmitter {
             },
             {
               preserveReadFileResult: (filePath) =>
-                isManagedMemoryPath(filePath, projectRoot, targetDir),
+                isManagedMemoryPath(filePath, projectRoot, targetDir, owner),
             },
           );
           if (result.meta) {
-            chat.setHistory(result.history);
+            if (result.meta.tokensSaved > 0) {
+              this.coreConfig
+                .getChatRecordingService()
+                ?.recordMicrocompaction(history, result.history);
+            }
+            chat.setHistory(result.history, chat.getCompletedToolCallIds());
+            const memoryManager = this.coreConfig.getMemoryManager();
+            if (result.meta.unresolvedEvictedMemoryBodies > 0) {
+              memoryManager.markAllMemoryBodiesEvictedFromHistory();
+            } else {
+              memoryManager.markMemoryBodiesEvictedFromHistory(
+                result.meta.evictedMemoryBodies ?? [],
+              );
+            }
             // Explicitly clear fileReadCache here instead of relying on
             // the subsequent clear_file_cache step. This removes the
             // implicit coupling between step ordering.

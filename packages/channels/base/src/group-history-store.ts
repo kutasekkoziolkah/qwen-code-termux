@@ -76,6 +76,12 @@ export class GroupHistoryStore {
     const state = loaded.entries;
     const limits = loaded.limits;
     const current = state.get(key) ?? [];
+    if (
+      entry.messageId !== undefined &&
+      current.some((item) => item.messageId === entry.messageId)
+    ) {
+      return;
+    }
     current.push(entry);
     if (current.length > normalizedLimit) {
       current.splice(0, current.length - normalizedLimit);
@@ -102,6 +108,40 @@ export class GroupHistoryStore {
     }
   }
 
+  /**
+   * Insert entries ahead of whatever the key holds now. Used to hand a message
+   * that is replayed after its backfill was already consumed the entries it
+   * carried, without disturbing messages recorded since the acceptance.
+   */
+  recordFront(key: string, entries: GroupHistoryEntry[], limit: number): void {
+    const normalizedLimit = normalizeLimit(limit);
+    if (normalizedLimit <= 0 || entries.length === 0) {
+      return;
+    }
+
+    const loaded = this.loadState();
+    const current = loaded.entries.get(key) ?? [];
+    const known = new Set(
+      current
+        .map((entry) => entry.messageId)
+        .filter((id): id is string => id !== undefined),
+    );
+    const restored = entries.filter(
+      (entry) => entry.messageId === undefined || !known.has(entry.messageId),
+    );
+    if (restored.length === 0) {
+      return;
+    }
+    const merged = [...restored, ...current];
+    if (merged.length > normalizedLimit) {
+      merged.splice(0, merged.length - normalizedLimit);
+    }
+    loaded.entries.delete(key);
+    loaded.entries.set(key, merged);
+    loaded.limits.set(key, normalizedLimit);
+    this.compact(loaded.entries, loaded.limits);
+  }
+
   drain(key: string, limit: number): GroupHistoryEntry[] {
     const normalizedLimit = normalizeLimit(limit);
     const loaded = this.loadState();
@@ -116,6 +156,36 @@ export class GroupHistoryStore {
     }
 
     return entries;
+  }
+
+  /**
+   * Read the same slice `drain` would return without consuming it. Used when
+   * composing a prompt that may still be refused: the caller drains only once
+   * the text is actually delivered.
+   */
+  peek(key: string, limit: number): GroupHistoryEntry[] {
+    const normalizedLimit = normalizeLimit(limit);
+    if (normalizedLimit <= 0) {
+      return [];
+    }
+    const entries = this.loadState().entries.get(key) ?? [];
+    return entries.slice(-normalizedLimit);
+  }
+
+  forget(key: string, messageId: string): void {
+    const loaded = this.loadState();
+    const current = loaded.entries.get(key);
+    if (!current) return;
+    const remaining = current.filter((entry) => entry.messageId !== messageId);
+    if (remaining.length === current.length) return;
+
+    if (remaining.length === 0) {
+      loaded.entries.delete(key);
+      loaded.limits.delete(key);
+    } else {
+      loaded.entries.set(key, remaining);
+    }
+    this.compact(loaded.entries, loaded.limits);
   }
 
   clear(key: string): void {
@@ -165,6 +235,12 @@ export class GroupHistoryStore {
       }
 
       const current = state.get(record.key) ?? [];
+      if (
+        record.entry.messageId !== undefined &&
+        current.some((item) => item.messageId === record.entry.messageId)
+      ) {
+        continue;
+      }
       current.push(record.entry);
       if (current.length > record.limit) {
         current.splice(0, current.length - record.limit);

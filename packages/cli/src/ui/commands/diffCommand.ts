@@ -4,11 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  fetchGitDiff,
-  type GitDiffResult,
-  type PerFileStats,
-} from '@qwen-code/qwen-code-core';
+import type { GitDiffResult, PerFileStats } from '@qwen-code/qwen-code-core';
+import { fetchGitDiff } from '@qwen-code/qwen-code-core/utils/gitDiff.js';
 import {
   CommandKind,
   type CommandContext,
@@ -29,6 +26,15 @@ async function diffAction(
       type: 'message',
       messageType: 'error',
       content: t('Configuration not available.'),
+    };
+  }
+
+  if (config.getShellExecutionSandbox?.()) {
+    return {
+      type: 'message',
+      messageType: 'error',
+      content:
+        'Diff preview unavailable in tool sandbox. Run git diff through the Shell tool.',
     };
   }
 

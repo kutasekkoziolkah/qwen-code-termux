@@ -8,29 +8,27 @@ import { type MutableRefObject, useCallback } from 'react';
 import { type DOMElement } from 'ink';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { useMouseEvents } from '../../hooks/useMouseEvents.js';
+import { useContextMenu } from '../../context-menu/ContextMenuContext.js';
 import { type MouseEvent } from '../../utils/mouse.js';
-import {
-  measureElementPosition,
-  layoutRowForEvent,
-} from '../../utils/measure-element-position.js';
-import {
-  findItemAtLayoutRow,
-  type VisibleItemRect,
-} from '../../utils/list-mouse.js';
+import { findElementAtMouseEvent } from '../../utils/mouse-hit.js';
 
 export interface RowMouseControllerProps {
   /** Outer list container node — bounds interactions horizontally. */
   containerRef: MutableRefObject<DOMElement | null>;
   /** Visible item nodes, indexed by visible position (0..visibleCount-1). */
   itemRefs: MutableRefObject<Array<DOMElement | null>>;
-  /** Index of the first visible item within the full list. */
-  scrollOffset: number;
+  /** Index of the first visible item within the full list (defaults to 0; applies to `'row'` hitMode). */
+  scrollOffset?: number;
+  /** Hit-test geometry: `'row'` checks vertical band within container columns; `'rect'` checks each item's full 2D box. */
+  hitMode?: 'row' | 'rect';
   /** Optional: indices that are non-interactive (skipped for hover/select). */
   isDisabled?: (index: number) => boolean;
-  /** Highlight the row under the pointer (hover). */
-  onHoverIndex: (index: number) => void;
-  /** Select the row under the pointer (click). */
-  onSelectIndex: (index: number) => void;
+  /** Highlight the item under the pointer (hover). */
+  onHoverIndex?: (index: number) => void;
+  /** Clear hover highlight when the pointer moves off interactive items. */
+  onHoverLeave?: () => void;
+  /** Select the item under the pointer (click). */
+  onSelectIndex: (index: number, event: MouseEvent) => void;
 }
 
 /**
@@ -60,49 +58,29 @@ export interface RowMouseControllerProps {
 export function RowMouseController({
   containerRef,
   itemRefs,
-  scrollOffset,
+  scrollOffset = 0,
+  hitMode = 'row',
   isDisabled,
   onHoverIndex,
+  onHoverLeave,
   onSelectIndex,
 }: RowMouseControllerProps): null {
   const { rows: terminalHeight } = useTerminalSize();
+  // Quiet while the context menu owns the pointer so a click on the menu
+  // overlay can't also select a list row underneath it.
+  const { menu: contextMenu } = useContextMenu();
 
   const resolveIndex = useCallback(
-    (event: MouseEvent): number | null => {
-      const container = containerRef.current;
-      if (!container) return null;
-
-      // Ignore interactions outside the list's columns so a click elsewhere on
-      // the same terminal row doesn't hijack a selection.
-      const containerRect = measureElementPosition(container);
-      const col0 = event.col - 1;
-      if (
-        containerRect.width > 0 &&
-        (col0 < containerRect.x ||
-          col0 >= containerRect.x + containerRect.width)
-      ) {
-        return null;
-      }
-
-      const layoutRow = layoutRowForEvent(container, event.row, terminalHeight);
-
-      const rects: VisibleItemRect[] = [];
-      const nodes = itemRefs.current;
-      for (let visiblePos = 0; visiblePos < nodes.length; visiblePos++) {
-        const node = nodes[visiblePos];
-        if (!node) continue;
-        const rect = measureElementPosition(node);
-        if (rect.height <= 0) continue;
-        rects.push({
-          index: scrollOffset + visiblePos,
-          top: rect.y,
-          height: rect.height,
-        });
-      }
-
-      return findItemAtLayoutRow(rects, layoutRow);
-    },
-    [containerRef, itemRefs, scrollOffset, terminalHeight],
+    (event: MouseEvent): number | null =>
+      findElementAtMouseEvent(
+        containerRef.current,
+        itemRefs.current,
+        event,
+        terminalHeight,
+        hitMode,
+        scrollOffset,
+      ),
+    [containerRef, itemRefs, scrollOffset, terminalHeight, hitMode],
   );
 
   const handleMouse = useCallback(
@@ -110,18 +88,26 @@ export function RowMouseController({
       if (event.name !== 'move' && event.name !== 'left-press') return;
 
       const index = resolveIndex(event);
-      if (index === null || isDisabled?.(index)) return;
+      if (index === null || isDisabled?.(index)) {
+        if (event.name === 'move') {
+          onHoverLeave?.();
+        }
+        return;
+      }
 
       if (event.name === 'move') {
-        onHoverIndex(index);
+        onHoverIndex?.(index);
       } else {
-        onSelectIndex(index);
+        onSelectIndex(index, event);
       }
     },
-    [resolveIndex, isDisabled, onHoverIndex, onSelectIndex],
+    [resolveIndex, isDisabled, onHoverIndex, onHoverLeave, onSelectIndex],
   );
 
-  useMouseEvents(handleMouse, { isActive: true, tracking: 'any' });
+  useMouseEvents(handleMouse, {
+    isActive: contextMenu === null,
+    tracking: onHoverIndex || onHoverLeave ? 'any' : 'button',
+  });
 
   return null;
 }

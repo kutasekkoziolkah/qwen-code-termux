@@ -10,6 +10,7 @@ import {
   registerCleanup,
   runExitCleanup,
 } from './cleanup';
+import { expectWithinLatencyBudget } from '../test-utils/latency-budget.js';
 
 describe('cleanup', () => {
   beforeEach(() => {
@@ -51,6 +52,41 @@ describe('cleanup', () => {
     expect(asyncFn).toHaveBeenCalledTimes(1);
   });
 
+  it('runs priority resource cleanup before earlier ordinary registrations', async () => {
+    const order: string[] = [];
+    registerCleanup(() => {
+      order.push('ordinary');
+    });
+    registerCleanup(
+      () => {
+        order.push('container');
+      },
+      { first: true },
+    );
+    await runExitCleanup();
+    expect(order).toEqual(['container', 'ordinary']);
+  });
+
+  it('shares an in-flight cleanup pass between concurrent callers', async () => {
+    let finishCleanup: (() => void) | undefined;
+    const cleanupFn = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishCleanup = resolve;
+        }),
+    );
+    registerCleanup(cleanupFn);
+
+    const first = runExitCleanup();
+    await vi.waitFor(() => expect(cleanupFn).toHaveBeenCalledOnce());
+    const second = runExitCleanup();
+
+    expect(second).toBe(first);
+    finishCleanup?.();
+    await Promise.all([first, second]);
+    expect(cleanupFn).toHaveBeenCalledOnce();
+  });
+
   it('should let a caller unregister a cleanup', async () => {
     const cleanupFn = vi.fn();
     const unregister = registerCleanup(cleanupFn);
@@ -60,6 +96,103 @@ describe('cleanup', () => {
     await runExitCleanup();
 
     expect(cleanupFn).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'keeps later cleanups when the current cleanup unregisters itself (priority: %s)',
+    async (first) => {
+      const order: string[] = [];
+      const unregister = registerCleanup(
+        () => {
+          order.push('first');
+          unregister();
+        },
+        { first },
+      );
+      registerCleanup(() => {
+        order.push('second');
+      });
+      registerCleanup(() => {
+        order.push('third');
+      });
+
+      await runExitCleanup();
+
+      expect(order).toEqual(['first', 'second', 'third']);
+    },
+  );
+
+  it('keeps pending cleanups when an awaited cleanup is unregistered', async () => {
+    const order: string[] = [];
+    let finishCleanup!: () => void;
+    const started = vi.fn();
+    const unregister = registerCleanup(async () => {
+      order.push('first');
+      started();
+      await new Promise<void>((resolve) => {
+        finishCleanup = resolve;
+      });
+    });
+    registerCleanup(() => {
+      order.push('second');
+    });
+
+    const cleanup = runExitCleanup();
+    await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+    unregister();
+    finishCleanup();
+    await cleanup;
+
+    expect(order).toEqual(['first', 'second']);
+  });
+
+  it('still allows a cleanup to unregister pending work', async () => {
+    const pending = vi.fn();
+    registerCleanup(() => unregister());
+    const unregister = registerCleanup(pending);
+    const following = vi.fn();
+    registerCleanup(following);
+
+    await runExitCleanup();
+
+    expect(pending).not.toHaveBeenCalled();
+    expect(following).toHaveBeenCalledOnce();
+  });
+
+  it('runs newly registered priority work next without repeating the current cleanup', async () => {
+    const order: string[] = [];
+    let registered = false;
+    registerCleanup(() => {
+      order.push('first');
+      if (registered) return;
+      registered = true;
+      registerCleanup(
+        () => {
+          order.push('priority');
+        },
+        { first: true },
+      );
+      registerCleanup(() => {
+        order.push('appended');
+      });
+    });
+    registerCleanup(() => {
+      order.push('second');
+    });
+
+    await runExitCleanup();
+
+    expect(order).toEqual(['first', 'priority', 'second', 'appended']);
+  });
+
+  it('does not unregister another registration of the same callback', async () => {
+    const cleanupFn = vi.fn(() => unregister());
+    const unregister = registerCleanup(cleanupFn);
+    registerCleanup(cleanupFn);
+
+    await runExitCleanup();
+
+    expect(cleanupFn).toHaveBeenCalledTimes(2);
   });
 
   it('should continue running cleanup functions even if one throws an error', async () => {
@@ -97,14 +230,17 @@ describe('cleanup', () => {
 
       expect(hangFn).toHaveBeenCalledTimes(1);
       expect(nextFn).toHaveBeenCalledTimes(1);
-      expect(elapsed).toBeLessThan(500);
+      expectWithinLatencyBudget(elapsed, 500);
     });
 
     it('caps overall wall-clock time when many cleanups all hang', async () => {
       // 100 × 50ms perFn ≈ 5000ms drain — structurally impossible for "drain
       // finished naturally" to satisfy < 800ms, so the upper bound proves
       // wallClock actually fired. Lower bound proves we waited for it and
-      // didn't short-circuit. 800ms slack absorbs CI scheduler jitter.
+      // didn't short-circuit. 800ms slack absorbs CI scheduler jitter. On
+      // the pool the bound keeps asserting with x5 slack: 4000ms still sits
+      // under the ~5000ms no-cap drain but above a ~100ms firing under the
+      // fleet's ~5x contention (a larger multiple would clear the drain).
       for (let i = 0; i < 100; i++) {
         registerCleanup(() => new Promise<void>(() => {}));
       }
@@ -116,7 +252,7 @@ describe('cleanup', () => {
       });
       const elapsed = Date.now() - start;
 
-      expect(elapsed).toBeLessThan(800);
+      expectWithinLatencyBudget(elapsed, 800, { poolMultiplier: 5 });
       expect(elapsed).toBeGreaterThanOrEqual(80);
     });
 
@@ -149,6 +285,40 @@ describe('cleanup', () => {
       ).resolves.toBeUndefined();
       expect(rejectFn).toHaveBeenCalledTimes(1);
       expect(nextFn).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not drain registrations from a later pass after the overall timeout', async () => {
+      vi.useFakeTimers();
+      try {
+        let finishCleanup!: () => void;
+        registerCleanup(
+          () =>
+            new Promise<void>((resolve) => {
+              finishCleanup = resolve;
+            }),
+        );
+        const cleanup = runExitCleanup({
+          _testPerFnTimeoutMs: 1_000,
+          _testOverallTimeoutMs: 10,
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        await cleanup;
+
+        const nextFn = vi.fn();
+        const lastFn = vi.fn();
+        registerCleanup(nextFn);
+        registerCleanup(lastFn);
+        finishCleanup();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(nextFn).not.toHaveBeenCalled();
+        expect(lastFn).not.toHaveBeenCalled();
+
+        await runExitCleanup();
+        expect(nextFn).toHaveBeenCalledOnce();
+        expect(lastFn).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

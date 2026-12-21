@@ -23,6 +23,17 @@ pip install --pre qwen-code-sdk
 You can also point the SDK at an explicit CLI binary or script with
 `path_to_qwen_executable`.
 
+On Windows, command names are resolved only from the effective child `PATH`,
+including case-insensitive overrides in `QueryOptions.env`. Supported command
+extensions are `.com`, `.exe`, `.bat`, and `.cmd`; extensionless npm shell shims
+and unrelated `PATHEXT` associations are ignored. The current directory is searched
+only when explicitly included in `PATH`. Explicit Python or JavaScript file paths
+continue to use their corresponding runtime.
+
+Closing a running Windows command shim uses the system `taskkill /T /F` command to
+stop both the shim and its CLI descendants before the parent process exits. Exit
+and stderr cleanup waits are bounded so an inherited pipe cannot stall shutdown.
+
 Before using the SDK, verify that the CLI works in the same environment:
 
 ```bash
@@ -115,6 +126,10 @@ with query_sync(
 `prompt` accepts either a single `str` or an `AsyncIterable[SDKUserMessage]`
 for multi-turn sessions.
 
+The `can_use_tool` callback can be an async function or an object with an async
+`__call__` method. It must accept the three positional arguments supplied by the
+SDK without requiring additional keyword-only arguments.
+
 ## Common Options
 
 ```python
@@ -147,7 +162,9 @@ Common fields:
 - `env`: extra environment variables passed to the CLI process
 - `system_prompt` / `append_system_prompt`: override or extend the system
   prompt
-- `core_tools`, `exclude_tools`, `allowed_tools`: constrain tool availability
+- `core_tools`: a non-empty allowlist of core tools. An omitted or empty list is treated as unspecified; `core_tools=[]` does not disable tools. MCP and other non-core tools have separate registration and permission rules.
+- `exclude_tools`: exclude named tools explicitly.
+- `allowed_tools`: bypass approval for matching tools; this is not a tool-registration allowlist.
 - `timeout`: seconds for control requests, permission callbacks, and stream
   close waits
 
@@ -158,6 +175,9 @@ hardcoding them in source.
 ## Multi-Turn Sessions
 
 For multi-turn use cases, pass an async iterable of `SDKUserMessage` objects.
+When the iterable ends, the SDK keeps the CLI input open until every submitted
+turn has returned a result, subject to the `stream_close` timeout. This lets later
+turns complete permission exchanges even after an earlier turn has finished.
 Use a stable UUID for `session_id` when you want to correlate messages:
 
 ```python
@@ -284,8 +304,21 @@ default timeout is 60 seconds.
 
 The `context` argument includes `cancel_event`, `suggestions`, and
 `blocked_path` when the CLI provides a path-specific permission target.
-`can_use_tool` must be an `async def` callback accepting
-`(tool_name, tool_input, context)`. `stderr` must accept a single `str`.
+`can_use_tool` must be an async callable: an `async def` function or an instance
+with an async `__call__` method accepting `(tool_name, tool_input, context)`.
+It may be wrapped in `functools.partial`; validation checks the remaining
+arguments after binding.
+`stderr` must be a synchronous callable accepting a single `str`; async-generator
+functions and async-generator callable instances are rejected. Neither
+callback may require additional keyword-only arguments. An inspectable
+decorated callback is checked against the wrapper that the SDK calls. When a
+`stderr` wrapper has no inspectable signature, validation checks the first
+inspectable wrapped callback instead, retaining any partial's bound arguments.
+If a stderr callback returns an awaitable or async generator, the SDK writes
+the original line to standard error. It does not await or iterate the result,
+and closes native coroutine objects. Already scheduled tasks or futures remain
+owned by the caller: the SDK does not cancel them, and they can continue
+independently. Ordinary synchronous return values are ignored.
 
 ### Handling `ask_user_question`
 

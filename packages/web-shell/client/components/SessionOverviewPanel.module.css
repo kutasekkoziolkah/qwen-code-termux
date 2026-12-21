@@ -2,107 +2,60 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.45;
   color: var(--foreground);
 }
 
-.toolbar {
+.panel :global(button:disabled) {
+  pointer-events: auto;
+  cursor: not-allowed;
+}
+
+.viewPanel {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 12px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 
-.count {
-  color: var(--muted-foreground);
-  font-size: 12px;
+@media (max-width: 767px) {
+  .panel,
+  .viewPanel {
+    gap: 6px;
+  }
 }
 
-.selectAll {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted-foreground);
-  cursor: pointer;
+.tableViewport {
+  overflow: hidden;
 }
 
-.actionButton {
-  appearance: none;
-  padding: 4px 12px;
-  border: 1px solid var(--primary);
-  border-radius: 8px;
-  background: var(--primary);
-  color: var(--background);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
+.tableViewport:has(.emptyMessage) {
+  container-type: inline-size;
 }
 
-.actionButton:disabled {
-  opacity: 0.55;
-  cursor: default;
-  border-color: var(--border);
-  background: transparent;
-  color: var(--muted-foreground);
-}
-
-.refreshButton {
-  margin-left: auto;
-  padding: 4px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--foreground);
-  font-size: 12px;
-  cursor: pointer;
+.emptyMessage {
+  position: sticky;
+  inset-inline-start: 8px;
+  display: block;
+  max-inline-size: calc(100cqi - 16px);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .notice {
   padding: 8px 12px;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.45;
   color: var(--warning-color);
   background: color-mix(in srgb, var(--warning-color) 12%, transparent);
-}
-
-/* A responsive grid so the panel fills wide (multi-monitor) screens and still
-   collapses to a single column on narrow ones. */
-.grid {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-}
-
-.card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-left-width: 3px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--foreground) 3%, transparent);
-}
-
-.cardCurrent {
-  outline: 2px solid color-mix(in srgb, var(--primary) 60%, transparent);
-  outline-offset: -1px;
-}
-
-.cardTop {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.cardCheckbox {
-  flex: 0 0 auto;
-  cursor: pointer;
 }
 
 .colorDot {
@@ -112,119 +65,218 @@
   border-radius: 999px;
 }
 
-.cardLabel {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-  border: none;
-  background: transparent;
-  color: var(--foreground);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  padding: 0;
-}
-
-.cardLabel:hover {
-  text-decoration: underline;
-}
-
-.currentBadge {
-  flex: 0 0 auto;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 14%, transparent);
-}
-
-.cardMeta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.metaItem {
-  color: var(--muted-foreground);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
-.statusBadge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-/* Status accents — applied both to the card's left border and its badge. */
-.statusApproval {
-  border-left-color: var(--warning-color);
-}
-
-.statusApproval.statusBadge {
-  color: var(--warning-color);
-  background: color-mix(in srgb, var(--warning-color) 14%, transparent);
-}
-
-.statusRunning {
-  border-left-color: var(--primary);
-}
-
-.statusRunning.statusBadge {
-  color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 14%, transparent);
-}
-
-.statusIdle {
-  border-left-color: var(--border);
-}
-
-.statusIdle.statusBadge {
-  color: var(--muted-foreground);
-  background: color-mix(in srgb, var(--muted-foreground) 12%, transparent);
-}
-
-/* Which workspace a session lives in — only shown on a multi-workspace daemon.
-   The primary reads muted; a non-primary workspace gets an accent so
-   cross-workspace sessions stand out in the grid. */
-.workspaceBadge {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted-foreground);
-  background: color-mix(in srgb, var(--muted-foreground) 12%, transparent);
-}
-
-.workspaceBadgeOther {
-  color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 14%, transparent);
-}
-
 .empty {
   padding: 24px 12px;
   text-align: center;
   color: var(--muted-foreground);
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.45;
+}
+
+/* The "Current" tag on the active session — green so it stands out from the
+   muted status/workspace badges. */
+.currentBadge {
+  color: var(--success-color);
+  background: color-mix(in srgb, var(--success-color) 14%, transparent);
+}
+
+.attention {
+  color: var(--warning-color);
+}
+
+.errorText {
+  color: var(--destructive);
+}
+
+.progressPills {
+  line-height: 1.2;
+}
+
+.progressPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.progressPillError {
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+}
+
+.progressPillWarning {
+  color: var(--warning-color);
+  background: color-mix(in srgb, var(--warning-color) 14%, transparent);
+}
+
+.progressPillSuccess {
+  color: var(--success-color);
+  background: color-mix(in srgb, var(--success-color) 14%, transparent);
+}
+
+.progressPillInfo {
+  color: var(--agent-blue-500);
+  background: color-mix(in srgb, var(--agent-blue-500) 14%, transparent);
+}
+
+.progressPillMuted {
+  color: var(--muted-foreground);
+  background: color-mix(in srgb, var(--muted-foreground) 12%, transparent);
+}
+
+.mobileProgressStrip {
+  display: none;
+}
+
+.stackBadgeTrigger {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.stackBadge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+  color: var(--muted-foreground);
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.stackBadgeTrigger:hover .stackBadge,
+.stackBadgeTrigger[data-state='open'] .stackBadge {
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+}
+
+.stackMemberButton {
+  cursor: pointer;
+}
+
+.desktopGroupBadges {
+  display: inline-flex;
+}
+
+@media (max-width: 767px) {
+  .desktopGroupBadges {
+    display: none;
+  }
+
+  .mobileProgressStrip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+    white-space: normal;
+  }
+}
+
+.childDepth1 {
+  padding-inline-start: 16px;
+}
+
+.childDepth2 {
+  padding-inline-start: 28px;
+}
+
+.groupExpandButton {
+  flex: 0 0 auto;
+}
+
+.touchControlBar :global(button) {
+  touch-action: manipulation;
+}
+
+@media (pointer: coarse) {
+  .touchControlBar :global(button) {
+    min-height: 44px;
+  }
+
+  .groupExpandButton {
+    padding: 10px;
+    margin: -10px;
+    background-clip: content-box;
+  }
+
+  .stackBadgeTrigger {
+    padding: 12px;
+    margin: -12px;
+  }
+
+  .stackMemberButton {
+    min-height: 44px;
+  }
+}
+
+/* The running indicator mirrors the sidebar's session-loading spinner: only
+   shown while a turn is active, so idle sessions stay visually quiet. */
+.loading {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  display: inline-flex;
+  border: 1.5px solid
+    color-mix(in srgb, var(--muted-foreground) 28%, transparent);
+  border-top-color: var(--muted-foreground);
+  border-radius: 999px;
+  animation: overviewSpin 0.8s linear infinite;
+}
+
+@keyframes overviewSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Amber pulse mirrors the sidebar's retry dot without widening the slot. */
+.retryingDot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  display: inline-flex;
+  border-radius: 999px;
+  background: var(--warning-color, #d29922);
+  box-shadow: 0 0 0 3px
+    color-mix(in srgb, var(--warning-color, #d29922) 14%, transparent);
+  animation: overviewRetryPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes overviewRetryPulse {
+  50% {
+    opacity: 0.45;
+  }
 }
 
 /* Color tags mirror the sidebar's session-group palette. */
@@ -245,4 +297,30 @@
 }
 .colorPurple {
   background: var(--agent-purple-600);
+}
+
+.compactQueue .desktopGroupBadges {
+  display: none;
+}
+
+.compactQueue .mobileProgressStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  white-space: normal;
+}
+
+.activeRow,
+.activeRow > td {
+  background: color-mix(in srgb, var(--primary) 10%, var(--background));
+}
+
+.activeRow > td:first-child {
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+:global([dir='rtl']) .activeRow > td:first-child {
+  box-shadow: inset -3px 0 0 var(--primary);
 }

@@ -8,9 +8,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SubAgentTracker } from './SubAgentTracker.js';
 import type { SessionContext } from './types.js';
 import type {
+  AgentEventEmitter,
   Config,
   ToolRegistry,
-  AgentEventEmitter,
+  AgentStartEvent,
   AgentToolCallEvent,
   AgentToolResultEvent,
   AgentApprovalRequestEvent,
@@ -18,12 +19,14 @@ import type {
   AgentUsageEvent,
   ToolEditConfirmationDetails,
   ToolInfoConfirmationDetails,
+  AnyDeclarativeTool,
 } from '@qwen-code/qwen-code-core';
+import { AgentEventType } from '@qwen-code/qwen-code-core/agents/runtime/agent-events.js';
+import { ToolNames } from '@qwen-code/qwen-code-core/tools/tool-names.js';
 import {
-  AgentEventType,
+  Kind,
   ToolConfirmationOutcome,
-  ToolNames,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/tools.js';
 import type { AgentSideConnection } from '@agentclientprotocol/sdk';
 import { EventEmitter } from 'node:events';
 
@@ -157,7 +160,144 @@ describe('SubAgentTracker', () => {
     abortController = new AbortController();
   });
 
+  it('forwards lifecycle metadata after cancellation for an admitted tool without replacing output', async () => {
+    const cleanups = tracker.setup(eventEmitter, abortController.signal);
+    const call = createToolCallEvent({ name: 'shell', callId: 'same' });
+    eventEmitter.emit(AgentEventType.TOOL_CALL, call);
+    const lifecycle = {
+      v: 1 as const,
+      kind: 'tool' as const,
+      sessionId: 'original',
+      executionId: 'execution',
+      callId: 'same',
+      toolName: 'shell',
+      subagentId: call.subagentId,
+      phase: 'started' as const,
+      executionStatus: 'running' as const,
+      startedAt: 100,
+    };
+    eventEmitter.emit(AgentEventType.TOOL_OUTPUT_UPDATE, {
+      subagentId: call.subagentId,
+      round: 1,
+      callId: 'same',
+      outputChunk: '',
+      timestamp: 100,
+      lifecycle,
+    });
+    abortController.abort();
+    cleanups[0]();
+    const ended = {
+      ...lifecycle,
+      phase: 'ended' as const,
+      executionStatus: 'cancelled' as const,
+      outcome: 'cancelled' as const,
+      endedAt: 120,
+      executionDurationMs: 20,
+    };
+    eventEmitter.emit(
+      AgentEventType.TOOL_RESULT,
+      createToolResultEvent({
+        name: 'shell',
+        callId: 'same',
+        success: false,
+        lifecycle: ended,
+      }),
+    );
+    await Promise.resolve();
+    const frames = sendUpdateSpy.mock.calls
+      .map(([update]) => update)
+      .filter((update) => update._meta?.toolLifecycle);
+    expect(frames.map((update) => update._meta.toolLifecycle)).toEqual([
+      lifecycle,
+      ended,
+    ]);
+    expect(
+      frames.every(
+        (update) => update.content === undefined && update.status === undefined,
+      ),
+    ).toBe(true);
+    cleanups[0]();
+    expect(
+      (eventEmitter as unknown as EventEmitter).listenerCount(
+        AgentEventType.TOOL_OUTPUT_UPDATE,
+      ),
+    ).toBe(0);
+  });
+
   describe('setup', () => {
+    it.each([
+      ['GENERAL-PURPOSE', 'general-purpose'],
+      ['mixed-casereviewer', 'Mixed-CaseReviewer'],
+    ])(
+      'uses START definition %s → %s for stream and tool frames',
+      async (raw, name) => {
+        tracker = new SubAgentTracker(
+          mockContext,
+          mockClient,
+          'parent-call-123',
+          raw,
+          undefined,
+          undefined,
+          undefined,
+          { agentName: '/root/reviewer', depth: 1, kind: 'teammate' },
+        );
+        const cleanups = tracker.setup(eventEmitter, abortController.signal);
+        const start = {
+          subagentId: 'test-subagent',
+          name,
+          tools: ['read_file'],
+          timestamp: Date.now(),
+        } satisfies AgentStartEvent;
+        eventEmitter.emit(AgentEventType.START, start);
+        eventEmitter.emit(
+          AgentEventType.STREAM_TEXT,
+          createStreamTextEvent({ text: 'Resolved definition output' }),
+        );
+        eventEmitter.emit(
+          AgentEventType.TOOL_CALL,
+          createToolCallEvent({ name: 'read_file', callId: 'canonical-call' }),
+        );
+        eventEmitter.emit(
+          AgentEventType.TOOL_RESULT,
+          createToolResultEvent({
+            name: 'read_file',
+            callId: 'canonical-call',
+            success: true,
+          }),
+        );
+
+        await vi.waitFor(() => expect(sendUpdateSpy).toHaveBeenCalledTimes(4));
+        const agent = {
+          agentName: `/root/reviewer/${name}`,
+          depth: 2,
+          kind: 'subagent',
+        };
+        expect(tracker.agentIdentity).toEqual(agent);
+        expect(
+          sendUpdateSpy.mock.calls.map(([update]) => update.sessionUpdate),
+        ).toEqual([
+          'agent_message_chunk',
+          'tool_call_update',
+          'tool_call',
+          'tool_call_update',
+        ]);
+        for (const [update] of sendUpdateSpy.mock.calls) {
+          expect(update._meta).toEqual(
+            expect.objectContaining({ subagentType: name, agent }),
+          );
+        }
+
+        cleanups[0]();
+        expect(
+          (eventEmitter as unknown as EventEmitter).listenerCount(
+            AgentEventType.START,
+          ),
+        ).toBe(0);
+        eventEmitter.emit(AgentEventType.START, { ...start, name: 'detached' });
+        expect(tracker.agentIdentity).toEqual(agent);
+      },
+    );
+
     it('should return cleanup function', () => {
       const cleanups = tracker.setup(eventEmitter, abortController.signal);
 
@@ -262,10 +402,48 @@ describe('SubAgentTracker', () => {
 
       eventEmitter.emit(AgentEventType.TOOL_CALL, event);
 
-      // Give time for any async operation
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       expect(sendUpdateSpy).not.toHaveBeenCalled();
+    });
+
+    it('should emit progress update to parent on TOOL_CALL event', async () => {
+      tracker.setup(eventEmitter, abortController.signal);
+
+      const event = createToolCallEvent({
+        name: 'read_file',
+        callId: 'call-123',
+        args: { path: 'test.ts' },
+        description: 'Reading file',
+      });
+
+      eventEmitter.emit(AgentEventType.TOOL_CALL, event);
+
+      await vi.waitFor(() => {
+        expect(sendUpdateSpy).toHaveBeenCalled();
+      });
+
+      expect(sendUpdateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'parent-call-123',
+          status: 'in_progress',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: expect.stringContaining('read_file'),
+              },
+            },
+          ],
+          _meta: expect.objectContaining({
+            subagentType: 'test-subagent',
+            subagentProgress: true,
+            provenance: 'subagent',
+          }),
+        }),
+      );
     });
 
     it('should not emit when aborted', async () => {
@@ -283,6 +461,60 @@ describe('SubAgentTracker', () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       expect(sendUpdateSpy).not.toHaveBeenCalled();
+    });
+
+    it('uses enriched message when tool description is available', async () => {
+      tracker.setup(eventEmitter, abortController.signal);
+      const mockToolRegistry =
+        mockContext.config.getToolRegistry() as unknown as {
+          getTool: ReturnType<typeof vi.fn>;
+        };
+      mockToolRegistry.getTool = vi.fn().mockReturnValue({
+        displayName: 'ReadFile',
+        getDescription: () => 'Reading file',
+      });
+      eventEmitter.emit(
+        AgentEventType.TOOL_CALL,
+        createToolCallEvent({
+          name: 'read_file',
+          callId: 'call-enriched',
+          args: { path: 'test.ts' },
+          description: 'Reading file',
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(sendUpdateSpy).toHaveBeenCalled();
+      });
+      const text = sendUpdateSpy.mock.calls[0][0].content[0].content.text;
+      expect(text).toBe('ReadFile: Reading file');
+    });
+
+    it('falls back to Running tool: <name> when tool description throws', async () => {
+      tracker.setup(eventEmitter, abortController.signal);
+      const mockToolRegistry =
+        mockContext.config.getToolRegistry() as unknown as {
+          getTool: ReturnType<typeof vi.fn>;
+        };
+      mockToolRegistry.getTool = vi.fn().mockReturnValue({
+        displayName: 'ReadFile',
+        getDescription: () => {
+          throw new Error('boom');
+        },
+      });
+      eventEmitter.emit(
+        AgentEventType.TOOL_CALL,
+        createToolCallEvent({
+          name: 'read_file',
+          callId: 'call-fallback',
+          args: { path: 'test.ts' },
+          description: undefined, // force fallback path
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(sendUpdateSpy).toHaveBeenCalled();
+      });
+      const text = sendUpdateSpy.mock.calls[0][0].content[0].content.text;
+      expect(text).toBe('Running tool: ReadFile');
     });
   });
 
@@ -376,7 +608,7 @@ describe('SubAgentTracker', () => {
       );
 
       await vi.waitFor(() => {
-        expect(sendUpdateSpy).toHaveBeenCalledTimes(2);
+        expect(sendUpdateSpy).toHaveBeenCalledTimes(3);
       });
       await Promise.resolve();
     });
@@ -385,6 +617,7 @@ describe('SubAgentTracker', () => {
     // subagent's TodoWrite result must not promote into a session-level
     // plan update. The guard lives in ToolCallEmitter.emitResult, keyed on
     // the subagentMeta this tracker stamps onto every emit.
+
     it('does not promote a subagent TodoWrite as the session plan', async () => {
       tracker.setup(eventEmitter, abortController.signal);
 
@@ -504,6 +737,132 @@ describe('SubAgentTracker', () => {
           }),
         }),
       );
+    });
+
+    it('stamps machine-title provenance on the subagent permission frame', async () => {
+      const tool = {
+        displayName: 'WriteFile',
+        kind: Kind.Edit,
+        build: vi.fn().mockReturnValue({
+          getDescription: () => 'Writing to مجلد/ملف.ts',
+          toolLocations: () => [],
+        }),
+      } as unknown as AnyDeclarativeTool;
+      vi.mocked(mockContext.config.getToolRegistry().getTool).mockReturnValue(
+        tool,
+      );
+      tracker.setup(eventEmitter, abortController.signal);
+
+      const args = { file_path: 'مجلد/ملف.ts', content: 'x' };
+      eventEmitter.emit(
+        AgentEventType.TOOL_CALL,
+        createToolCallEvent({ name: 'write_file', callId: 'call-write', args }),
+      );
+      eventEmitter.emit(
+        AgentEventType.TOOL_WAITING_APPROVAL,
+        createApprovalEvent({
+          name: 'write_file',
+          callId: 'call-write',
+          args,
+          confirmationDetails: createEditConfirmation({
+            fileName: 'ملف.ts',
+            filePath: 'مجلد/ملف.ts',
+            newContent: 'x',
+          }),
+          respond: vi.fn().mockResolvedValue(undefined),
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(requestPermissionSpy).toHaveBeenCalled();
+      });
+      expect(requestPermissionSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolCall: expect.objectContaining({
+            toolCallId: 'call-write',
+            title: 'WriteFile: Writing to مجلد/ملف.ts',
+            _meta: expect.objectContaining({
+              toolName: 'write_file',
+              titleIsMachine: true,
+            }),
+          }),
+        }),
+      );
+    });
+
+    it('should emit progress update to parent on TOOL_WAITING_APPROVAL Event', async () => {
+      tracker.setup(eventEmitter, abortController.signal);
+
+      const respondSpy = vi.fn().mockResolvedValue(undefined);
+      const event = createApprovalEvent({
+        name: 'edit_file',
+        callId: 'call-edit',
+        description: 'Editing file',
+        confirmationDetails: createEditConfirmation({
+          fileName: '/test.ts',
+          originalContent: 'old',
+          newContent: 'new',
+        }),
+        respond: respondSpy,
+      });
+
+      eventEmitter.emit(AgentEventType.TOOL_WAITING_APPROVAL, event);
+
+      await vi.waitFor(() => {
+        expect(sendUpdateSpy).toHaveBeenCalled();
+      });
+
+      expect(sendUpdateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'parent-call-123',
+          status: 'in_progress',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: expect.stringContaining(
+                  'Waiting for permission: edit_file',
+                ),
+              },
+            },
+          ],
+          _meta: expect.objectContaining({
+            subagentType: 'test-subagent',
+            subagentProgress: true,
+            provenance: 'subagent',
+          }),
+        }),
+      );
+    });
+
+    it('should deduplicate progress updates for the same approval callId', async () => {
+      tracker.setup(eventEmitter, abortController.signal);
+      const respondSpy = vi.fn().mockResolvedValue(undefined);
+      const event = createApprovalEvent({
+        name: 'edit_file',
+        callId: 'call-eidt-dedup',
+        description: 'Editing file',
+        confirmationDetails: createEditConfirmation({
+          fileName: '/test.ts',
+          originalContent: 'old',
+          newContent: 'new',
+        }),
+        respond: respondSpy,
+      });
+
+      eventEmitter.emit(AgentEventType.TOOL_WAITING_APPROVAL, event);
+      eventEmitter.emit(AgentEventType.TOOL_WAITING_APPROVAL, event);
+
+      await vi.waitFor(() => {
+        expect(sendUpdateSpy).toHaveBeenCalled();
+      });
+
+      const progressCalls = sendUpdateSpy.mock.calls.filter(
+        (call) => call[0]?._meta?.subagentProgress === true,
+      );
+      expect(progressCalls).toHaveLength(1);
     });
 
     it('should respond to subagent with permission outcome', async () => {
@@ -878,6 +1237,119 @@ describe('SubAgentTracker', () => {
           },
         );
       });
+    });
+
+    it('uses form elicitation for nested ask_user_question when clientCapabilities.elicitation.form is set', async () => {
+      Object.assign(mockContext, {
+        clientCapabilities: { elicitation: { form: {} } },
+      });
+      const elicitationSpy = vi.fn().mockResolvedValue({
+        action: 'accept',
+        content: { q0: ['Red', 'Blue'] },
+      });
+      tracker = new SubAgentTracker(
+        mockContext,
+        mockClient,
+        'parent-tool-1',
+        'test-subagent',
+        undefined,
+        requestPermissionSpy,
+        undefined,
+        undefined,
+        elicitationSpy,
+      );
+      tracker.setup(eventEmitter, abortController.signal);
+
+      const respondSpy = vi.fn().mockResolvedValue(undefined);
+      const event = createApprovalEvent({
+        name: ToolNames.ASK_USER_QUESTION,
+        callId: 'call-nested-elicit',
+        confirmationDetails: {
+          type: 'ask_user_question',
+          title: 'Choose colors',
+          questions: [
+            {
+              question: 'Which colors?',
+              header: 'Colors',
+              options: [
+                { label: 'Red', description: 'Warm' },
+                { label: 'Blue', description: 'Cool' },
+              ],
+              multiSelect: true,
+            },
+          ],
+        } as unknown as AgentApprovalRequestEvent['confirmationDetails'],
+        respond: respondSpy,
+      });
+
+      eventEmitter.emit(AgentEventType.TOOL_WAITING_APPROVAL, event);
+
+      await vi.waitFor(() => {
+        expect(respondSpy).toHaveBeenCalledWith(
+          ToolConfirmationOutcome.ProceedOnce,
+          { answers: { '0': 'Red, Blue' } },
+        );
+      });
+      expect(elicitationSpy).toHaveBeenCalledOnce();
+      expect(requestPermissionSpy).not.toHaveBeenCalled();
+    });
+
+    it('falls back to requestPermission when nested form elicitation fails with a non-abort error', async () => {
+      Object.assign(mockContext, {
+        clientCapabilities: { elicitation: { form: {} } },
+      });
+      const elicitationSpy = vi
+        .fn()
+        .mockRejectedValue(new Error('elicitation unsupported'));
+      requestPermissionSpy.mockResolvedValue({
+        outcome: {
+          outcome: 'selected',
+          optionId: ToolConfirmationOutcome.ProceedOnce,
+        },
+        answers: { '0': 'Red' },
+      });
+      tracker = new SubAgentTracker(
+        mockContext,
+        mockClient,
+        'parent-tool-1',
+        'test-subagent',
+        undefined,
+        requestPermissionSpy,
+        undefined,
+        undefined,
+        elicitationSpy,
+      );
+      tracker.setup(eventEmitter, abortController.signal);
+
+      const respondSpy = vi.fn().mockResolvedValue(undefined);
+      const event = createApprovalEvent({
+        name: ToolNames.ASK_USER_QUESTION,
+        callId: 'call-nested-fallback',
+        confirmationDetails: {
+          type: 'ask_user_question',
+          title: 'Choose color',
+          questions: [
+            {
+              question: 'Which color?',
+              header: 'Color',
+              options: [{ label: 'Red', description: 'Warm' }],
+              multiSelect: false,
+            },
+          ],
+        } as unknown as AgentApprovalRequestEvent['confirmationDetails'],
+        respond: respondSpy,
+      });
+
+      eventEmitter.emit(AgentEventType.TOOL_WAITING_APPROVAL, event);
+
+      await vi.waitFor(() => {
+        expect(respondSpy).toHaveBeenCalledWith(
+          ToolConfirmationOutcome.ProceedOnce,
+          { answers: { '0': 'Red' } },
+        );
+      });
+      expect(elicitationSpy).toHaveBeenCalledOnce();
+      expect(requestPermissionSpy).toHaveBeenCalledOnce();
     });
 
     it('should use filePath over fileName for diff content path', async () => {

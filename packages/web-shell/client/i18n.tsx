@@ -1,21 +1,598 @@
+import { MANAGED_EXTENSION_MESSAGES_EN } from './components/managed/managed-extension-messages.js';
+import { MANAGED_LIFECYCLE_MESSAGES_EN } from './components/managed/managed-lifecycle-messages.js';
+import { plural } from './utils/plural.js';
+import { ACTIVITY_MESSAGES_EN } from './components/sidebar/activity-messages.js';
+import { MESSAGE_DELETION_MESSAGES_EN } from './components/message-deletion-messages.js';
+import { TURN_BOOKMARKS_MESSAGES_EN } from './components/turn-bookmarks-messages.js';
+import { TRAJECTORY_EXECUTION_MESSAGES_EN } from './trajectory/execution-messages.js';
+import { FILES_MESSAGES_EN } from './components/artifacts/files-messages.js';
+import { TOKEN_USAGE_MESSAGES_EN } from './components/artifacts/token-usage-messages.js';
+import { COMPOSER_COMPRESSION_STRIP_MESSAGES_EN } from './components/composer/composer-compression-strip-messages.js';
+import { CONTEXT_COMPRESSION_MODES_MESSAGES_EN } from './components/composer/context-compression-modes-messages.js';
+import { CHANNEL_EVENTS_MESSAGES_EN } from './components/channels/channel-events-messages.js';
+import { TRAJECTORY_FILTER_MESSAGES_EN } from './trajectory/filter-messages.js';
+import { TRAJECTORY_WINDOW_MESSAGES_EN } from './trajectory/window-messages.js';
+import { VOICE_MESSAGES_EN } from './voice/messages.js';
+import { LIVE_MESSAGES_EN } from './live/messages.js';
+import { MCP_APP_MESSAGES_EN } from './mcp-app/messages.js';
+import { COLLAB_MESSAGES_EN } from './components/workspace-agents/messages.js';
+import { SETTINGS_MESSAGES_EN } from './settings/messages.js';
+import { MANAGED_TASK_MESSAGES_EN } from './components/managed/managed-task-messages.js';
+import { BROWSER_NOTIFICATION_MESSAGES_EN } from './browser-notifications/messages.js';
+import { READ_ALOUD_MESSAGES_EN } from './read-aloud/messages.js';
+import { WORKSPACE_REGISTRATION_MESSAGES_EN } from './components/managed/managed-workspace-messages.js';
+import { ARTIFACT_LIBRARY_MESSAGES_EN } from './components/managed/managed-artifact-library-messages.js';
+import { WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_EN } from './components/artifacts/workspace-artifact-library-messages.js';
+import { CONTEXT_COMPRESSION_UX_MESSAGES_EN } from './components/context-compression-ux-messages.js';
+import { MANAGED_DELIVERABLES_MESSAGES_EN } from './components/managed/managed-deliverables-messages.js';
+import { ARCHIVED_SESSIONS_MESSAGES_EN } from './components/sidebar/archived-sessions-messages.js';
+import { PR_ATTENTION_MESSAGES_EN } from './components/sidebar/pr-attention-messages.js';
+import { SESSION_STACK_MESSAGES_EN } from './components/sidebar/session-stack-lifecycle-messages.js';
+import { BACKGROUND_STATUS_MESSAGES_EN } from './components/background-status-messages.js';
+import { REMOTE_ACCESS_APPROVAL_MESSAGES_EN } from './components/remote-access-approval-messages.js';
+import { WORKSPACE_PAGINATION_MESSAGES_EN } from './components/sidebar/workspace-pagination-messages.js';
+import { DAEMON_STATUS_CONTROLS_MESSAGES_EN } from './components/dialogs/daemon-status-controls-messages.js';
+import { DAEMON_STATUS_MESSAGES_EN } from './components/dialogs/daemon-status-messages.js';
+import { DAEMON_CLEANUP_MESSAGES_EN } from './components/dialogs/daemon-cleanup-messages.js';
+import { FONT_SCALE_MESSAGES_EN } from './typography/font-scale-messages.js';
+import { WORKSPACE_HOOKS_MESSAGES_EN } from './components/dialogs/workspace-hooks-messages.js';
+import { CARE_MODE_MESSAGES_EN } from './care-mode/care-mode-messages.js';
+import { SPREADSHEET_MESSAGES_EN } from './components/artifacts/spreadsheet-messages.js';
+import { MARKDOWN_TABLE_CONTROLS_MESSAGES_EN } from './components/messages/markdown-table-controls-messages.js';
+import { OVERVIEW_MESSAGES_EN } from './components/overview/overview-messages.js';
+import { TRANSCRIPT_TOO_LARGE_MESSAGES_EN } from './components/transcript-too-large-messages.js';
+import { DAEMON_OPS_MESSAGES_EN } from './components/dialogs/daemon-ops-messages.js';
+import { LOCAL_WORKSPACE_MANAGED_IMPORT_MESSAGES_EN } from './components/managed/local-workspace-managed-import-messages.js';
+import { WORKSPACE_PRS_S1_MESSAGES_EN } from './components/dialogs/workspace-prs-s1-messages.js';
+import { WORKSPACE_PRS_S2_MESSAGES_EN } from './components/dialogs/workspace-prs-s2-messages.js';
+import { WORKSPACE_PRS_S3_MESSAGES_EN } from './components/dialogs/workspace-prs-s3-messages.js';
+import { WORKSPACE_PRS_S4_MESSAGES_EN } from './components/dialogs/workspace-prs-s4-messages.js';
+import { PR_PANEL_MESSAGES_EN } from './components/pr-panel/pr-panel-messages.js';
+import { WATCH_FLEET_MESSAGES_EN } from './components/autofixPr/watch-fleet-messages.js';
+import { WATCH_FIX_CHECK_MESSAGES_EN } from './components/watch-fix-check-messages.js';
+import { MANAGED_LOCAL_OPS_MESSAGES_EN } from './components/managed/managed-local-ops-messages.js';
+import { MONITOR_MESSAGES_EN } from './components/monitor/monitor-messages.js';
+import { WORKTREE_LOCK_MESSAGES_EN } from './components/dialogs/worktree-lock-messages.js';
+import { LIVE_COMMAND_MESSAGES } from './components/messages/live-command-messages.js';
+import { TASK_OBSERVABILITY_MESSAGES_EN } from './components/tasks/task-observability-messages.js';
+import { EVENT_INBOX_MESSAGES_EN } from './components/event-inbox/event-inbox-messages.js';
+import { CHANNELS_HUB_MESSAGES_EN } from './components/channels/channels-hub-messages.js';
+import { WORKSPACE_REMOVAL_MESSAGES_EN } from './components/workspaces/workspace-removal-messages.js';
+import { MANAGED_MCP_MESSAGES_EN } from './components/managed/managed-mcp-messages.js';
+import { OAUTH_SESSION_MESSAGES_EN } from './components/oauth-session-messages.js';
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
+  useSyncExternalStore,
   type PropsWithChildren,
 } from 'react';
+import { Direction } from 'radix-ui';
+import { eagerCatalogs, lazyCatalogs } from './i18n-catalogs.js';
+import {
+  WEB_SHELL_LANGUAGES,
+  isRtlLanguage,
+  languageDirection,
+  type WebShellLanguage,
+} from './i18n-language.js';
 
-export const WEB_SHELL_LANGUAGES = ['en', 'zh-CN'] as const;
+export {
+  WEB_SHELL_LANGUAGES,
+  isRtlLanguage,
+  languageDirection,
+  type LanguageDirection,
+  type WebShellLanguage,
+} from './i18n-language.js';
 
-export type WebShellLanguage = (typeof WEB_SHELL_LANGUAGES)[number];
-
-type MessageValue =
+export type MessageValue =
   | string
   | ((vars?: Record<string, string | number>) => string);
 
-type Messages = Record<string, MessageValue>;
+export type Messages = Record<string, MessageValue>;
+
+function actionCount(noun: string, verb = '', unit = noun): MessageValue {
+  return (v) => {
+    const count = v?.count ?? 0;
+    const label = v?.compact ? noun : unit;
+    const suffix = count === 1 ? '' : label === 'search' ? 'es' : 's';
+    return `${v?.compact ? '' : verb}${count} ${label}${suffix}`;
+  };
+}
 
 const EN: Messages = {
+  "You've used up your weekly credits.{{reset}} You can wait or run /upgrade to get more credits.":
+    (v) =>
+      `You've used up your weekly credits.${v?.['reset'] ?? ''} You can wait or run /upgrade to get more credits.`,
+  "You've used up your weekly credits.{{reset}} Please try again after the reset.":
+    (v) =>
+      `You've used up your weekly credits.${v?.['reset'] ?? ''} Please try again after the reset.`,
+  "You've used up your credits.{{reset}} Please try again after the reset.": (
+    v,
+  ) =>
+    `You've used up your credits.${v?.['reset'] ?? ''} Please try again after the reset.`,
+  ' Your credits are expected to reset in {{time}}.': (v) =>
+    ` Your credits are expected to reset in ${v?.['time'] ?? ''}.`,
+  '{{days}} and {{hours}}': (v) =>
+    `${v?.['days'] ?? ''} and ${v?.['hours'] ?? ''}`,
+  '1 day': '1 day',
+  '{{count}} days': (v) => `${v?.['count'] ?? ''} days`,
+  '1 hour': '1 hour',
+  '{{count}} hours': (v) => `${v?.['count'] ?? ''} hours`,
+  'subscription.entryTitle': 'Qwen Account with Subscription',
+  'subscription.entryDescription':
+    'Unlock Qwen Code + Agent with Plus/Pro Plan at chat.qwen.ai',
+  'subscription.new': 'New',
+  'subscription.openPlansDescription':
+    'Opens the Qwen Code plans page in your browser',
+  'subscription.switchProviderDescription': 'Choose another model provider',
+  'subscription.upgradeDescription': 'Open Qwen subscription plans',
+  'subscription.commandUnavailable':
+    'Sign in to Qwen and select a Qwen subscription model to use this command.',
+  'subscription.upgradeFailed':
+    'Could not open Qwen subscription plans. Please try again.',
+  'subscription.signOutDescription':
+    'Disconnect this device from your Qwen account',
+  'subscription.title': 'Qwen Subscription',
+  'subscription.waiting':
+    'Opening chat.qwen.ai in your browser… Sign in there to connect Qwen Code.',
+  'subscription.browserFallback': "If the browser didn't open, visit:",
+  'subscription.pending': 'Waiting for sign-in…',
+  'subscription.checking': 'Checking your subscription…',
+  'subscription.waitingForPurchase':
+    'Waiting for your subscription to become active…',
+  'subscription.included': 'Qwen Code is included with Qwen Plus and Pro',
+  'subscription.openAuthorization': 'Open authorization page',
+  'subscription.openPlans': 'View Plans',
+  'subscription.checkAgain': 'Retry Connection',
+  'subscription.switchProvider': 'Switch Provider',
+  'subscription.useAnotherAccount': 'Use another account',
+  'subscription.successTitle': 'Signed in successfully',
+  'subscription.successDescription': 'You can now use Qwen Code.',
+  'subscription.accountLabel': 'Account',
+  'subscription.planLabel': 'Plan',
+  'subscription.modelLabel': 'Model',
+  'subscription.startUsing': 'Start Using',
+  'subscription.signOut': 'Sign out',
+  'subscription.signedOut': 'Signed out of Qwen. Use /auth to sign in again.',
+  'subscription.signedOutLocally':
+    'You are signed out locally, but the remote session could not be revoked.',
+  'subscription.signOutFailed': 'Could not sign out of Qwen. Please try again.',
+  'subscription.logoutNotRequired':
+    'This connection does not require /logout. Use /auth to switch model providers.',
+  'subscription.unavailable':
+    'Qwen subscription is not available in this build.',
+  'subscription.cancel': 'Cancel',
+  'subscription.connecting': 'Loading models from provider…',
+  'subscription.refreshFailed':
+    'Could not refresh your Qwen session. Please try again.',
+  'subscription.credentialsFailed':
+    'Could not read or save Qwen credentials. Check local file permissions and disk space.',
+  'subscription.rateLimited': 'Too many requests. Please try again later.',
+  'subscription.networkFailed': 'The network request failed or timed out.',
+  'subscription.modelsUnavailable':
+    'Could not load models. Your account is still signed in. Please try again.',
+  'subscription.connected': (v) =>
+    `✓ Signed in successfully · ${v?.email ?? ''}  \n✓ Current plan: Qwen ${v?.plan ?? ''}. Qwen Code is ready.${v?.model ? `  \nModel: ${v.model}. Run /upgrade to upgrade your plan, /usage to view usage, or /model to switch models.` : ''}${v?.url ? `  \nIf the browser didn't open, visit:  \n${v.url}` : ''}  \nCommon commands: /usage   /upgrade   /model   /status   /logout`,
+  'subscription.signedIn': (v) => `Signed in successfully · ${v?.email ?? ''}`,
+  'subscription.modelSummary': (v) =>
+    `Model: ${v?.model ?? ''}. Run /upgrade to upgrade your plan, /usage to view usage, or /model to switch models.`,
+  'subscription.commonCommands':
+    'Common commands: /usage   /upgrade   /model   /status   /logout',
+  'subscription.loginRequired':
+    'Your login credentials are no longer valid. Run /auth to sign in again.',
+  'subscription.signedInWithPlan': (v) =>
+    `Signed in as ${v?.email ?? ''} (Qwen ${v?.plan ?? ''})`,
+  'subscription.ready': (v) =>
+    `Current plan: Qwen ${v?.plan ?? ''}. Qwen Code is ready.`,
+  'subscription.purchase-required': (v) =>
+    `You're signed in with a ${v?.plan ?? ''} account, which doesn't include Qwen Code. Choose Plus or Pro in your browser; Qwen Code continues automatically after you subscribe.`,
+  'remoteAccess.title': 'Allow remote connections',
+  'remoteAccess.description':
+    'Enable access to this server without restarting it. Local sessions and tasks keep running.',
+  'remoteAccess.server': 'Current server',
+  'remoteAccess.loading': 'Reading remote access status…',
+  'remoteAccess.on': 'Remote access is enabled.',
+  'remoteAccess.off':
+    'Remote access is off. Enable it here when needed; it defaults to off after a server restart.',
+  'remoteAccess.external':
+    'The primary listener is externally configured. This switch cannot close access opened by startup or proxy configuration.',
+  'remoteAccess.localOnly':
+    'Open this server’s settings through its authorized local connection to manage remote access.',
+  'remoteAccess.unavailable':
+    'This daemon does not support remote access settings.',
+  'remoteAccess.network': 'Network interface',
+  'remoteAccess.noNetwork':
+    'No external IPv4 interface is available on this server.',
+  'remoteAccess.address': 'Connection address',
+  'remoteAccess.reveal': 'Show token',
+  'remoteAccess.hide': 'Hide token',
+  'remoteAccess.copyToken': 'Copy token',
+  'remoteAccess.reset': 'Reset token',
+  'remoteAccess.resetHint':
+    'Turning access off or resetting the token disconnects remote clients. Running server tasks continue.',
+  'remoteAccess.http':
+    'HTTP is unencrypted. Use this address on a trusted network; HTTPS pages require an HTTPS endpoint.',
+  'remoteAccess.encrypted':
+    'This endpoint uses HTTPS. The client must trust its certificate.',
+  'remoteAccess.certificateSubject': 'Subject',
+  'remoteAccess.certificateIssuer': 'Issuer',
+  'remoteAccess.certificateFingerprint': 'SHA-256 fingerprint',
+  'remoteAccess.certificateValidTo': 'Valid until',
+  'remoteAccess.certificateTrust':
+    'For a private CA certificate, trust its issuing root CA on the browser machine (for example mkcert’s rootCA.pem), accept the certificate once when opening this address, or front the daemon with a trusted HTTPS proxy.',
+  'remoteAccess.advanced': 'Advanced connection settings',
+  'remoteAccess.port': 'Port (blank uses the current server port)',
+  'remoteAccess.origins': 'Additional page origins (one per line)',
+  'remoteAccess.originsHint':
+    'HTTP pages on localhost and 127.0.0.1 at any port are already allowed. Applying origins reconnects remote clients.',
+  'remoteAccess.apply': 'Apply origins',
+  'remoteAccess.copied': 'Copied.',
+  'remoteAccess.copyFailed':
+    'Could not copy. Reveal and select the value to copy it manually.',
+  'remoteAccess.rejectedOrigins': 'Blocked page origins',
+  'remoteAccess.rejectedOriginsHint':
+    'Allowing an origin applies the new origin allowlist and disconnects existing remote connections.',
+  'remoteAccess.rejectedOriginCount': (v) =>
+    `Blocked attempts: ${v?.count ?? 0}`,
+  'remoteAccess.allowOrigin': 'Allow',
+
+  'capacityChoice.persistenceUnconfirmed':
+    'Saving the last interrupted turn could not be confirmed.',
+  'capacityChoice.title': 'Choose a workspace to stop',
+  'capacityChoice.description':
+    'No ACP capacity is available. Choose a workspace whose sessions you want to stop, or cancel and keep working.',
+  'capacityChoice.warning':
+    'Stopping interrupts all listed sessions and their tools. Files, workspace registration and saved history remain. Unsaved work may be lost. Closing this dialog after confirmation does not undo the stop.',
+  'capacityChoice.outdated':
+    'The draft, session or daemon has changed. Cancel and try the original operation again.',
+  'capacityChoice.inProgress':
+    'The selected stop is still being resolved. Refresh its status before continuing.',
+  'capacityChoice.failedUnreleased':
+    'The stop failed. This workspace remains unavailable until its old processes are confirmed stopped. Capacity is still reserved. Refresh to check cleanup.',
+  'capacityChoice.failedUnknownCleanup':
+    'The stop failed. Cleanup could not be confirmed. Refresh its status before continuing.',
+  'capacityChoice.workspaces': 'Workspace to stop',
+  'capacityChoice.requester':
+    'This workspace owns the operation you are trying to continue.',
+  'capacityChoice.running': 'Running',
+  'capacityChoice.waiting': 'Waiting for your response',
+  'capacityChoice.background': 'Background work running',
+  'capacityChoice.backgroundUnknown': 'Background work status unknown',
+  'capacityChoice.none':
+    'No workspace can currently be stopped here. Review the reasons above, stop the independent work, or cancel.',
+  'capacityChoice.refresh': 'Refresh status',
+  'capacityChoice.continue': 'Continue original operation',
+  'capacityChoice.confirm': 'Stop these sessions and continue',
+  'capacityChoice.stopped':
+    'This workspace was stopped to free ACP capacity. Resume this conversation when needed.',
+  'capacityChoice.resume': 'Resume conversation',
+  'capacityChoice.blocked.stopping': 'Stopping',
+  'capacityChoice.blocked.not_live': 'No live ACP',
+  'capacityChoice.blocked.release_unavailable':
+    'Owned process release cannot be observed',
+  'capacityChoice.blocked.session_start_pending':
+    'Session startup or restore in progress',
+  'capacityChoice.blocked.workspace_control_pending':
+    'Workspace management or MCP work in progress',
+  'capacityChoice.blocked.session_closing':
+    'Session close or reset in progress',
+  'capacityChoice.blocked.runtime_unavailable':
+    'Workspace unavailable or untrusted',
+  'capacityChoice.blocked.special_runtime': 'Special-purpose workspace',
+  'capacityChoice.blocked.unsupported': 'Runtime stop is not supported',
+  'capacityChoice.blocked.activity_unknown': 'Activity could not be observed',
+  'capacityChoice.blocked.pendingSessionStarts': 'Session startup pending',
+  'capacityChoice.blocked.acpConnections': 'An ACP client is connected',
+  'capacityChoice.blocked.memoryTasks': 'Memory task running',
+  'capacityChoice.blocked.channelWorkers': 'Channel worker running',
+  'capacityChoice.blocked.voiceSessions': 'Voice session active',
+  'capacityChoice.blocked.management_pending': 'Workspace management pending',
+  'capacityChoice.blocked.scheduler_pending':
+    'Scheduled session restore in progress',
+  'capacityChoice.blocked.enabled_scheduled_tasks':
+    'Disable enabled scheduled tasks first',
+  'capacityChoice.blocked.scheduled_tasks_unknown':
+    'Scheduled tasks could not be read',
+  'capacityChoice.capacity': (v) => `ACP capacity: ${v?.used} / ${v?.limit}`,
+  'capacityChoice.sessions': (v) => `${v?.count} loaded session(s)`,
+  'capacityChoice.queued': (v) => `${v?.count} queued`,
+  'capacityChoice.outcome': (v) =>
+    `${v?.closed} session(s) closed; ${v?.remaining} remaining.`,
+  'footnotes.note': (v) => `Footnote ${v?.number ?? ''}`,
+  'footnotes.references': (v) => `View ${v?.count ?? ''} references`,
+  'footnotes.preview': 'Reference preview',
+  'footnotes.previous': 'Previous reference',
+  'footnotes.next': 'Next reference',
+  'footnotes.citations': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'citation' : 'citations'}`,
+  'daemon.connection.paused':
+    'Cannot reach the service. Automatic refresh is paused while reconnecting.',
+  'daemon.connection.authRequired':
+    'Service authentication failed. Check your credentials; automatic refresh is paused.',
+  'daemon.connection.unavailable': 'Cannot reach the service.',
+  'localControl.connectionRetry':
+    'Connection interrupted. Retry to refresh the QR code.',
+  'daemon.connection.retry': 'Retry connection',
+  'hooksApproval.title': 'This project wants to run hooks',
+  'hooksApproval.description':
+    'Hooks in this project\u2019s .qwen/settings.json run commands on your machine. They stay disabled until you approve this exact configuration. Any change to the hooks or the project .env asks again.',
+  'hooksApproval.scopeNote':
+    'Approving records a decision for this project only. If folder trust is enabled and this folder is not trusted, the hooks stay disabled until the folder is trusted.',
+  'hooksApproval.approve': 'Approve hooks',
+  'hooksApproval.reject': 'Keep disabled',
+  'hooksApproval.failed':
+    'The decision could not be saved. Nothing changed; please try again.',
+  'daemon.capacity.exhausted':
+    'The service has reached its concurrent capacity limit and cannot start this session. Try again later or cancel this operation.',
+  'managed.title': 'Managed Agents',
+  'managed.executionMode': 'Execution mode',
+  'workspace.executionDaemon': 'Local (daemon)',
+  'workspace.executionManaged': 'Managed (Managed Agent)',
+  'workspace.executionHint':
+    'New tasks in this workspace use the selected service.',
+  'managed.localMode': 'Local',
+  'managed.managedMode': 'Managed',
+  'managed.sessions': 'Managed sessions',
+  'managed.conversation': 'Managed conversation',
+  'managed.new': 'New managed task',
+  'managed.refresh': 'Refresh',
+  'managed.empty': 'No managed tasks yet.',
+  'managed.loading': 'Loading…',
+  'managed.toolDetails.inputTooLarge': 'Arguments are too large to show.',
+  'managed.toolDetails.mediaOmitted':
+    'Images and files in the result are not shown.',
+  'managed.listLoadFailed': 'Managed sessions could not be loaded.',
+  'managed.listRetry': 'Retry loading sessions',
+  'managed.errorDetails': (v) =>
+    `HTTP ${v?.status ?? ''} · ${v?.code ?? ''}${v?.requestId ? ` · Request ID: ${v.requestId}` : ''}`,
+  'managed.todo.loadedWindow': 'From the loaded session transcript.',
+  'managed.more': 'Load more',
+  'managed.titleSearch': 'Search session titles',
+  'managed.titleSearchPlaceholder': 'Filter by title…',
+  'managed.prompt': 'Message the managed agent',
+  'managed.queue.title': 'Queued messages',
+  'managed.queue.paused': 'Paused',
+  'managed.queue.resume': 'Continue sending',
+  'managed.queue.edit': 'Edit',
+  'managed.queue.withdraw': 'Withdraw',
+  'managed.queue.discard': 'Discard from queue',
+  'managed.queue.unknownDelivery':
+    'Delivery is unconfirmed. Discarding stops this message from blocking the queue; it does not undo any input already received. Continue sending explicitly afterward.',
+  'managed.queue.save': 'Save',
+  'managed.queue.cancelEdit': 'Cancel edit',
+  'managed.queue.waiting': 'Waiting to insert',
+  'managed.queue.claimed': 'Preparing delivery',
+  'managed.queue.blocked': 'Delivery needs recovery',
+  'managed.queue.imagesIdleOnly':
+    'Wait for the current Turn to finish before sending images.',
+  'managed.acp.attachments.imageUnsupported':
+    'Image attachments are not supported by this session.',
+  'managed.acp.attachments.fileUnsupported':
+    'File attachments are not supported by this session.',
+  'managed.acp.attachments.fileNotUtf8': (v) =>
+    `File attachment "${v?.name ?? ''}" cannot be sent as UTF-8 text.`,
+  'managed.queue.placeholder': 'Add guidance to the running Turn',
+  'managed.runtime': 'Environment',
+  'managed.unavailable': 'Managed Agents is unavailable on this daemon.',
+  'managed.send': 'Send',
+  'managed.sending': 'Submitting…',
+  'managed.elapsed': (v) => `${v?.seconds ?? 0}s elapsed`,
+  'managed.runningHint':
+    'This turn is running. Sending another message is paused.',
+  'managed.retry': 'Retry the same request',
+  'managed.cancel': 'Cancel turn',
+  'managed.uncertain':
+    'The previous message was not confirmed as submitted. Retrying reuses the same request and will not run twice.',
+  'managed.pendingElsewhere':
+    'Another conversation has an unconfirmed request. Return to it before sending a new message.',
+  'managed.openPendingOwner': 'Open the original conversation',
+  'managed.discard': 'Discard this request',
+  'managed.pendingRestoreFailed':
+    'The pending request cannot be restored and may already have been submitted. Check the session before discarding this pending record.',
+  'managed.pendingDiscardFailed':
+    'Could not discard this request. Browser storage is unavailable. Retry or reload the page.',
+  'managed.discarded': 'Request discarded. The draft is back in the composer.',
+  'managed.newRequired': 'Start a new task to send another message.',
+  'managed.truncated': '[Details truncated]',
+  'managed.actions.title': 'Pending requests',
+  'managed.actions.root': 'This session',
+  'managed.actions.child': (v) => `Child session · ${v?.session}`,
+  'managed.actions.childSource': 'Child session request',
+  'managed.actions.question': 'Question',
+  'managed.actions.permission': 'Permission',
+  'managed.actions.expired': 'Expired',
+  'managed.actions.expires': (v) => `Expires ${v?.time}`,
+  'managed.question.other': 'Other answer',
+  'managed.question.expired':
+    'This question has expired. Refresh to check the session.',
+  'managed.question.tooLarge':
+    'Keep each text answer within 8192 characters and all answers within 32 KiB.',
+  'managed.question.failed':
+    'The answer could not be confirmed. Retry the same answers or refresh to check their status.',
+  'managed.question.forbidden':
+    "Only the Session's owner or a Workspace operator can answer these questions.",
+  'managed.approval.failed':
+    'The approval answer could not be confirmed. Retry the same option or refresh to check its status.',
+  'managed.approval.loadFailed': 'Pending requests could not be loaded.',
+  'managed.approval.refreshFailed': 'Pending requests could not be refreshed.',
+  'managed.approval.retry': 'Retry loading requests',
+  'managed.approval.forbidden':
+    "Only the Session's owner or a Workspace operator can answer this approval.",
+  'managed.approval.argumentsUnavailable':
+    'Tool arguments are unavailable for this approval.',
+  'managed.approval.previewComplete': (v) =>
+    `Input preview: ${v?.bytes ?? 0} bytes.`,
+  'managed.approval.previewTruncated': (v) =>
+    `Input preview truncated. Full input: ${v?.bytes ?? 0} bytes.`,
+  'managed.result.range': (v) => `Bytes ${v?.start}–${v?.end} of ${v?.total}`,
+  'managed.result.outputs': 'Outputs',
+  'managed.result.view': 'View output',
+  'managed.result.empty': 'No published output yet.',
+  'managed.result.description':
+    'Read saved output without running the command again.',
+  'managed.result.preview': 'Approved preview',
+  'managed.result.previewTruncated':
+    'Preview clipped; this does not mean the captured output is incomplete.',
+  'managed.result.execution.success': 'Command succeeded',
+  'managed.result.execution.error': 'Command failed',
+  'managed.result.execution.cancelled': 'Command cancelled',
+  'managed.result.execution.not_started': 'Command not executed',
+  'managed.result.capture.complete': 'Capture complete',
+  'managed.result.capture.partial': 'Capture incomplete',
+  'managed.result.capture.unavailable': 'Capture unavailable',
+  'managed.result.capture.none': 'No capture',
+  'managed.result.delivery.pending': 'Saving output',
+  'managed.result.delivery.committed': 'Output saved',
+  'managed.result.delivery.blocked': 'Output delivery blocked',
+  'managed.result.forbidden':
+    'Original output is not available to your account.',
+  'managed.result.unavailable': 'Saved bytes are currently unavailable.',
+  'managed.result.downloadUnsupported':
+    'This browser needs a host integration to save a streaming download.',
+  'managed.result.previous': 'Previous page',
+  'managed.result.next': 'Next page',
+  'managed.result.expired': 'This output revision has expired.',
+  'managed.result.changed':
+    'This output revision changed. Refresh to choose the current revision.',
+  'managed.result.reading': 'Reading output…',
+  'managed.result.emptyStream': 'Empty output (0 bytes)',
+  'managed.result.close': 'Close output',
+  'managed.result.refresh': 'Refresh output',
+  'managed.phase.created': 'Created',
+  'managed.creationSkillsFromSettings':
+    'Enabled Skills on the Skills page are added to new Managed sessions. Existing sessions keep their original Skills.',
+  'managed.creationSkillsSourceChanged':
+    'The Skills source changed. Retry with the selected source.',
+  'managed.creationSkillsUnavailable':
+    'Enabled Skills could not be loaded for this Managed session.',
+  'managed.workspaceCreateTitle': 'Create a Workspace session',
+  'managed.workspaceLabel': 'Workspace',
+  'managed.modelPreset': 'Model / Agent preset',
+  'managed.modelDefault': 'Server default model',
+  'managed.modelPinned':
+    'Choose the initial model and Agent preset. Supported conversations can change model while idle.',
+  'managed.workspaceChoose': 'Choose a Workspace',
+  'managed.workspaceDirectory': 'Relative directory',
+  'managed.workspaceWorkingDirectory': 'Working directory',
+  'managed.workspaceWorkingDirectoryDescription':
+    'Choose where this session starts within the Workspace. Use . for the Workspace root.',
+  'managed.cwd.path': 'Directory relative to Workspace root',
+  'managed.workspaceCreate': 'Create session',
+  'managed.workspaceBound': 'Bound Workspace',
+  'managed.workspaceExecutionUnavailable':
+    'Workspace is bound. You cannot send messages in this Session.',
+  'managed.workspaceSharedFiles':
+    'Sessions in the same Workspace share files. Directory availability is checked before execution.',
+  'managed.workspaceEmpty': 'No readable Workspaces are available.',
+  'managed.newWorkspaceTitle': 'New workspace',
+  'managed.modelFixed':
+    'The model is fixed for this task. Start a new task to choose another model.',
+  'managed.approvalChange.loading': 'Loading approval policies…',
+  'managed.approvalChange.optionsError': 'Could not load approval policies.',
+  'managed.approvalChange.reload': 'Reload policies',
+  'managed.approvalChange.nextTurn':
+    'Approval policy changes apply to the next turn.',
+  'managed.approvalChange.live':
+    'Approval policy changes apply to subsequent tool calls in this turn.',
+  'managed.approvalChange.changing': 'Changing approval policy…',
+  'managed.approvalChange.unconfirmed':
+    'Approval change is not confirmed. Continue confirming the original request.',
+  'managed.approvalChange.confirm': 'Continue confirming',
+  'managed.approvalChange.busy':
+    'Finish the current turn or recovery before changing approval policy.',
+  'managed.approvalChange.storage':
+    'Browser session storage is unavailable. The approval change was not sent.',
+  'managed.approvalChange.conflict':
+    'Approval policy changed elsewhere. Review the current selection.',
+  'managed.approvalChange.failed':
+    'Approval change was refused. Review the available policies.',
+  'managed.permissionRules.title': 'Permission rules',
+  'managed.permissionRules.description':
+    'Rules belong to this conversation. Edit while idle. Deny takes priority, and explicit Ask always requires your approval, including in YOLO.',
+  'managed.permissionRules.syntax':
+    'One rule per line: Read, Bash(git status*), WebFetch(domain:example.com), or mcp__server__tool. Path rules are not supported. Up to 32 per list and 64 in total.',
+  'managed.permissionRules.allow': 'Allow',
+  'managed.permissionRules.ask': 'Ask every time',
+  'managed.permissionRules.deny': 'Deny',
+  'managed.permissionRules.invalid':
+    'Check the rule syntax, duplicates and limits: 512 UTF-8 bytes per rule, 8 KiB in total.',
+  'managed.permissionRules.clear': 'Clear rules',
+  'managed.permissionRules.save': 'Save rules',
+  'managed.model.loading': 'Loading available models…',
+  'managed.model.optionsError': 'Could not load available models.',
+  'managed.model.reload': 'Reload models',
+  'managed.model.nextTurn':
+    'Your next message uses the selected model. An already running task keeps its model; conversation history is kept.',
+  'managed.model.changing': 'Changing model…',
+  'managed.model.busy':
+    'Model changes are temporarily unavailable for this session. Try again shortly.',
+  'managed.model.conflict':
+    'The model has changed. Review the current selection and try again.',
+  'managed.model.failed':
+    'Could not change the model. Check the current selection and try again.',
+  'managed.approvalOptionsLoading': 'Loading approval modes…',
+  'managed.approvalOptionsLoadFailed': 'Could not load approval modes.',
+  'managed.approvalOptionsInvalid':
+    'The service returned unsupported approval modes.',
+  'managed.approvalFixed':
+    'This session does not support changing its approval policy.',
+  'managed.newWorkspaceDescription':
+    'Choose an existing project directory, or name a new empty workspace.',
+  'managed.workspaceDirectoryRoot': 'Authorized directories',
+  'managed.localDirectoryHint':
+    'Choose an existing project on this computer. Workspace setup is automatic.',
+  'managed.workspaceDirectoryHint':
+    'Choose an existing project on the execution host within this authorized root.',
+  'managed.workspaceChooseDirectory': 'Choose existing directory',
+  'managed.workspaceDirectoryScope':
+    'Choose a directory inside the selected root.',
+  'managed.newWorkspaceName': 'Workspace name',
+  'managed.newWorkspaceNameInvalid':
+    'Use a name of 1–128 characters without control characters.',
+  'managed.newWorkspaceCreate': 'Create workspace',
+  'managed.newWorkspaceCreating': 'Creating workspace…',
+  'managed.newWorkspaceUncertain':
+    'The creation is not yet confirmed. Retry to check the same workspace, or abandon local confirmation to start again. Abandoning does not delete a workspace that may already exist.',
+  'managed.newWorkspaceResume': 'Resume workspace creation',
+  'managed.newWorkspaceClose': 'Close',
+  'managed.workspaceUnsupported':
+    'This service does not support Workspace binding.',
+  'managed.workspacePermission':
+    'You do not have permission to discover Workspaces.',
+  'managed.workspaceLoadFailed': 'Could not load Workspaces.',
+  'managed.workspaceStorageUnavailable':
+    'Browser session storage is unavailable. Creation cannot start safely.',
+  'managed.workspaceUncertain':
+    'Creation is unconfirmed. Retry the saved request or read the saved session.',
+  'managed.workspaceRetryRead': 'Retry reading session',
+  'managed.workspaceSessionId': 'Session ID',
+  'managed.workspaceProtocolError': (v) =>
+    `Session ${v?.sessionId ?? ''} was created, but its Workspace binding could not be confirmed.`,
+  'managed.workspaceAbandon': 'Abandon local confirmation',
+  'managed.workspaceAbandonWarning':
+    'The original empty session may still exist. Abandoning this record does not delete it.',
+  'managed.workspaceAbandonInputWarning':
+    'A session with this input may already exist or be running. Abandoning this record does not cancel it. Sending it again starts a new request and may repeat its effects.',
+  'managed.workspaceSwitchTitle': 'Switch Workspace?',
+  'managed.workspaceSwitchDescription':
+    'Switching resets the relative directory to the Workspace root.',
+  'managed.workspaceKeep': 'Keep selection',
+  'managed.workspaceSwitch': 'Switch',
+  'managed.phase.admitted': 'Accepted',
+  'managed.phase.runtime_starting': 'Preparing environment',
+  'managed.phase.agent_running': 'Thinking / responding',
+  'managed.phase.waiting_runtime': 'Waiting for environment',
+  'managed.phase.tool_running': 'Executing tool',
+  'managed.phase.cancelling': 'Cancelling',
+  'managed.phase.completed': 'Completed',
+  'managed.phase.failed': 'Failed',
+  'managed.phase.cancelled': 'Cancelled',
+  'managed.runtime.unknown': 'Unknown',
+  'managed.runtime.starting': 'Preparing',
+  'managed.runtime.ready': 'Ready',
+  'managed.runtime.failed': 'Preparation failed',
+
   'git.currentBranch': (v) => `Current Git branch: ${v?.branch ?? ''}`,
   'git.detached': 'Detached HEAD',
   'git.clean': 'Working tree clean',
@@ -42,7 +619,15 @@ const EN: Messages = {
   'branchPicker.action.newBranch': 'New Branch…',
   'branchPicker.action.checkoutRef': 'Checkout Tag or Revision…',
   'branchPicker.action.viewChanges': 'View Changes',
+  'branchPicker.action.worktrees': 'Worktrees…',
+  'branchPicker.action.createBranchHere': 'Create branch here',
+  'branchPicker.action.handoffToLocal': 'Hand off to local',
+  'branchPicker.action.moveToWorktree': 'Move to worktree',
+  'branchPicker.moveToWorktreeHint':
+    'Your local checkout keeps its uncommitted changes; handing back later requires a clean local checkout.',
+  'branchPicker.action.history': 'History',
   'branchPicker.newBranchPlaceholder': 'Branch name',
+  'branchPicker.createBranchPlaceholder': 'New branch name',
   'branchPicker.invalidBranchName':
     'Invalid branch name — avoid spaces, ~, ^, :, ? * and leading -',
   'branchPicker.checkoutRefPlaceholder': 'Tag name or commit SHA',
@@ -54,6 +639,66 @@ const EN: Messages = {
   'branchPicker.createdBranch': (v) => `Created branch ${v?.branch ?? ''}`,
   'branchPicker.pushSuccess': 'Pushed successfully',
   'branchPicker.pullSuccess': 'Updated successfully',
+  'branchPicker.pullBlocked': 'Update blocked by uncommitted changes',
+  'branchPicker.pullStash': 'Stash Changes and Update',
+  'branchPicker.pullDiscard': 'Discard Changes and Update…',
+  'branchPicker.pullDiscardConfirm':
+    'Discard ALL uncommitted changes (including untracked files)? This cannot be undone.',
+  'branchPicker.pullDiscardGo': 'Discard and Update',
+  'branchPicker.pullStashConflict': (v) =>
+    `Updated, but restoring your stashed changes failed. They are kept in stash entry ${String(v?.sha ?? '').slice(0, 12) || '(see git stash list)'} — resolve any conflict markers, then restore it manually.`,
+  'branchPicker.checkoutBlocked': 'Switch blocked by uncommitted changes',
+  'branchPicker.checkoutStash': 'Stash Changes and Switch',
+  'branchPicker.checkoutDiscard': 'Discard Changes and Switch…',
+  'branchPicker.checkoutDiscardGo': 'Discard and Switch',
+  'branchPicker.checkoutStashKept': (v) =>
+    `Switched to ${v?.branch ?? ''}. Your local changes are kept in stash entry ${String(v?.sha ?? '').slice(0, 12) || '(see git stash list)'} — restore them with git stash apply when wanted.`,
+  'branchPicker.cancel': 'Cancel',
+  'branchPicker.hint.upToDate': 'Up to date',
+  'branchPicker.hint.noUpstream': 'No upstream',
+  'branchPicker.hint.upstreamGone': 'Upstream gone',
+  'branchPicker.hint.behindDirty': (v) =>
+    `↓${v?.count ?? 0} · uncommitted changes`,
+  'branchPicker.hint.setsUpstream': 'Sets upstream on push',
+  'branchPicker.hint.createsPushBranch': (v) => `Creates ${v?.target ?? ''}`,
+  'branchPicker.hint.aheadBehind': (v) =>
+    `↑${v?.ahead ?? 0} ↓${v?.behind ?? 0} · diverged`,
+  'branchPicker.hint.nothingToPush': 'Nothing to push',
+  'branchPicker.hint.noChanges': 'No changes',
+  'branchPicker.hint.changes': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'change' : 'changes'}`,
+  'branchPicker.hint.changesUntracked': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'change' : 'changes'} (${v?.untracked ?? 0} untracked)`,
+  'branchPicker.action.manageRemotes': 'Manage Remotes…',
+  'branchPicker.remotes.title': 'Remotes',
+  'branchPicker.remotes.back': 'Back to branches',
+  'branchPicker.remotes.loading': 'Loading remotes…',
+  'branchPicker.remotes.empty': 'No remotes configured',
+  'branchPicker.remotes.noMatches': 'No remotes match the search',
+  'branchPicker.remotes.namePlaceholder': 'Remote name',
+  'branchPicker.remotes.urlPlaceholder': 'Remote URL',
+  'branchPicker.remotes.add': 'Add',
+  'branchPicker.remotes.remove': (v) => `Remove ${v?.['name'] ?? ''}`,
+  'branchPicker.remotes.removeConfirm': 'Confirm',
+  'branchPicker.remotes.removeConfirmFor': (v) =>
+    `Confirm removing ${v?.['name'] ?? ''}${v?.extras ? ` (${v.extras})` : ''}`,
+  'branchPicker.remotes.invisibleName': '(invisible name)',
+  'branchPicker.remotes.hiddenChars': '(hidden characters)',
+  'branchPicker.remotes.lookalikeName': '(lookalike name)',
+  'branchPicker.remotes.searchPlaceholder': 'Search remotes',
+  'branchPicker.remotes.urlTooltipFetch': (v) => `fetch: ${v?.url ?? ''}`,
+  'branchPicker.remotes.urlTooltipPush': (v) => `push: ${v?.url ?? ''}`,
+  'branchPicker.remotes.promisor': 'partial clone',
+  'branchPicker.remotes.partialClone': (v) => `partial clone (${v?.filter})`,
+  'branchPicker.remotes.customRefspec': 'custom refspec',
+  'branchPicker.remotes.extraUrls': (v) =>
+    `+${v?.count ?? 0} ${v?.count === 1 ? 'URL' : 'URLs'}`,
+  'branchPicker.remotes.otherSettings': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'other setting' : 'other settings'}`,
+  'branchPicker.remotes.added': (v) => `Added remote ${v?.['name'] ?? ''}`,
+  'branchPicker.remotes.removed': (v) => `Removed remote ${v?.['name'] ?? ''}`,
+  'branchPicker.remotes.invalidInput':
+    'Enter a remote name and URL (no leading -)',
   'gitCommit.title': 'Commit',
   'gitCommit.messagePlaceholder': 'Commit message (⌘/Ctrl+Enter to commit)',
   'gitCommit.generating': 'Generating commit message…',
@@ -111,9 +756,18 @@ const EN: Messages = {
   'gitMode.branchHint': 'Switches the working directory to a new branch',
   'gitMode.branchInvalidName': 'Invalid branch name',
   'gitMode.worktree': 'Worktree',
-  'gitMode.worktreeDesc': 'Isolated copy · can run in parallel',
+  'gitMode.worktreeDesc':
+    'Creates an isolated copy when you send your first message',
   'gitMode.confirmBranch': 'Create branch',
-  'gitMode.confirmWorktree': 'Create worktree',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : {
+        'gitMode.worktreeBaseRefLabel': 'Base ref',
+        'gitMode.worktreeBaseRefPlaceholder': 'origin/main',
+        'gitMode.worktreeHint':
+          'Optional — empty base uses current HEAD; empty branch stays detached',
+        'gitMode.confirmWorktree': 'Create worktree',
+      }),
   'gitMode.resetToCurrent': 'Reset to current branch',
   'gitLog.title': 'History',
   'gitLog.subtitle': (v) => `${v?.count ?? 0} commits`,
@@ -128,6 +782,72 @@ const EN: Messages = {
   'gitLog.detailError': 'Failed to load commit details',
   'gitLog.hidden': (v) => `${v?.count ?? 0} more file(s) not shown`,
   'gitLog.copySha': (v) => `Copy commit ${v?.sha ?? ''}`,
+  'gitLog.allBranches': 'All branches',
+  'gitLog.search': 'Search message, author, or hash',
+  'gitLog.noMatches': 'No commits match',
+  'gitWorktrees.title': 'Worktrees',
+  'gitWorktrees.subtitle': (v) => `${v?.count ?? 0} worktrees`,
+  'gitWorktrees.loading': 'Loading worktrees…',
+  'gitWorktrees.error': 'Failed to load worktrees',
+  'gitWorktrees.unavailable': 'Git is not available for this workspace',
+  'gitWorktrees.empty': 'No worktrees',
+  'gitWorktrees.noMatches': 'No worktrees match',
+  'gitWorktrees.filter': 'Filter by path or branch',
+  'gitWorktrees.newSession': 'New worktree session…',
+  'gitWorktrees.main': 'main',
+  'gitWorktrees.current': 'this workspace',
+  'gitWorktrees.detached': 'detached HEAD',
+  'gitWorktrees.bare': 'bare',
+  'gitWorktrees.locked': 'locked',
+  'gitWorktrees.prunable': 'stale',
+  'gitWorktrees.clean': 'clean',
+  'gitWorktrees.dirty': (v) => `${v?.count ?? 0} change(s)`,
+  'gitWorktrees.statusError': 'status unavailable',
+  'gitWorktrees.remove': 'Remove',
+  'gitWorktrees.removeLabel': (v) => `Remove worktree ${v?.['name'] ?? ''}`,
+  'gitWorktrees.removing': 'Removing…',
+  'gitWorktrees.cancel': 'Cancel',
+  'gitWorktrees.confirm':
+    'Remove this worktree? Its directory is deleted from disk; the branch is kept.',
+  'gitWorktrees.confirmStale':
+    'Remove this stale entry? Git stops tracking worktrees it can no longer find. Whatever is left in its directory stays; the bookkeeping git keeps for it does not.',
+  'gitWorktrees.confirmDetached':
+    'Remove this worktree? Its directory is deleted from disk. It is on a detached HEAD, so there is no branch to keep.',
+  'gitWorktrees.blockedDirty': (v) =>
+    `${v?.count ?? 0} uncommitted change(s) would be discarded.`,
+  'gitWorktrees.blockedInUse': (v) =>
+    `${v?.count ?? 0} running session(s) would lose their checkout.`,
+  'gitWorktrees.blockedInUseUnknown': (v) =>
+    `Could not read where ${v?.count ?? 0} running session(s) are working. Any working here would lose their checkout.`,
+  'gitWorktrees.blockedUnknown':
+    'The working tree could not be checked for uncommitted changes, and any there would be discarded.',
+  'gitWorktrees.blockedOperation': (v) =>
+    `An unfinished ${v?.operation ?? 'git'} would be lost.`,
+  'gitWorktrees.blockedUnmerged': (v) =>
+    `No branch keeps the commits here; ${String(v?.head ?? '').slice(0, 7)} would be left for git to collect.`,
+  'gitWorktrees.blockedLocked': (v) =>
+    v?.reason
+      ? `This worktree is locked: ${v.reason}`
+      : 'This worktree is locked.',
+  'gitWorktrees.blockedRefused': 'Git refused to remove this worktree.',
+  'gitWorktrees.blockedWorkspaceHere': (v) =>
+    v?.name
+      ? `The workspace ${v.name} lives in this worktree, so removing it would take the workspace too. Remove the workspace first.`
+      : 'A registered workspace lives in this worktree, so removing it would take the workspace too. Remove the workspace first.',
+  'gitWorktrees.blockedSubmodules':
+    'A submodule of this worktree keeps a repository of its own, and removing the worktree deletes that repository too.',
+  'gitWorktrees.blockedSubmodulesUnknown':
+    'Whether a submodule of this worktree keeps a repository of its own could not be checked. If one does, removing the worktree deletes it too.',
+  'gitWorktrees.refreshFailed':
+    'The list could not be refreshed, so it may be out of date.',
+  'gitWorktrees.removeAnyway': 'Remove anyway',
+  'gitWorktrees.removeFailed': 'Failed to remove the worktree',
+  'gitWorktrees.keptDirectory': (v) =>
+    `Git no longer tracks ${v?.['name'] ?? ''}, but its directory is still on disk.`,
+  'gitWorktrees.refusedElsewhere': (v) =>
+    v?.reason
+      ? `Removing ${v?.['name'] ?? ''} was refused while you were looking elsewhere: ${v.reason}`
+      : `Removing ${v?.['name'] ?? ''} was refused while you were looking elsewhere.`,
   'githubPrs.title': 'Pull requests',
   'githubPrs.subtitle': (v) => `${v?.count ?? 0} open`,
   'githubPrs.loading': 'Loading pull requests…',
@@ -143,7 +863,26 @@ const EN: Messages = {
   'githubPrs.checksFailing': 'Checks failing',
   'githubPrs.checksPending': 'Checks pending',
   'githubPrs.open': (v) => `Open pull request #${v?.number ?? ''} on GitHub`,
-  'workspace.paneLabel': (v) => `Workspace: ${v?.name ?? ''}`,
+  'sessionsOverview.bindPr': 'Bind PR',
+  'sessionsOverview.bindPrPlaceholder': 'PR number or URL',
+  'sessionsOverview.bindPrSubmit': 'Bind',
+  'sessionsOverview.bindPrInvalid': 'Enter a PR number or a full PR URL.',
+  'sessionsOverview.bindPrNotInList': (v) =>
+    `PR #${v?.number ?? ''} is not in the open PR list. Paste its full URL instead.`,
+  'sessionsOverview.bindPrListFailed':
+    'Could not load the PR list. Paste the full PR URL instead.',
+  'sessionsOverview.bindPrFailed': 'Bind PR failed',
+  'sessionsOverview.bindPrUnavailable':
+    'This workspace is not a git repository, so PR numbers cannot be looked up. Paste the full PR URL instead.',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'sessionsOverview.boundPrsLabel': 'Bound PRs',
+        'sessionsOverview.unbindPrAction': (v) =>
+          `Remove PR #${v?.number ?? ''}`,
+        'sessionsOverview.unbindPrFailed': 'Unbind PR failed',
+      } satisfies Messages)),
+  'workspace.paneLabel': (v) => `Workspace: ${v?.['name'] ?? ''}`,
   'about.auth': 'Auth',
   'about.baseUrl': 'Base URL',
   'about.fastModel': 'Fast Model',
@@ -153,7 +892,6 @@ const EN: Messages = {
   'about.noSandbox': 'no sandbox',
   'about.platform': 'OS',
   'about.proxy': 'Proxy',
-  'about.qwenCode': 'Qwen Code',
   'about.runtime': 'Runtime',
   'about.sandbox': 'Sandbox',
   'about.sessionId': 'Session ID',
@@ -163,10 +901,10 @@ const EN: Messages = {
   'agent.action.delete': 'Delete Agent',
   'agent.action.edit': 'Edit Agent',
   'agent.action.view': 'View Agent',
-  'agent.chooseAction': (v) => `Choose action for ${v?.name ?? ''}`,
+  'agent.chooseAction': (v) => `Choose action for ${v?.['name'] ?? ''}`,
   'agent.chooseActionTitle': 'Choose Action',
   'agent.colorLabel': 'Color: ',
-  'agent.colorUpdated': (v) => `Updated color for ${v?.name ?? ''}`,
+  'agent.colorUpdated': (v) => `Updated color for ${v?.['name'] ?? ''}`,
   'agent.create': 'Create a new subagent',
   'agent.create.button': 'Create',
   'agent.create.confirm': 'Confirm and Save',
@@ -249,7 +987,7 @@ const EN: Messages = {
   'agent.create.tools.initializing': 'Initializing tool catalogs...',
   'agent.create.tools.preheatFailed': 'ACP preheating did not complete.',
   'agent.create.tools.loadFailed': 'Failed to load built-in tools.',
-  'agent.create.removeSelection': (v) => `Remove ${v?.name ?? ''}`,
+  'agent.create.removeSelection': (v) => `Remove ${v?.['name'] ?? ''}`,
   'agent.create.toolsSelectHelp':
     'Select the tools this subagent may use. Leave all unchecked to inherit all tools.',
   'agent.create.toolsSelection': 'Select Tools',
@@ -281,23 +1019,23 @@ const EN: Messages = {
     'Forward tool approval requests to the parent session.',
   'agent.createFirstHint':
     "Use '/agents create' to create your first subagent.",
-  'agent.created': (v) => `Created ${v?.name ?? ''}`,
+  'agent.created': (v) => `Created ${v?.['name'] ?? ''}`,
   'agent.edit.save': 'Save changes',
-  'agent.updated': (v) => `Updated ${v?.name ?? ''}`,
+  'agent.updated': (v) => `Updated ${v?.['name'] ?? ''}`,
   'agent.turnsBadge': (v) => `${v?.count ?? 0} turns`,
   'agent.delete': 'Delete',
   'agent.delete.confirm': (v) =>
-    `Are you sure you want to delete "${v?.name ?? ''}"?`,
+    `Are you sure you want to delete "${v?.['name'] ?? ''}"?`,
   'agent.delete.loading': 'Deleting...',
   'agent.delete.no': 'No',
-  'agent.delete.title': (v) => `Delete ${v?.name ?? ''}`,
+  'agent.delete.title': (v) => `Delete ${v?.['name'] ?? ''}`,
   'agent.delete.yes': 'Yes, delete',
-  'agent.deleted': (v) => `Deleted ${v?.name ?? ''}`,
+  'agent.deleted': (v) => `Deleted ${v?.['name'] ?? ''}`,
   'agent.edit': 'Edit',
   'agent.edit.color': 'Edit Color',
   'agent.edit.tools': 'Edit Tools',
-  'agent.editColorTitle': (v) => `Edit Color: ${v?.name ?? ''}`,
-  'agent.editTitle': (v) => `Edit ${v?.name ?? ''}`,
+  'agent.editColorTitle': (v) => `Edit Color: ${v?.['name'] ?? ''}`,
+  'agent.editTitle': (v) => `Edit ${v?.['name'] ?? ''}`,
   'agent.empty': 'No subagents found.',
   'agent.noMatches': 'No matching subagents found.',
   'agent.footer.back': 'Esc to go back',
@@ -343,7 +1081,7 @@ const EN: Messages = {
   'agent.detail.mcp': 'MCP',
   'agent.detail.hooks': 'Hooks',
   'agent.detail.systemPrompt': 'System Prompt',
-  'agent.toolsUpdated': (v) => `Updated tools for ${v?.name ?? ''}`,
+  'agent.toolsUpdated': (v) => `Updated tools for ${v?.['name'] ?? ''}`,
   'agent.usingCount': (v) => `Using: ${v?.count ?? 0} agents`,
   'agent.view': 'View',
   'agents.closed': 'Agents panel closed.',
@@ -352,6 +1090,7 @@ const EN: Messages = {
   'subagent.tools': (v) => `Tools (${v?.count ?? 0})`,
   'subagent.toolsCount': (v) => `${v?.count ?? 0} tools`,
   'subagent.toggleStream': 'Toggle agent stream details',
+  'subagent.creating': 'Creating…',
   'subagent.pending': 'pending',
   'subagent.running': 'running',
   'subagent.background': 'background task',
@@ -380,7 +1119,13 @@ const EN: Messages = {
     `${v?.count ?? 0} parallel agent${v?.count === 1 ? '' : 's'}`,
   'timeline.noActivity': 'No activity',
   'timeline.sessionTimeline': 'Session timeline',
+  'timeline.outline': 'Conversation outline',
   'timeline.turnPrefix': (v) => `Turn ${v?.index ?? 0}`,
+  'timeline.chapter': 'Conversation chapter',
+  'timeline.chapterTurns': (v) => {
+    const count = v?.count ?? 0;
+    return `${count} ${count === 1 ? 'turn' : 'turns'}`;
+  },
   'timeline.currentTurn': 'Current turn',
   'timeline.kind.thought': 'thinking',
   'timeline.kind.commentary': 'assistant update',
@@ -395,13 +1140,105 @@ const EN: Messages = {
   'common.downloadFailed': (v) => `Download failed: ${v?.message ?? ''}`,
   'common.open': 'Open',
   'common.openFailed': (v) => `Could not open link: ${v?.message ?? ''}`,
+  'excel.worksheet': 'Worksheet',
+  'excel.row': 'Row',
+  'excel.truncated': (v) =>
+    `Preview limited to ${v?.cells} cells per worksheet. Download the original for all content.`,
+  'excel.previousWorksheets': 'Previous worksheets',
+  'excel.nextWorksheets': 'Next worksheets',
+  'excel.empty': 'This worksheet is empty.',
+  'excel.notCalculated': 'Not calculated',
+  'excel.tooLarge':
+    'Excel preview supports files up to 10 MiB. Download the original to open it.',
+  'excel.invalid':
+    'Unable to preview this workbook. It may be damaged, password protected, too complex, or unsupported by this browser. You can download the original.',
+  'excel.timeout':
+    'This workbook took too long to preview. Download the original to open it.',
+  'docx.tooLarge':
+    'DOCX preview supports files up to 10 MiB. Download the original to open it.',
+  'docx.invalid':
+    'Unable to preview this DOCX document. You can download the original.',
+  'docx.timeout':
+    'This document took too long to preview. Download the original or try again.',
   'artifact.openLink': 'Open link',
+  'artifact.longDocument': 'File is large. Source is shown by default.',
+  'artifact.renderFullPreview': 'Render full preview',
+  'artifact.registrationFailed': (v) =>
+    `Could not add exported artifact: ${v?.message ?? ''}`,
+  'artifact.previewFailed': (v) =>
+    `Could not load preview: ${v?.message ?? ''}`,
+  'artifact.showSource': 'Show source',
+  'artifact.detailTitle': 'Artifact',
+  'artifact.automationSnapshot': 'Automation Snapshot',
+  'artifact.field.type': 'Type',
+  'artifact.field.storage': 'Storage',
+  'artifact.field.status': 'Status',
+  'artifact.field.source': 'Source',
+  'artifact.field.size': 'Size',
+  'artifact.field.created': 'Created',
+  'artifact.field.updated': 'Updated',
+  'artifact.field.tool': 'Tool',
+  'artifact.field.toolCall': 'Tool call',
+  'artifact.field.turn': 'Turn',
+  'artifact.field.revision': 'Revision',
+  'artifact.field.content': 'Content',
+  'artifact.descriptionSection': 'Description',
+  'artifact.detailsSection': 'Details',
+  'artifact.locationSection': 'Location',
+  'artifact.automationId': 'Automation ID',
+  'artifact.schedule': 'Schedule',
+  'artifact.timezone': 'Timezone',
+  'artifact.nextRun': 'Next run',
+  'artifact.loading': 'Loading artifact...',
+  'artifact.notFound': 'Artifact not found.',
+  'artifact.loadingImage': 'Loading image...',
+  'artifact.noFileChanges': 'No file changes to review.',
+  'artifact.noDiff': 'No diff available.',
+  'artifact.diffUnavailable': (v) => `Diff unavailable: ${v?.error ?? ''}`,
+  'artifact.directoryUnsupported': 'Directories cannot be opened as artifacts.',
+  'artifact.badge': 'artifact',
+  'artifact.closeTab': (v) => `Close ${v?.title ?? ''}`,
+  'artifact.closeTabTitle': 'Close',
+  'artifact.downloadFile': (v) => `Download ${v?.['name'] ?? ''}`,
+  'artifact.previewTitle': (v) => `Preview ${v?.path ?? ''}`,
+  'artifact.value.kind.Audio': 'Audio',
+  'artifact.value.kind.HTML': 'HTML',
+  'artifact.value.kind.Markdown': 'Markdown',
+  'artifact.value.kind.PDF': 'PDF',
+  'artifact.value.kind.Image': 'Image',
+  'artifact.value.kind.Video': 'Video',
+  'artifact.value.kind.Word': 'Word',
+  'artifact.value.kind.Excel': 'Excel',
+  'artifact.value.kind.PowerPoint': 'PowerPoint',
+  'artifact.value.kind.CSV': 'CSV',
+  'artifact.value.kind.Notebook': 'Notebook',
+  'artifact.value.kind.Document': 'Document',
+  'artifact.value.kind.image': 'image',
+  'artifact.value.kind.video': 'video',
+  'artifact.value.kind.audio': 'audio',
+  'artifact.value.kind.file': 'file',
+  'artifact.value.kind.link': 'link',
+  'artifact.value.kind.other': 'other',
+  'artifact.value.kind.artifact': 'artifact',
+  'artifact.value.storage.workspace': 'workspace',
+  'artifact.value.storage.external_url': 'external_url',
+  'artifact.value.storage.managed': 'managed',
+  'artifact.value.storage.published': 'published',
+  'artifact.value.source.tool': 'tool',
+  'artifact.value.source.hook': 'hook',
+  'artifact.value.source.client': 'client',
+  'artifact.value.status.available': 'available',
+  'artifact.value.status.missing': 'missing',
+  'artifact.value.status.changed': 'changed',
+  'diff.fileDiff': 'File diff',
   'common.na': 'N/A',
   'common.server': 'Server',
   'common.agent': 'Agent',
   'common.auto': 'auto',
   'common.runtime': 'Runtime',
   'common.failedToLoad': 'Failed to load',
+  'common.rightPanel': 'Right panel',
+  'spinner.label': 'Loading',
   'auth.notSet': '(not set)',
   'auth.apiKeyPlaceholder': 'sk-...',
   'auth.modelsPlaceholder': 'model-id-1, model-id-2',
@@ -410,97 +1247,6 @@ const EN: Messages = {
   'mermaid.label': 'mermaid',
   'mermaid.errorLabel': 'mermaid (error)',
   'user.uploadedImage': (v) => `User uploaded image ${v?.index ?? 1}`,
-  'voice.noSpeech': 'No speech detected.',
-  'voice.stopDictation': 'Stop dictation',
-  'voice.transcribing': 'Transcribing…',
-  'voice.starting': 'Starting…',
-  'voice.errorRetry': (v) =>
-    `Voice error — click to retry${v?.message ? `: ${v.message}` : ''}`,
-  'voice.noSpeechRetry': 'No speech detected — click to retry',
-  'voice.startDictation': 'Start voice dictation',
-  'voice.error': 'Voice error',
-  'live.title': 'Live Voice',
-  'live.open': 'Open Live Voice',
-  'live.manage': 'Manage active Live Voice',
-  'live.readyDescription':
-    'Qwen Live Host and every required permission are ready.',
-  'live.setupDescription':
-    'Install Qwen Live Host and complete every permission before Live Voice can start.',
-  'live.noFallback':
-    'Live Voice never uses the browser microphone or a reduced no-Appshot mode.',
-  'live.shortcutHint': (v) => `Global shortcut: ${v?.shortcut ?? ''}`,
-  'settings.liveShortcut.capture': 'Press shortcut',
-  'settings.liveShortcut.clear': 'Clear',
-  'settings.liveShortcut.off': 'Off',
-  'settings.liveSetup.title': 'Qwen Live',
-  'settings.liveSetup.experimental': 'Experimental',
-  'settings.liveSetup.description':
-    'Talk to Qwen from anywhere on this Mac with Realtime voice, Appshot, and task handoff.',
-  'settings.liveSetup.enable': 'Enable Qwen Live',
-  'settings.liveSetup.apiKey': 'DashScope Realtime API key',
-  'settings.liveSetup.apiKeyPlaceholder': 'Enter a DashScope API key',
-  'settings.liveSetup.apiKeyReplace': 'Enter a new key to replace it',
-  'settings.liveSetup.configured': 'Configured',
-  'settings.liveSetup.notConfigured': 'Required',
-  'settings.liveSetup.save': 'Save',
-  'settings.liveSetup.removeKey': 'Remove key',
-  'settings.liveSetup.shortcut': 'Global shortcut',
-  'settings.liveSetup.host': 'Qwen Live Host',
-  'settings.liveSetup.openHost': 'Open Host',
-  'settings.liveSetup.retry': 'Retry',
-  'settings.liveSetup.permission.microphone': 'Microphone',
-  'settings.liveSetup.permission.accessibility': 'Accessibility',
-  'settings.liveSetup.permission.screenRecording': 'Screen recording',
-  'settings.liveSetup.permissionHint':
-    'Complete any pending permission prompts in Qwen Live Host. Live stays unavailable until every permission is ready.',
-  'settings.liveSetup.requirement.ready': 'Ready',
-  'settings.liveSetup.requirement.missing': 'Missing',
-  'settings.liveSetup.requirement.denied': 'Not allowed',
-  'settings.liveSetup.requirement.unavailable': 'Unavailable',
-  'settings.liveSetup.requirement.checking': 'Checking',
-  'settings.liveSetup.install.missing': 'Waiting to install',
-  'settings.liveSetup.install.checking': 'Checking installation…',
-  'settings.liveSetup.install.downloading': 'Downloading signed Host…',
-  'settings.liveSetup.install.verifying': 'Verifying signature and checksum…',
-  'settings.liveSetup.install.installing': 'Installing…',
-  'settings.liveSetup.install.launching': 'Opening Host…',
-  'settings.liveSetup.install.installed': 'Installed',
-  'settings.liveSetup.install.error': 'Setup needs attention',
-  'settings.liveSetup.confirmTitle': 'Enable experimental Qwen Live?',
-  'settings.liveSetup.confirmDescription':
-    'Qwen Code will download, verify, install, and open the signed Qwen Live Host app. macOS will then ask you to grant Microphone, Accessibility, and Screen Recording access.',
-  'settings.liveSetup.cancel': 'Cancel',
-  'settings.liveSetup.confirm': 'Enable and install',
-  'live.refresh': 'Refresh status',
-  'live.startOrResume': 'Start or resume',
-  'live.newConversation': 'New conversation',
-  'live.stop': 'Stop Live',
-  'live.muteInput': 'Mute microphone',
-  'live.unmuteInput': 'Unmute microphone',
-  'live.muteOutput': 'Mute speaker',
-  'live.unmuteOutput': 'Unmute speaker',
-  'live.state.unavailable': 'Voice chat unavailable',
-  'live.state.idle': 'Ready for voice chat',
-  'live.state.starting': 'Starting voice chat…',
-  'live.state.listening': 'Listening',
-  'live.state.thinking': 'Thinking',
-  'live.state.speaking': 'Speaking',
-  'live.state.stopping': 'Stopping…',
-  'live.state.error': 'Voice chat stopped',
-  'live.requirement.host': 'Qwen Live Host',
-  'live.requirement.microphone': 'Microphone',
-  'live.requirement.accessibility': 'Accessibility',
-  'live.requirement.screenRecording': 'Screen Recording',
-  'live.requirement.audioInput': 'Audio input',
-  'live.requirement.audioOutput': 'Audio output',
-  'live.requirement.globalShortcut': 'Global shortcut',
-  'live.requirement.appshot': 'Appshot',
-  'live.requirement.provider': 'Realtime provider',
-  'live.requirementState.ready': 'Ready',
-  'live.requirementState.missing': 'Missing',
-  'live.requirementState.denied': 'Not allowed',
-  'live.requirementState.unavailable': 'Unavailable',
-  'live.requirementState.checking': 'Checking',
   'resume.failedToLoad': 'Failed to load sessions',
   'toast.dismiss': 'Dismiss notification',
   'toast.dismissShort': 'Dismiss',
@@ -515,10 +1261,36 @@ const EN: Messages = {
       : `Vision bridge (${v?.target ?? ''}) failed: the vision bridge could not run. The image was not interpreted.`,
   'visionBridge.ok': (v) =>
     `Converted ${v?.convertedCount ?? 0} image(s)${Number(v?.omittedCount ?? 0) > 0 ? ` (${v?.omittedCount ?? 0} image(s) omitted)` : ''} to text via ${v?.target ?? ''}.${v?.egressOccurred === 1 ? ' Your image and prompt/context were sent to that model.' : ''}`,
+  'approval.goal.title': 'Confirm session goal',
+  'approval.goal.overview': 'Goal overview',
+  'approval.goal.full': 'Full content',
+  'approval.goal.outcome': 'Outcome',
+  'approval.goal.doneWhen': 'Completion criteria',
+  'approval.goal.mustNot': 'Constraints',
+  'approval.goal.budget': 'Budget',
+  'approval.goal.onBlock': 'When blocked',
+  'approval.goal.context': 'Context',
+  'approval.goal.confirm': 'Set goal and continue',
+  'approval.goal.reject': 'Not now',
+  'approval.goal.hint':
+    'Setting this goal continues execution and checks progress after each turn. Blockers will be reported.',
+  'approval.goal.pending': 'Submitting…',
+  'approval.goal.failed': 'Could not submit your choice. Please try again.',
   'approval.execQuestion': (v) => `Allow execution of: '${v?.tool ?? ''}'?`,
   'approval.changeQuestion': 'Apply this change?',
+  'approval.localOnly.hint':
+    'This daemon accepts approvals only on its own machine, so a choice made here may be refused.',
+  'approval.localOnly.refused':
+    'This daemon accepts approvals only on its own machine. Approve this request there; from here you can only reject it.',
   'approval.launchAgentQuestion': 'Launch this agent?',
+  'approval.explain': 'Explain',
+  'approval.explanation': 'Command explanation',
+  'approval.explaining': 'Explaining…',
+  'approval.explanationThinking': 'Thinking…',
+  'approval.explanationFailed': 'Explanation failed',
+  'approval.reExplain': 'Explain again',
   'approval.option.allowOnce': 'Yes, allow once',
+  'approval.option.approvalScopes': 'Approval options',
   'approval.option.allowOnceAndSwitchToDefault':
     'Allow once and switch to Default mode',
   'approval.option.restorePrevious': 'Yes, restore previous mode',
@@ -528,12 +1300,77 @@ const EN: Messages = {
   'approval.option.allowAlwaysUser': 'Always allow for this user',
   'approval.option.allowAlwaysServer': 'Always allow for this server',
   'approval.option.allowAlwaysTool': 'Always allow for this tool',
-  'assistant.branch': 'Branch',
-  'assistant.copy': 'Copy',
+  'assistant.branch': 'New chat from here',
+  'assistant.copyContent': 'Copy content',
+  'hooks.title': 'Hook statistics',
+  'hooks.thisTurn': 'This turn · main agent',
+  'hooks.executions': 'Runs',
+  'hooks.blocked': 'Blocked',
+  'hooks.unsuccessful': 'Failed',
+  'hooks.count': (v) => String(v?.count ?? 0),
+  'hooks.duration': 'Total time',
+  'hooks.compactSummary': (v) =>
+    `${v?.executions ?? 0} runs · ${v?.blocked ?? 0} blocked · ${v?.unsuccessful ?? 0} failed · ${v?.duration ?? '—'}`,
+  'hooks.partial': 'Partial records. Totals cover recorded executions only.',
+  'hooks.more': 'More reply actions',
+  'hooks.loading': 'Loading hooks…',
+  'hooks.loadFailed': 'Could not load hook records.',
+  'hooks.retry': 'Retry',
+  'hooks.loadMore': 'Load 50 more',
+  'hooks.type': 'Hook type',
+  'hooks.started': 'Started',
+  'hooks.ended': 'Ended',
+  'hooks.exitCode': 'Exit code',
+  'hooks.dispatchDuration': 'Dispatch duration',
+  'hooks.dispatchHelp':
+    'Dispatched to background. Final result is not collected.',
+  'hooks.unknownHelp':
+    'The terminal result was not recorded or the connection was interrupted.',
+  'hooks.status.running': 'Running',
+  'hooks.status.unknown': 'Outcome unavailable',
+  'hooks.status.dispatched': 'Dispatched to background',
+  'hooks.status.success': 'Succeeded',
+  'hooks.status.blocked': 'Blocked',
+  'hooks.status.error': 'Failed',
+  'hooks.status.timeout': 'Timed out',
+  'hooks.status.cancelled': 'Cancelled',
+  'hooks.source.system': 'System',
+  'hooks.source.user': 'User',
+  'hooks.source.project': 'Project',
+  'hooks.source.extensions': 'Extension',
+  'hooks.source.session': 'Session',
+  'hooks.source.unknown': 'Unknown source',
+  'hooks.coverage.recorded': 'No hook executions recorded.',
+  'hooks.coverage.unrecorded':
+    'Hook executions were not recorded for this turn.',
+  'hooks.coverage.unsupported':
+    'Hook statistics are not supported for this runtime.',
+  'hooks.coverage.partial':
+    'No executions are available in the retained records.',
+  'assistant.selectionCopy': 'Copy selection',
+  'assistant.copyPlainText': 'Copy plain text',
+  'assistant.copyMarkdown': 'Copy Markdown',
+  'assistant.copyMarkdownSource': 'Copy Markdown source',
+  'assistant.dissatisfied': 'Not satisfied',
+  'assistant.satisfied': 'Satisfied',
+  // A workspace agent's reply in a chat session. These render in exported
+  // transcripts too, so they live here rather than in the collab dictionary.
+  'agentMessage.status.failed': 'Failed',
+  'agentMessage.status.cancelled': 'Stopped',
+  'agentMessage.status.offline': 'Runtime offline',
+  'agentMessage.tokens': (v) => `${v?.count ?? 0} tokens`,
+  'agentMessage.steps': 'Steps',
+  'agentMessage.noAction': (v) => `${v?.['name'] ?? ''} had nothing to do`,
+  'agentMessage.step.running': 'Running',
+  'agentMessage.step.completed': 'Done',
+  'agentMessage.step.failed': 'Failed',
+  'agentMessage.step.stopped': 'Stopped',
   'at.category.extensions': 'Extensions',
   'at.category.extensions.description': 'Reference active extensions',
   'at.category.files': 'Files',
   'at.category.files.description': 'Reference workspace files',
+  'at.category.sessions': 'Sessions',
+  'at.category.sessions.description': 'Reference past workspace sessions',
   'at.files.upload': 'Upload file',
   'at.files.upload.description': 'Upload a file into this folder',
   'composer.upload.pending': 'Waiting',
@@ -549,6 +1386,8 @@ const EN: Messages = {
   'composer.upload.dismiss': 'Dismiss',
   'composer.upload.renamed': 'Saved as',
   'composer.upload.drop': 'Drop files',
+  'composer.removeTag': (v) => `Remove ${v?.['name'] ?? ''}`,
+  'composer.removeImage': 'Remove image',
   'composer.dropChoice.title': (v) =>
     Number(v?.count) === 1
       ? 'Add dropped file'
@@ -559,14 +1398,96 @@ const EN: Messages = {
   'composer.dropChoice.upload': 'Upload to workspace',
   'composer.dropChoice.reference': 'Attach to message',
   'composer.dropChoice.moreFiles': (v) => `and ${v?.count ?? 0} more files`,
+  'composerAdd.trigger': 'Add to message',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'composerMobile.expand': 'Expand editor',
+        'composerMobile.tapOrHold': 'Type or hold to talk',
+        'composerMobile.advancedMode': 'Switch to advanced mode',
+        'composerMobile.simpleMode': 'Switch to simple mode',
+        'composerMobile.hideKeyboard': 'Hide keyboard',
+        'composerMobile.collapseComposer': 'Hide input',
+        'composerMobile.expandComposer': 'Show input',
+        'composerMobile.expandComposerWithDraft': 'Show input (unsent draft)',
+        'composerMobile.expandComposerRunning':
+          'Show input (response in progress)',
+        'composerMobile.expandComposerRunningWithDraft':
+          'Show input (response in progress, unsent draft)',
+        'composerMobile.done': 'Done',
+        'composerMobile.photos': 'Photos',
+        'composerMobile.camera': 'Take photo',
+        'composerMobile.files': 'Attach files',
+        'composerMobile.commands': 'All commands',
+        'composerMobile.searchCommands': 'Search commands',
+        'composerMobile.history': 'Input history',
+        'composerMobile.acceptFollowup': 'Accept suggestion',
+        'composerMobile.dismissFollowup': 'Dismiss suggestion',
+        'composerMobile.caretUp': 'Move cursor up',
+        'composerMobile.caretDown': 'Move cursor down',
+        'composerMobile.caretRight': 'Move cursor right',
+        'composerMobile.insertSlash': 'Insert slash',
+        'composerMobile.insertAt': 'Insert @',
+        'composerMobile.stop': 'Stop',
+        'composerMobile.attachments': (v) =>
+          `Attached files/images: ${v?.count ?? 0}`,
+      } satisfies Messages)),
+  'composerAdd.emptyState': 'No add actions are available here',
+  'composerAdd.noResults': 'No results',
+  'composerAdd.loadError': 'Failed to load results',
+  'composerAdd.unavailable': 'Unavailable',
+  'composerAdd.file.label': 'Add file',
+  'composerAdd.file.description': 'Attach or upload files',
+  'composerAdd.file.attachDisabled': 'Message attachments are unavailable',
+  'composerAdd.file.uploadDisabled': 'Workspace upload is unavailable',
+  'composerAdd.referenceFile.label': 'Reference file',
+  'composerAdd.referenceFile.description': 'Reference files or folders',
+  'composerAdd.referenceFile.searchPlaceholder': 'Search workspace files',
+  'composerAdd.extensions.label': 'Extensions',
+  'composerAdd.extensions.description': 'Reference enabled extensions',
+  'composerAdd.extensions.empty': 'No extensions are enabled',
+  'composerAdd.mcp.label': 'MCP',
+  'composerAdd.mcp.description': 'Reference an MCP server',
+  'composerAdd.mcp.empty': 'No MCP servers are available',
+  'managed.mcp.catalog': (v) =>
+    `Catalog snapshot: ${plural(v?.tools, 'tool')} (${v?.toolsState}); ${plural(v?.resources, 'resource')} (${v?.resourcesState}); ${plural(v?.prompts, 'prompt')} (${v?.promptsState})`,
+  'managed.mcp.discovery.complete': 'complete',
+  'managed.mcp.discovery.partial': 'partial',
+  'managed.mcp.discovery.failed': 'failed',
+  'managed.mcp.discovery.stale': 'stale',
+  'composerAdd.skills.label': 'Skills',
+  'composerAdd.skills.description': 'Use specialized skills',
+  'composerAdd.plan.label': 'Plan mode',
+  'composerAdd.plan.description': 'Plan first, run after you approve',
+  'composerAdd.plan.busy': 'Switching mode',
+  'composerAdd.btw.label': 'Ask a side question',
+  'composerAdd.btw.description': 'Keep the main task running',
+  'composerAdd.btw.textOnly': 'Remove attachments first',
+  'local.send': 'Send a message to another session',
+  'send.noAttachments': '/send takes text only; remove the attachments first',
+  'send.workspaceLocked':
+    'This view can only send to and open sessions in its workspace.',
+  'send.remoteSessionUnavailable': (v) =>
+    `This sub-session runs on the linked daemon "${v?.['name'] ?? ''}". Connect this browser to that daemon to open it.`,
+  'send.daemonUnavailable':
+    'To use /send --daemon, update Web Shell, the SDK and the sending daemon.',
+  'send.missingMessage': 'Enter a message for /send.',
+  'send.missingValue': (v) => `${v?.option ?? ''} needs a value`,
+  'send.duplicateOption': (v) => `${v?.option ?? ''} is given twice`,
+  'send.option.daemon': 'Daemon link (needs --workspace)',
+  'send.option.workspace': 'Target workspace',
+  'send.option.sessionId': 'Session to send to (default: a new one)',
   'at.category.mcpResources': 'MCP resources',
   'at.category.mcpResources.description': 'Reference MCP server resources',
   'at.menu': 'Reference menu',
+  'at.previousTab': 'Previous tab',
+  'at.nextTab': 'Next tab',
   'common.back': 'back',
   'common.all': 'All',
   'common.add': 'add',
   'common.cancel': 'cancel',
   'common.close': 'close',
+  'common.done': 'Done',
   'common.fullscreen': 'Fullscreen',
   'common.exitFullscreen': 'Exit fullscreen',
   'common.continue': 'continue',
@@ -577,6 +1498,107 @@ const EN: Messages = {
   'common.invalid': 'invalid',
   'common.loading': 'Loading...',
   'common.retry': 'Try again',
+  'session.recovery.interrupted_prompt':
+    'The previous request was interrupted before the response completed.',
+  'session.recovery.interrupted_turn':
+    'The previous task was interrupted. Some tool results were not saved.',
+  'session.recovery.degraded_history':
+    'Conversation history is incomplete. The interrupted task cannot be continued.',
+  'session.recovery.continue': 'Continue execution',
+  'session.recovery.switchRetry': 'Switch model and retry',
+  'session.recovery.switchContinue': 'Switch model and continue',
+  'session.recovery.switchConfirm': (v) =>
+    `Switch to ${v?.model} for this session only? Actions may repeat.`,
+  'session.recovery.confirmContinue': 'Confirm and continue',
+  'session.recovery.continuing': 'Continuing…',
+  'session.recovery.failed': 'Could not continue the conversation.',
+  'session.recovery.unknownCancellation':
+    'This older session was cancelled, but the reason was not recorded. Confirm before continuing.',
+  'session.recovery.confirmCancellation':
+    'This turn may have been stopped intentionally. Do you want to continue it?',
+  'restartRecovery.title': (v) =>
+    `${v?.['count'] ?? 0} task${v?.['count'] === 1 ? '' : 's'} interrupted by a restart`,
+  'restartRecovery.review': 'Review',
+  'restartRecovery.hide': 'Hide',
+  'restartRecovery.continue': 'Continue',
+  'restartRecovery.continueAll': 'Continue all',
+  'restartRecovery.dismiss': 'Dismiss',
+  'restartRecovery.dismissAll': 'Dismiss all',
+  'restartRecovery.confirmToolTurn': 'Confirm and continue',
+  'restartRecovery.toolTurnHint':
+    'This task stopped during a tool call. Continuing closes the unfinished call as failed before the model resumes.',
+  'restartRecovery.inFlight': 'Process interrupted',
+  'restartRecovery.daemonShutdown': 'Daemon restarted',
+  'restartRecovery.interrupted': 'Interrupted',
+  'restartRecovery.cancellationNeedsConversation':
+    'Open the conversation to confirm this cancellation.',
+  'restartRecovery.notContinuable':
+    'This task is no longer waiting for recovery.',
+  'restartRecovery.failed': 'Could not continue',
+  'restartRecovery.dismissFailed': 'Could not dismiss',
+  'restartRecovery.batchStopped':
+    'No reply from the daemon. Earlier sessions may already be running; check their state before retrying.',
+  'restartRecovery.dismissBatchStopped':
+    'No reply from the daemon. Earlier dismissals may already have been saved; refresh before retrying.',
+  'restartRecovery.loadFailed': 'Could not read interrupted tasks',
+  'restartRecovery.retry': 'Retry',
+  'restartRecovery.truncated':
+    'More interrupted tasks may be available beyond the scan limit. Retry to scan again.',
+  'restartRecovery.scanFailedWorkspaces': (v) =>
+    `Could not scan: ${v?.workspaces ?? ''}`,
+  'session.archived': 'This conversation is archived',
+  'session.archivedDescription':
+    'Unarchive it before opening the conversation.',
+  'session.capabilitiesFailed':
+    'The daemon capabilities could not be loaded. Try again before opening this conversation.',
+  'session.contextConflict':
+    'A standalone or Live conversation link cannot include a workspace target.',
+  'session.loadFailed': 'Failed to load conversation',
+  'session.splitAddFailed':
+    'Some sessions could not be added to Split View. Please try again.',
+  'session.notFound': 'Conversation not found',
+  'session.notFoundDescription':
+    'This standalone conversation no longer exists.',
+  'session.resolving': 'Opening conversation...',
+  'session.standaloneUnavailable': 'Standalone conversations are unavailable',
+  'session.standaloneUpgradeRequired':
+    'Upgrade the daemon to open standalone conversations.',
+  'session.stillCreating':
+    'The conversation is still being created. Try checking again.',
+  'session.recoveryPending':
+    'Creation may have succeeded, but the result could not be confirmed. Sending is paused to avoid creating a duplicate conversation.',
+  'session.recoveryChecking': 'Checking the reserved conversation ID...',
+  'session.recoveryStillCreating':
+    'The conversation is still being created. Check again in a moment.',
+  'session.recoveryAbsent':
+    'No conversation exists for the reserved ID. You can explicitly start a fresh conversation.',
+  'session.recoveryUnknown':
+    'The creation result is still unknown. Check again before starting another conversation.',
+  'session.recoveryArchived':
+    'The recovered conversation is archived. Unarchive it before opening.',
+  'session.recoveryCheckFailed': 'Failed to check conversation creation',
+  'session.recoveryBlocksAction':
+    'Resolve the pending standalone conversation state before continuing.',
+  'session.checkStatus': 'Check status',
+  'session.retryCreation': 'Start a fresh conversation',
+  'session.writerBlocked':
+    'Another Qwen process or an unresolved writer lock may be blocking this conversation. Close it in other processes and try again. If it still fails, check local daemon diagnostics before recovery.',
+  'session.directoryRecreated':
+    'The transcript was recovered, but files from the previous private directory were not available.',
+  'session.directoryMissing':
+    "This conversation's private working directory is missing. Repair it before sending another prompt.",
+  'session.directoryCompromised':
+    'This private working directory is unsafe and cannot be repaired automatically. Export the transcript, then delete the conversation.',
+  'session.repair': 'Repair directory',
+  'session.repairing': 'Repairing...',
+  'session.repairFailed': 'Failed to repair the private working directory',
+  'session.repairSucceeded': 'The private working directory was repaired.',
+  'session.unarchive': 'Unarchive',
+  'session.unarchiveFailed': 'Failed to unarchive this conversation.',
+  'session.workspaceActionUnavailable':
+    'This action is available only in project conversations.',
+  'session.backendActionUnavailable':
+    'This action is not supported by the current session backend.',
   'common.save': 'save',
   'common.navigate': '↑↓ to navigate',
   'common.next': 'next',
@@ -584,7 +1606,7 @@ const EN: Messages = {
   'common.previous': 'previous',
   'common.expand': 'Expand',
   'common.collapse': 'Collapse',
-  'common.refresh': 'refresh',
+  'common.refresh': 'Refresh',
   'common.search': 'Search',
   'common.valid': 'valid',
   'common.clients': (v) => `${v?.count ?? 0} clients`,
@@ -594,10 +1616,29 @@ const EN: Messages = {
   'askUser.submitFailed': 'Failed to submit answer',
   'askUser.submitOptionUnavailable': 'Submit option is unavailable',
   'askUser.ignore': 'Ignore',
+  'askUser.askDetails': 'Ask for details',
+  'askUser.askDetailsHint':
+    'Open a side task that explains this question before you answer',
+  'askUser.detailsPrompt': (v) =>
+    import.meta.env.MODE === 'transcript'
+      ? ''
+      : `${v?.questions ?? ''}
+
+The main session is waiting for me to answer the questions above. I want to understand the details before answering. Read the relevant code and context first. Base every claim on what you verify, and mark anything unverified.
+
+Write the explanation as a self-contained single-file HTML (inline CSS, no external resources). Language requirement: write the entire page in English — every heading, body sentence, list item, and label must be in English; do not mix in another language. Borrow the ASD-STE100 controlled-language sentence rules: one idea per sentence, active voice, short sentences (about 20 words max), one term per concept, conditions before actions, lists for three or more items, no metaphors or exclamations. Keep code, commands, paths, and config keys verbatim. Cover the background of each question, every option's meaning, differences, impact and risks, and a recommendation with reasons. Do not answer the questions for me and do not change the main session. Save the file under .qwen/tmp/ (for example .qwen/tmp/ask-details.html), then reply with its path and a one-sentence summary.`,
   'askUser.multiHint': 'multiple choice',
+  'askUser.recommended': 'Recommended',
   'askUser.progress': (v) => `${v?.current ?? 0}/${v?.total ?? 0} questions`,
   'askUser.selectAnswer': 'Select an answer',
   'askUser.typePlaceholder': 'Type something...',
+  'chat.promptNotConfirmed': 'Prompt not confirmed',
+  'chat.promptNotAdmitted': 'Prompt not accepted',
+  'chat.failedToSend': 'Failed to send message',
+  'chat.followupSuggestions': 'You might also ask',
+  'chat.approvalNotAccepted': 'Approval was not accepted',
+  'chat.acknowledgeUnknown': 'I have checked the session',
+  'chat.stopNotConfirmed': 'Stop request not confirmed',
   'askUser.shortcuts.previous': '← previous',
   'askUser.shortcuts.optionsSingle': '↑↓ select · Enter submit',
   'askUser.shortcuts.optionsNext': '↑↓ select · Enter next',
@@ -645,6 +1686,18 @@ const EN: Messages = {
   'echartsChart.showData': 'Show data',
   'echartsChart.chart': 'Chart',
   'echartsChart.data': 'Data',
+  'echartsChart.nodes': 'Nodes',
+  'echartsChart.links': 'Links',
+  'echartsChart.name': 'Name',
+  'echartsChart.category': 'Category',
+  'echartsChart.id': 'ID',
+  'echartsChart.source': 'Source',
+  'echartsChart.target': 'Target',
+  'echartsChart.value': 'Value',
+  'echartsChart.depth': 'Depth',
+  'echartsChart.path': 'Path',
+  'echartsChart.idPath': 'ID path',
+  'echartsChart.subtreeTotal': 'Subtree total (derived)',
   'markdownTable.blank': '(blank)',
   'markdownTable.column': (v) => `Column ${v?.index ?? ''}`,
   'markdownTable.rows': (v) => {
@@ -661,13 +1714,15 @@ const EN: Messages = {
   'markdownTable.selection.selected': 'Selected',
   'markdownTable.selection.nonEmpty': 'Non-empty',
   'markdownTable.selection.numeric': 'Numeric',
+  'markdownTable.selection.statistics': 'Numeric selection statistics',
   'markdownTable.selection.sum': 'Sum',
   'markdownTable.selection.average': 'Average',
   'markdownTable.selection.min': 'Min',
   'markdownTable.selection.max': 'Max',
-  'markdownTable.copyTsv': 'Copy TSV',
-  'markdownTable.copyTsvHint': 'Copy as TSV for pasting into spreadsheet apps',
-  'markdownTable.copyVisible': 'Copy table',
+  'markdownTable.copyTsv': 'Copy text',
+  'markdownTable.copyTsvHint': 'Copy text for pasting into spreadsheet apps',
+  'markdownTable.copyVisible': 'Copy',
+  'markdownTable.copyMarkdown': 'Copy Markdown',
   'markdownTable.customColumns': 'Custom columns',
   'markdownTable.customColumns.tableSection': 'Columns shown in the table',
   'markdownTable.customColumns.detailSection': 'Fields shown in expanded rows',
@@ -701,6 +1756,8 @@ const EN: Messages = {
     `Hide details for row ${v?.index ?? ''}`,
   'markdownTable.detailsHeader': 'Row details',
   'markdownTable.cellDialogTitle': 'Current field value',
+  'markdownTable.readability.cellDialogTitle': (v) =>
+    v?.column ? `Current field value · ${v.column}` : 'Current field value',
   'markdownTable.copyCell': 'Copy',
   'markdownTable.close': 'Close',
   'markdownTable.actions': 'Actions',
@@ -753,27 +1810,94 @@ const EN: Messages = {
   'contextUsage.builtinTools': 'Built-in tools',
   'contextUsage.contextWindow': 'Context window',
   'contextUsage.detailHint': 'Run /context detail for per-item breakdown.',
-  'contextUsage.estimatedOverhead': 'Estimated pre-conversation overhead',
+  'contextUsage.estimatedOverhead': 'Estimated base overhead',
+  'contextUsage.estimatedUsage': 'Estimated usage, including the conversation',
+  'contextUsage.usageEstimatedWithConversation':
+    'No provider usage yet. The estimates below include the conversation.',
   'contextUsage.estimatedUntilProviderUsage':
     'Token usage is estimated until provider usage is received.',
   'contextUsage.free': 'Free',
+  'contextUsage.instructionFiles': 'Instruction files',
+  'contextUsage.autoMemory': 'Auto memory',
   'contextUsage.memoryFiles': 'Memory files',
   'contextUsage.messages': 'Messages',
+  'contextUsage.startupContext': 'Startup context',
+  'contextUsage.unattributed': 'Unattributed',
+  'contextUsage.cachedPrefix': 'Cached prefix',
   'contextUsage.mcpTools': 'MCP tools',
   'contextUsage.model': 'Model',
   'contextUsage.noSession':
     'No active session yet. Send your first message before viewing context usage.',
-  'contextUsage.noApiResponse':
-    'No API response yet. Send a message to see actual usage.',
+  'contextUsage.usageUnavailable':
+    'Current context usage is unavailable. The estimates below cover base overhead only, excluding conversation messages.',
   'contextUsage.overLimit':
     'Context exceeds limit! Use /compress or /clear to reduce.',
   'contextUsage.skills': 'Skills',
   'contextUsage.systemPrompt': 'System prompt',
   'contextUsage.title': 'Context Usage',
+  'contextUsage.sampledAt': (v) => `Read at ${v?.time}`,
+  'contextUsage.samples': (v) => `Last ${v?.count} readings`,
+  'contextUsage.beforeCompression': 'Until auto-compression',
+  'contextUsage.composition': 'Estimated breakdown',
+  'contextUsage.ofUsed': '% of used tokens',
   'contextUsage.tokens': 'tokens',
-  'contextUsage.usageByCategory': 'Usage by category',
   'contextUsage.used': 'Used',
+  'contextUsage.viewDetails': 'View details',
   'daemon.title': 'Daemon Status',
+  'daemon.connection.title': 'Connections',
+  'daemon.connection.target': 'Current target',
+  'daemon.connection.state': 'Connection state',
+  'daemon.connection.address': 'Daemon address',
+  'daemon.connection.token': 'Bearer token (optional)',
+  'daemon.connection.connect': 'Connect',
+  'daemon.connection.add': 'Add connection',
+  'daemon.connection.saved': 'Connected computers',
+  'daemon.connection.forget': (v) => `Forget ${v?.address}`,
+  'workspaceHost.local': 'Local',
+  'workspaceHost.remote': 'Remote',
+  'workspaceHost.openHost': (v) => `Open ${v?.host ?? ''}`,
+  'workspaceHost.statusOffline': 'offline',
+  'workspaceHost.statusUnauthorized': 'unauthorized',
+  'workspaceHost.focused': 'connected',
+  'workspaceHost.focusedHint':
+    'This page is connected to this daemon — the chat runs against it.',
+  'workspaceHost.offlineHint':
+    'This host could not be reached; showing its last known projects.',
+  'workspaceHost.unauthorizedHint':
+    'The saved credential was rejected. Open this host to sign in again.',
+  'daemon.connection.invalid': 'Enter a valid HTTP or HTTPS origin.',
+  'daemon.connection.notReady':
+    'The daemon did not accept the connection; the stored credential was left unchanged.',
+  'daemon.connection.authFailed':
+    'The daemon rejected that token; the stored credential was left unchanged.',
+  'daemon.connection.unreachable':
+    'The browser could not reach the daemon. A network, certificate, or cross-origin failure may be responsible. Check the remote connection setup below; your saved token has not changed.',
+  'daemon.connection.policyBlocked':
+    'The server or proxy refused the request (HTTP 403). Check its access rules, Host policy, and allowed page origins.',
+  'daemon.connection.mixedContent':
+    'This HTTPS page cannot connect to a remote HTTP daemon. Use an HTTPS address for the remote service.',
+  'daemon.connection.copyOrigin': 'Copy page origin',
+  'daemon.connection.copyOriginCopied': 'Copied',
+  'daemon.connection.copyOriginFailed': 'Copy failed. Copy it manually.',
+  'daemon.connection.setup': 'Remote connection setup',
+  'daemon.connection.pageOrigin': "This page's origin",
+  'daemon.connection.setupCommand':
+    'On the server, open Settings → Connections and turn on Allow remote connections. Then enter the displayed address and bearer token here.',
+  'daemon.connection.setupHttps':
+    'An HTTPS address requires a trusted TLS certificate or an HTTPS proxy. Use HTTPS on untrusted networks.',
+  'daemon.connection.setupOrigins':
+    'For an HTTPS page or a custom page hostname, add the page origin shown above in the server’s advanced remote connection settings.',
+  'daemon.connection.existingService':
+    'The switch takes effect without restarting the server. Existing listeners or proxies configured separately remain independently managed.',
+  'daemon.connection.reloadUnavailable':
+    'Browser storage is unavailable, so the new token could not be applied to this connection.',
+  'daemon.connection.switchUnavailable':
+    'Browser storage is unavailable, so the token could not be carried to that daemon.',
+  'daemon.connection.status.idle': 'Idle',
+  'daemon.connection.status.connecting': 'Connecting',
+  'daemon.connection.status.adding': 'Adding',
+  'daemon.connection.status.connected': 'Connected',
+  'daemon.connection.status.error': 'Error',
   'daemon.details.loading': 'Loading diagnostics...',
   'daemon.details.failed': 'Failed to load diagnostics.',
   'daemon.refresh': 'Refresh',
@@ -809,6 +1933,7 @@ const EN: Messages = {
   'daemon.runtime.memory': 'Memory (RSS / heap)',
   'daemon.transport.title': 'Transport',
   'daemon.transport.restSse': 'REST SSE streams',
+  'daemon.transport.sseAdmission': 'SSE admission (used / cap)',
   'daemon.transport.acpDisabled': 'ACP transport disabled',
   'daemon.transport.acpConnections': 'ACP connections',
   'daemon.transport.acpStreams': 'ACP streams (session/SSE/WS)',
@@ -885,6 +2010,12 @@ const EN: Messages = {
   'daemon.charts.tokensIn': 'Input',
   'daemon.charts.tokensOut': 'Output',
   'daemon.charts.peak': 'peak',
+  'daemon.charts.syncBarLabel': 'Synchronized timeline',
+  'daemon.charts.syncLive': 'Live',
+  'daemon.charts.syncComparing': 'Comparing',
+  'daemon.charts.syncPinned': 'Pinned',
+  'daemon.charts.syncHint': 'Hover or tap any chart to align timelines',
+  'daemon.charts.syncClear': 'Clear',
   'daemon.charts.concurrency.help':
     'Live load at each sample: prompts running now, prompts queued (accepted but not yet dispatched), and active sessions. Queued rising above active is backpressure.',
   'daemon.charts.requests.help':
@@ -954,8 +2085,9 @@ const EN: Messages = {
   'daemon.usage.dailyTokensTitle': 'tokens',
   'daemon.usage.dailyTokensSub': 'daily token totals',
   'daemon.usage.dailySessionsTitle': 'sessions',
-  'daemon.usage.dailySessionsSub': 'active session counts per day',
-  'delete.cannotCurrent': 'Cannot delete the current active session.',
+  'daemon.usage.dailySessionsSub': 'active sessions per day',
+  'delete.cannotCurrent':
+    'Cannot delete the current session while it is running.',
   'delete.action': 'Delete',
   'delete.deleted': 'Session deleted.',
   'delete.deletedCount': (v) => `${v?.count ?? 0} session(s) deleted.`,
@@ -979,6 +2111,9 @@ const EN: Messages = {
   'time.minutesAgo': (v) => `${v?.count ?? 0} min ago`,
   'time.hoursAgo': (v) => `${v?.count ?? 0}h ago`,
   'time.daysAgo': (v) => `${v?.count ?? 0}d ago`,
+  'dialog.close': 'Close',
+  'breadcrumb.label': 'breadcrumb',
+  'breadcrumb.more': 'More',
   'dialog.footer.close': 'Esc to close',
   'dialog.footer.confirmCancel': 'Enter to confirm · Esc to cancel',
   'release.cannotCurrent': 'Cannot release the current active session.',
@@ -996,6 +2131,9 @@ const EN: Messages = {
     'Press / to search; Enter releases the selected live session',
   'release.releasing': 'Releasing...',
   'release.title': 'Release Session',
+  'session.limit.reached':
+    'The live-session limit has been reached. Release an idle session, or wait for active work to finish.',
+  'session.limit.release': 'Release idle sessions',
   'dialog.footer.menu': 'Esc to menu',
   'dialog.footer.mcpServers':
     '↑↓ to navigate · Enter details · r refresh · Esc close',
@@ -1027,6 +2165,15 @@ const EN: Messages = {
   'editor.noHistory': 'No matching history',
   'editor.placeholder': 'Type a message or @ file path',
   'history.loadingEarlier': 'Loading earlier messages…',
+  'history.openEarlier': 'Open earlier history',
+  'history.loadEarlier': 'Load earlier',
+  'history.loadNewer': 'Load newer',
+  'history.returnLatest': 'Return to latest',
+  'history.viewUnavailable':
+    'History is temporarily unavailable while the session reconnects or repairs its transcript.',
+  'history.snapshotView': 'Historical snapshot · read-only',
+  'history.viewError':
+    'This section could not be loaded. Move the reading position and retry, or return to latest.',
   'history.capacityReached':
     'History display limit reached. Earlier messages remain saved.',
   'history.paginationError': 'Earlier history could not be loaded.',
@@ -1039,43 +2186,46 @@ const EN: Messages = {
     `${v?.count ?? 0} file(s) could not be read.`,
   'editor.imagesTooLarge': (v) =>
     `${v?.count ?? 0} file(s) exceeded the attachment size limit.`,
+  'editor.pastedTextShowInEditor': 'Show inline',
   'editor.connectionDisconnected':
     'Connection interrupted. Please try again after it reconnects.',
   'editor.sessionLoading': 'Session is still loading. Try again in a moment.',
   'editor.processing': 'Processing. New messages will be queued.',
-  'editor.searchHint': 'ctrl+r next · tab accept · enter send · esc cancel',
+  'editor.searchHint': '↑/↓ select · tab insert · enter send · esc cancel',
   'editor.searchLabel': 'reverse-i-search:',
   'editor.searchPlaceholder': 'type to search...',
+  'editor.historySection.pinned': 'Pinned',
+  'editor.historySection.frequent': 'Frequent',
+  'editor.historySection.recent': 'Recent',
+  'editor.historyPin': 'Pin',
+  'editor.historyUnpin': 'Unpin',
+  'editor.historySend': 'Send now',
+  'editor.historyDelete': 'Remove from history',
+  'editor.historyMore': 'More actions',
+  'editor.historyCancel': 'Cancel',
+  'editor.historyDeletePrompt': 'Remove this entry from history?',
+  'editor.historyDeleteConfirm': 'Remove',
+  'editor.longSessionHintShort': 'Long chat. Try a new one.',
+  'editor.longSessionHint':
+    'This chat is long. A new chat may give better results.',
+  'editor.continuationTitle': 'Reference this chat and continue in a new one',
+  'editor.continuationPrompt':
+    'Please read the previous chat and continue where we left off.',
+  'editor.continuationUnavailable':
+    'Could not read the previous chat. Retry or remove the reference.',
+  'editor.continuationAttachments':
+    'Only text and file references can move to a new chat. Keep other attachments in this chat.',
   'editor.newSessionSuggestionTitle': 'This looks like a new topic',
   'editor.newSessionSuggestionStart': 'Send in new session',
   'editor.btwSuggestionTitle': 'This looks like a side question',
   'editor.btwSuggestionSend': 'Ask with BTW',
-  'quickActions.open': 'more actions',
-  'quickActions.title': 'more actions',
-  'quickActions.mcp': 'MCP',
-  'quickActions.context': 'Context',
-  'quickActions.status': 'Status',
-  'quickActions.stats': 'Session',
-  'quickActions.memory': 'Memory',
   'quickActions.extensions': 'Extensions',
-  'quickActions.skills': 'Skills',
-  'quickActions.tools': 'Tools',
-  'quickActions.agents': 'Agents',
   'quickActions.help': 'Help',
-  'quickActions.theme': 'Set theme',
   'quickActions.auth': 'Auth',
   'quickActions.settings': 'Settings',
-  'quickActions.new': 'New session',
-  'quickActions.resume': 'Switch session',
-  'quickActions.delete': 'Delete session',
-  'quickActions.branch': 'Copy session',
-  'quickActions.rewind': 'Rewind session',
-  'quickActions.historyQuestion': 'Question history',
-  'quickActions.recap': 'Generate recap',
   'quickActions.copy': 'Copy output',
   'quickActions.shellMode': 'Shell mode',
   'quickActions.exitShellMode': 'Exit Shell',
-  'quickActions.setGoal': 'Set goal',
   'session.missing': 'Current session does not exist',
   'session.new': 'New session',
   'workspace.loadFailed': 'Failed to load workspace',
@@ -1098,6 +2248,7 @@ const EN: Messages = {
     'Help me set up a recurring scheduled task (keep it long-term). What I want: ',
   'scheduledTasks.name': 'Name',
   'scheduledTasks.workspace': 'Workspace',
+  'scheduledTasks.workspaceFixedByHost': 'Fixed by host',
   'scheduledTasks.session.label': 'Conversation',
   'scheduledTasks.session.dedicated': 'Dedicated task conversation',
   'scheduledTasks.session.current': 'Current conversation',
@@ -1124,6 +2275,49 @@ const EN: Messages = {
   'scheduledTasks.namePlaceholder': 'Optional — defaults to the prompt',
   'scheduledTasks.prompt': 'Prompt',
   'scheduledTasks.promptPlaceholder': 'What should this task do?',
+  'workflowRuns.title': 'Workflows',
+  'workflowRuns.saved': 'Saved',
+  'workflowRuns.active': 'Running',
+  'workflowRuns.history': 'History',
+  'workflowRuns.create': 'New',
+  'workflowRuns.refresh': 'Refresh',
+  'workflowRuns.loading': 'Loading workflow runs…',
+  'workflowRuns.loadFailed': 'Failed to load workflow runs.',
+  'workflowRuns.noSession':
+    'Open a session in this project to view its workflow runs.',
+  'workflowRuns.emptyActive': 'No workflows are currently running.',
+  'workflowRuns.emptyHistory': 'No saved workflow runs yet.',
+  'workflowRuns.emptySaved': 'No reusable workflows saved yet.',
+  'workflowRuns.emptySavedHint':
+    'Select New to create one with Qwen Code, save a completed run from the terminal, or add a .js file under .qwen/workflows.',
+  'workflowRuns.project': 'Project',
+  'workflowRuns.user': 'User',
+  'workflowRuns.projectDescription': 'Available in this project',
+  'workflowRuns.userDescription': 'Available across projects',
+  'workflowRuns.extension': 'Extension',
+  'workflowRuns.extensionDescription': 'Provided by an installed extension',
+  'workflowRuns.detail.toggle': (v) => `Show details for ${v?.['name'] ?? ''}`,
+  'workflowRuns.detail.loading': 'Loading workflow definition…',
+  'workflowRuns.detail.unavailable':
+    'This workflow definition is no longer available.',
+  'workflowRuns.detail.loadFailed': 'Could not read the workflow definition.',
+  'workflowRuns.detail.retry': 'Retry',
+  'workflowRuns.detail.noDescription': 'This workflow declares no description.',
+  'workflowRuns.detail.whenToUse': 'When to use',
+  'workflowRuns.detail.metaError': (v) =>
+    `The meta block could not be parsed: ${v?.error ?? ''}`,
+  'workflowRuns.detail.phases': (v) => `Phases (${v?.count ?? 0})`,
+  'workflowRuns.detail.recentRuns': 'Recent runs',
+  'workflowRuns.detail.noRuns': 'No runs in this session yet.',
+  'workflowRuns.detail.viewRuns': (v) =>
+    `View ${v?.count ?? 0} ${v?.count === 1 ? 'run' : 'runs'} in History`,
+  'workflowRuns.detail.showSource': 'Show source',
+  'workflowRuns.detail.hideSource': 'Hide source',
+  'workflowRuns.run': 'Run',
+  'workflowRuns.starting': 'Starting…',
+  'workflowRuns.runNamed': (v) => `Run ${v?.['name'] ?? ''}`,
+  'workflowRuns.startFailed':
+    'The saved workflow could not be started. Refresh and try again.',
   'scheduledTasks.reference.extension': 'Extensions',
   'scheduledTasks.reference.skill': 'Skills',
   'scheduledTasks.reference.mcp': 'MCP',
@@ -1153,13 +2347,14 @@ const EN: Messages = {
   'scheduledTasks.repeats': 'Repeats',
   'scheduledTasks.runsOnce': 'Runs once',
   'scheduledTasks.lastFired': (v) => `Last run: ${v?.when ?? ''}`,
+  'scheduledTasks.lastChecked': (v) => `Last checked: ${v?.when ?? ''}`,
   'scheduledTasks.runNow': 'Run now',
   'scheduledTasks.enable': 'Enable',
   'scheduledTasks.disable': 'Disable',
   'scheduledTasks.delete': 'Delete',
   'scheduledTasks.deleteConfirmTitle': 'Delete scheduled task',
   'scheduledTasks.deleteConfirm': (v) =>
-    `Delete scheduled task "${v?.name ?? ''}"?`,
+    `Delete scheduled task "${v?.['name'] ?? ''}"?`,
   'scheduledTasks.deletedSnapshot':
     'This scheduled task has been deleted. Showing the snapshot from when it was created.',
   'scheduledTasks.sessionScopedSnapshot':
@@ -1169,7 +2364,11 @@ const EN: Messages = {
   'scheduledTasks.creating': 'Creating…',
   'scheduledTasks.cancel': 'Cancel',
   'scheduledTasks.error.invalidSchedule': 'Invalid schedule',
+  'scheduledTasks.error.workspaceUnavailable':
+    'The selected workspace is unavailable or untrusted',
   'scheduledTasks.error.emptyPrompt': 'Prompt is required',
+  'scheduledTasks.error.gateUnavailable':
+    'This daemon does not accept gate changes; undo the gate change, or reconnect to a daemon that supports gate commands',
   'scheduledTasks.error.promptTooLong': (v) =>
     `Prompt exceeds ${v?.max ?? 100_000}-character limit`,
   'scheduledTasks.error.goalActive':
@@ -1187,6 +2386,17 @@ const EN: Messages = {
   'scheduledTasks.runKind.catchUp': 'late',
   'scheduledTasks.runKind.manual': 'manual',
   'scheduledTasks.runKind.withheld': 'skipped',
+  'scheduledTasks.runKind.sessionDispatchFailed':
+    'new session failed, nothing ran',
+  'scheduledTasks.runKind.sessionDispatchFallback':
+    'new session failed, ran in the task session',
+  'scheduledTasks.openRunSession': 'Open this run session',
+  'scheduledTasks.runContext.title': 'Scheduled task run',
+  'scheduledTasks.runContext.taskId': 'Task ID',
+  'scheduledTasks.runContext.schedule': 'Schedule',
+  'scheduledTasks.runContext.triggeredAt': 'Triggered',
+  'scheduledTasks.runContext.trigger.scheduled': 'Scheduled',
+  'scheduledTasks.runContext.trigger.manual': 'Run manually',
   'scheduledTasks.error.runFailed': 'Failed to record the run',
   'scheduledTasks.error.oneShotConsumedButFailed':
     'The task was deleted but the prompt could not be delivered — it never ran. Recreate it to try again.',
@@ -1196,19 +2406,242 @@ const EN: Messages = {
   'scheduledTasks.dur.h': 'h',
   'scheduledTasks.dur.m': 'm',
   'scheduledTasks.dur.s': 's',
-  'scheduledTasks.runMode': 'Run mode',
-  'scheduledTasks.runMode.shared': 'Shared session',
-  'scheduledTasks.runMode.isolated': 'Isolated (fresh session per run)',
-  'scheduledTasks.runMode.shared.hint':
-    'Runs accumulate in one session transcript.',
-  'scheduledTasks.runMode.isolated.hint':
-    'Each run gets a clean session context.',
-  'scheduledTasks.condition': 'Precondition (optional)',
-  'scheduledTasks.conditionPlaceholder':
-    'e.g. Check whether anything landed on main since yesterday. If nothing did, the task should not run.',
-  'scheduledTasks.condition.hint':
-    "Checked in this task's own session before each run. The prompt only runs in a fresh session when the check says yes — otherwise the run is skipped.",
-  'scheduledTasks.condition.cardPrefix': 'If:',
+  'scheduledTasks.runIn': 'Run in',
+  'scheduledTasks.sessionMode.perRun': 'A new session every run',
+  'scheduledTasks.sessionMode.persistent': 'Persistent task session',
+  'scheduledTasks.sessionMode.perRun.hint':
+    'Each run gets a clean context and its own conversation.',
+  'scheduledTasks.sessionMode.persistent.hint':
+    'All runs continue in the same task conversation.',
+  'scheduledTasks.model': 'Model',
+  'scheduledTasks.model.workspaceDefault': 'Workspace default',
+  'scheduledTasks.model.hint':
+    'The selected model is applied when each new run session is created.',
+  'scheduledTasks.group': 'Session group',
+  'scheduledTasks.group.none': 'No group',
+  'scheduledTasks.group.create': 'Create a new group…',
+  'scheduledTasks.group.name': 'New group name',
+  'scheduledTasks.group.color': 'Group color',
+  'scheduledTasks.group.hint': 'Each run conversation is placed in this group.',
+  'scheduledTasks.group.nameRequired': 'Enter a name for the new group.',
+  'scheduledTasks.routing.loading': 'Loading models and groups…',
+  'scheduledTasks.delivery.channel': 'Delivery Channel',
+  'scheduledTasks.delivery.addChannel': 'Add delivery channel',
+  'scheduledTasks.delivery.chooseChannel': 'Choose a Channel',
+  'scheduledTasks.delivery.removeChannel': (v) => `Remove ${v?.channel ?? ''}`,
+  'scheduledTasks.delivery.multiHint':
+    'Send the final response of a successful scheduled run to each selected destination.',
+  'scheduledTasks.delivery.limit': (v) =>
+    `You can select up to ${v?.count ?? 0} Channels.`,
+  'scheduledTasks.delivery.configuredGroupHint':
+    'Messages are sent to the group configured for this Channel.',
+  'scheduledTasks.delivery.configuredEndpointHint':
+    'Messages are sent to the endpoint configured for this Channel.',
+  'scheduledTasks.delivery.endpoint': 'Endpoint',
+  'scheduledTasks.delivery.configuredHint':
+    'Messages are sent to the destination configured for this Channel.',
+  'scheduledTasks.delivery.useConfiguredDestination':
+    'Use configured destination',
+  'scheduledTasks.delivery.differentConfiguredDestination':
+    'This saved destination differs from the Channel’s configured destination.',
+  'scheduledTasks.delivery.off': 'Delivery off',
+  'scheduledTasks.delivery.hint':
+    'Send the final response of a successful scheduled run to this destination. Delivery depends on the Channel and does not guarantee receipt.',
+  'scheduledTasks.delivery.unavailable':
+    'This daemon does not support Channel delivery changes.',
+  'scheduledTasks.delivery.discardChanges': 'Discard delivery changes',
+  'scheduledTasks.delivery.perRun':
+    'A new session every run does not support Channel delivery. Choose a persistent session or turn delivery off before saving.',
+  'scheduledTasks.delivery.required':
+    'Choose a Channel and enter a destination ID.',
+  'scheduledTasks.delivery.whitespace':
+    'This ID has leading or trailing whitespace, which will be sent as part of the destination.',
+  'scheduledTasks.delivery.trimWhitespace': 'Remove surrounding whitespace',
+  'scheduledTasks.delivery.loading': 'Loading Channels…',
+  'scheduledTasks.delivery.loadingContacts': 'Loading suggested destinations…',
+  'scheduledTasks.delivery.channelsFailed':
+    'Could not load Channels. Close and reopen the form to retry; existing delivery is preserved.',
+  'scheduledTasks.delivery.noChannels':
+    'No Channels are configured in this workspace. Configure one in Channels first.',
+  'scheduledTasks.delivery.targetUnavailable':
+    'This Channel is unavailable in this workspace. The saved destination is preserved; you can choose another Channel or turn delivery off.',
+  'scheduledTasks.delivery.notObserved':
+    'This destination is not in the recent suggestions. Its ID is preserved; contact discovery is not required for delivery.',
+  'scheduledTasks.delivery.suggestion': 'Suggested destination',
+  'scheduledTasks.delivery.manual': 'Enter a destination ID below',
+  'scheduledTasks.delivery.contactsFailed':
+    'Could not load suggestions. You can still enter a destination ID; existing delivery is preserved.',
+  'scheduledTasks.delivery.suggestionsHint':
+    'Suggestions come from recently observed contacts. You can also enter a known user or chat ID supported by the Channel.',
+  'scheduledTasks.delivery.type': 'Destination type',
+  'scheduledTasks.delivery.id': 'Destination ID',
+  'scheduledTasks.delivery.user': 'User',
+  'scheduledTasks.delivery.chat': 'Chat',
+  'scheduledTasks.delivery.cardPrefix': 'Delivery:',
+  'scheduledTasks.gate': 'Gate command (optional)',
+  'scheduledTasks.gatePlaceholder':
+    'e.g. ./check-pr.sh 15057 — a command that prints only what changed',
+  'scheduledTasks.gate.hint':
+    'Runs from the project directory before each scheduled fire, outside the model. Exit 0 with output wakes the session with that output attached as data; exit 0 with nothing on stdout skips the fire with no turn; a non-zero exit reports only its stderr, and only when the gate starts failing. It runs unattended only where the session would run the same command without asking — a saved Monitor(…) or Bash(…) rule, a read-only command, or an auto or yolo session; otherwise every fire is blocked.',
+  'scheduledTasks.gate.cardPrefix': 'Gate:',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'watchManagement.all': 'All',
+        'watchManagement.attention': 'Needs attention',
+        'watchManagement.fixing': 'Fixing',
+        'watchManagement.normal': 'Watching',
+        'watchManagement.ended': 'Finished',
+        'watchManagement.search': 'Search #number, repository or session title',
+        'watchManagement.noResults': 'No matching watches',
+        'watchManagement.here': 'This session',
+        'watchManagement.other': 'Another session',
+        'watchManagement.interval': (v) => `Every ${v?.minutes} min`,
+        'watchManagement.inPlace': 'In place',
+        'watchManagement.worktree': 'Separate worktree',
+        'watchManagement.reply': 'Reply',
+        'watchManagement.resolve': 'Resolve threads',
+        'watchManagement.on': 'On',
+        'watchManagement.off': 'Off',
+        'watchManagement.passing': 'CI passing',
+        'watchManagement.none': 'No checks',
+      } satisfies Messages)),
+  'autofixPrWatches.title': 'PR watches',
+  'autofixPrWatches.description':
+    'Bound sessions, Verify and Autofix watches, and recent GitHub Channel events. Watching does not mean running.',
+  'prLinks.bound': 'Bound',
+  'prLinks.verify': 'Verify watch',
+  'prLinks.unknown': 'Unknown',
+  'prLinks.partial': 'Some PR links or Channel history are unavailable.',
+  'prLinks.threads': 'Unresolved threads',
+  'prLinks.conflicts': 'Merge status',
+  'prLinks.history': 'Recent Channels',
+  'prLinks.mergeable.mergeable': 'Mergeable',
+  'prLinks.mergeable.conflicting': 'Conflicting',
+  'prLinks.lifecycle.link': 'Link task (disable on close or merge)',
+  'prLinks.lifecycle.pause': 'Pause task',
+  'prLinks.lifecycle.resume': 'Resume task',
+  'prLinks.lifecycle.stop': 'Disable and unlink',
+  'prLinks.lifecycle.stale': 'Task changed — refresh and retry.',
+  'prLinks.lifecycle.unlinked': 'Unlinked',
+  'prLinks.role.fix': 'Autofix',
+  'prLinks.role.review': 'Review',
+  'prLinks.role.verify': 'Verify',
+  'prLinks.state.active': 'Active',
+  'prLinks.state.paused': 'Paused',
+  'prLinks.state.closed': 'Closed',
+  'prLinks.state.merged': 'Merged',
+  'autofixPrWatches.rowKind': 'Autofix',
+  'autofixPrWatches.empty':
+    'No /autofix-pr watch yet. Run /autofix-pr <PR> in a session to start one.',
+  'autofixPrWatches.loadFailed': 'Could not load the PR watches',
+  'autofixPrWatches.unreadable': (v) =>
+    `Could not read the watch of PR #${v?.pr ?? ''}: ${v?.error ?? ''}`,
+  'autofixPrWatches.phase.merged': 'PR merged — the watch can be stopped',
+  'autofixPrWatches.phase.closed': 'PR closed — the watch can be stopped',
+  'autofixPrWatches.phase.ended': (v) => `Stopped: ${v?.reason ?? ''}`,
+  'autofixPrWatches.phase.unscheduled': 'No scheduled check',
+  'autofixPrWatches.phase.fixing': (v) =>
+    `Fixing in the background (${v?.minutes ?? 0} min)`,
+  'autofixPrWatches.phase.fixingStarting': 'Fixing in the background',
+  'autofixPrWatches.phase.abandonedFix':
+    'A background fix was left behind — the next round redoes it',
+  'autofixPrWatches.phase.watching': 'Watching',
+  'autofixPrWatches.phase.idle': 'Not checked recently',
+  'autofixPrWatches.health.initializing': 'First round',
+  'autofixPrWatches.health.watching': 'Watching',
+  'autofixPrWatches.health.fixing': 'Fixing',
+  'autofixPrWatches.health.stalled': 'Interrupted',
+  'autofixPrWatches.health.degraded': 'Degraded',
+  'autofixPrWatches.health.needs_human': 'Needs your decision',
+  'autofixPrWatches.health.paused': 'Paused',
+  'autofixPrWatches.health.completed': 'Completed',
+  'autofixPrWatches.manualRecovery':
+    'Cannot resume here. Check this PR and its schedule in the original session before resuming.',
+  'autofixPrWatches.pushes': (v) => `Pushes ${v?.count ?? 0}/${v?.max ?? 0}`,
+  'autofixPrWatches.lastCheck': (v) => `Last check ${v?.when ?? ''}`,
+  'autofixPrWatches.neverChecked': 'Not checked yet',
+  'autofixPrWatches.lastRound': (v) => `Last round ${v?.when ?? ''}`,
+  'autofixPrWatches.needsHuman': (v) =>
+    `Needs your decision (${v?.count ?? 0})`,
+  'autofixPrWatches.staleTask':
+    'This task no longer drives the watch; it stops at its next fire.',
+  'autofixPrWatches.openSession': 'Open session',
+  'autofixPrWatches.stop': 'Stop watch',
+  'autofixPrWatches.stopHint': (v) =>
+    `Runs /autofix-pr stop ${v?.pr ?? ''} in the session that owns the watch`,
+  'autofixPrWatches.outsideDaemon':
+    'Owned by a session outside this Web Shell (a terminal, perhaps): stop it there.',
+  'autofixPrWatches.stopFailed': 'Could not stop the watch',
+  'autofixPrWatches.noOwner': (v) =>
+    `No session of this Web Shell runs it. In a session of its workspace, /autofix-pr stop ${v?.pr ?? ''} cleans it up, or /autofix-pr resume ${v?.pr ?? ''} starts it again.`,
+  'autofixPrWatches.addWatch': 'Watch a PR',
+  'autofixPrWatches.resume': 'Resume watch',
+  'autofixPrWatches.resumeHint': (v) =>
+    `Runs /autofix-pr resume ${v?.pr ?? ''} to resume this watch`,
+  'autofixPrWatches.restart': 'Restart watch',
+  'autofixPrWatches.restartHint': (v) =>
+    `Runs /autofix-pr ${v?.pr ?? ''} in a new session to start watching again`,
+  'autofixPrWatches.cleanUp': 'Clean up',
+  'autofixPrWatches.cleanUpHint': (v) =>
+    `Runs /autofix-pr stop ${v?.pr ?? ''} in the owning session to clean up this watch`,
+  'autofixPrWatches.cleanUpNewSessionHint': (v) =>
+    `Runs /autofix-pr stop ${v?.pr ?? ''} in a new session to clean up this watch`,
+  'autofixPrWatches.stopNewSessionHint': (v) =>
+    `Runs /autofix-pr stop ${v?.pr ?? ''} in a new session to stop this watch`,
+  'autofixPrWatches.resumeFailed': 'Could not resume the watch',
+  'autofixPrWatches.startFailed': 'Could not start /autofix-pr',
+  'autofixPrWatches.fleetPaused': 'All PR watches are paused.',
+  'autofixPr.action.resume': 'Resume',
+  'autofixPr.action.resumeHint': (v) =>
+    `Resume /autofix-pr watch for PR #${v?.number ?? ''}`,
+  'autofixPr.action.watching': 'Watching',
+  'autofixPr.action.fixing': 'Fixing',
+  'autofixPr.action.retrying': 'Retrying',
+  'autofixPr.action.needsHuman': (v) => `Needs you (${v?.count ?? 0})`,
+  'autofixPr.action.openWatchHint': (v) =>
+    `Open the /autofix-pr watch for PR #${v?.number ?? ''}`,
+  'autofixPr.sessionTitle': (v) => `Watch PR #${v?.number ?? ''}`,
+  'autofixPr.dialog.title': 'Watch a pull request',
+  'autofixPr.dialog.workspace': 'Workspace',
+  'autofixPr.dialog.prLabel': 'Pull request',
+  'autofixPr.dialog.prPlaceholder': 'PR URL or #number',
+  'autofixPr.dialog.prInvalid':
+    'Enter a GitHub pull request URL or a positive PR number.',
+  'autofixPr.dialog.openPrs': 'Open pull requests',
+  'autofixPr.dialog.loadingPrs': 'Loading open pull requests…',
+  'autofixPr.dialog.watchedBadge': 'Watching',
+  'autofixPr.dialog.mode': 'Mode',
+  'autofixPr.dialog.modeWatch': 'Continuous watch',
+  'autofixPr.dialog.modeOnce': 'One-shot (--once)',
+  'autofixPr.dialog.every': 'Check interval (minutes)',
+  'autofixPr.dialog.everyInvalid':
+    'Choose one of 1, 2, 5, 10, 15, 30, or 60 minutes.',
+  'autofixPr.dialog.reply': 'Post replies on the PR',
+  'autofixPr.dialog.instructions': 'Additional instructions (optional)',
+  'autofixPr.dialog.instructionsPlaceholder':
+    'e.g. Keep the public API unchanged',
+  'autofixPr.dialog.cancel': 'Cancel',
+  'autofixPr.dialog.submit': 'Start watching',
+  'autofixPr.dialog.openWatch': 'Open watch',
+  'autofixPr.dialog.alreadyWatched':
+    'This pull request already has an active watch.',
+  'autofixPr.error.workspaceUnavailable':
+    'The selected workspace is unavailable or untrusted.',
+  'autofixPr.menu.resume': (v) => `Resume watch on PR #${v?.number ?? ''}`,
+  'autofixPr.menu.openWatch': (v) =>
+    `PR #${v?.number ?? ''} watch (${v?.status ?? ''})`,
+  'sidebar.prWatchesActive': (v) => `PR watches · ${v?.count ?? 0} active`,
+  'sidebar.prWatchesNeedsHuman': (v) =>
+    `PR watches · ${v?.count ?? 0} waiting for you`,
+  'scheduledTasks.gate.notRunYet': 'gate not run yet',
+  'scheduledTasks.gate.neverDelivered': 'never',
+  'scheduledTasks.gate.lastFailed': 'last run failed',
+  'scheduledTasks.gate.lastBlocked': 'blocked',
+  'scheduledTasks.gate.status': (v) =>
+    `quiet ×${v?.quiet ?? 0} · last delivered ${v?.delivered ?? 'never'} · ${v?.failures ?? 0} ${v?.failures === 1 ? 'failure' : 'failures'}`,
+  'scheduledTasks.runKind.gateFailed': 'gate failed',
+  'scheduledTasks.runKind.gateBlocked': 'gate blocked',
   'turnOutputs.filesEdited': (v) => `Edited ${v?.count ?? 0} files`,
   'turnOutputs.imagePreview': 'Image Preview',
   'turnOutputs.viewChanges': 'View changes',
@@ -1216,6 +2649,25 @@ const EN: Messages = {
   // the code-review result view (`codeReview.*`) took over the word.
   'turnOutputs.review': 'Changes',
   'turnOutputs.reviewLatest': 'View recent file changes',
+  'changeOverview.title': 'Change overview',
+  'changeOverview.uncommitted': 'Uncommitted',
+  'changeOverview.loading': 'Loading changes…',
+  'changeOverview.notGit': 'This workspace is not a git repository.',
+  'changeOverview.loadFailed':
+    'Couldn’t load the change overview. Use refresh to retry.',
+  'changeOverview.empty': 'No changes in this scope.',
+  'changeOverview.files': (v) => plural(v?.count, 'file'),
+  'changeOverview.prUnavailable':
+    'File list unavailable: couldn’t load it. Use refresh to retry.',
+  'changeOverview.prUnavailableCli':
+    'File list unavailable: the GitHub CLI (gh) is not installed on the daemon host.',
+  'changeOverview.prUnavailableRoute':
+    'File list unavailable: this daemon predates the PR file-list route.',
+  'changeOverview.refresh': 'Refresh',
+  'changeOverview.openPr': 'Open PR',
+  'changeOverview.description': 'Changed files and scale, by delivery unit.',
+  'changeOverview.hiddenFiles': (v) => `…and ${plural(v?.count, 'more file')}`,
+  'changeOverview.hiddenCommits': '…and more commits',
   'codeReview.authoritativeVerdict': 'Authoritative verdict',
   'codeReview.targetEffort': (v) =>
     `Target: ${v?.target ?? ''} · Effort: ${v?.effort ?? ''}`,
@@ -1237,6 +2689,7 @@ const EN: Messages = {
   'codeReview.failureScenario': 'Failure scenario',
   'codeReview.witness': 'Witness',
   'codeReview.suggestedFix': 'Suggested fix',
+  'codeReview.fixWitness': 'Fix witness',
   'codeReview.outcome': 'Outcome',
   'codeReview.locations': 'Locations',
   'codeReview.evidence': 'Evidence',
@@ -1254,6 +2707,140 @@ const EN: Messages = {
   'sideTask.description': 'View or create side tasks',
   'sideTask.new': 'New',
   'sideTask.create': 'New side task',
+  'sideTask.archiveCompleted': 'Archive completed',
+  'sideTask.archiveUnavailable': 'Only completed side tasks can be archived.',
+  'webPreview.title': 'Web preview',
+  'webPreview.openHint': 'Preview web apps',
+  'webPreview.address': 'Development URL',
+  'webPreview.open': 'Open',
+  'webPreview.refresh': 'Refresh preview',
+  'webPreview.desktop': 'Desktop width',
+  'webPreview.mobile': 'Mobile width (390 px)',
+  'webPreview.external': 'Open externally',
+  'webPreview.frame': 'Web preview frame',
+  'webPreview.saved': 'Saved version',
+  'webPreview.savedFrame': 'Saved webpage version',
+  'webPreview.savedUnavailable':
+    'This saved version is missing or has changed. It cannot be opened.',
+  'webPreview.savedLoadFailed': 'Could not load this saved version. Try again.',
+  'webPreview.page': 'Application preview',
+  'webPreview.empty':
+    'Start your development server, then enter its URL above.',
+  'webPreview.reachable':
+    'Use an address this browser can reach. For a remote server, use its accessible URL or an existing port forward.',
+  'webPreview.fallback':
+    'Blank page? Check the server or open externally. The address and refresh use the entry URL.',
+  'webPreview.live':
+    'Live page. Opening a link from an earlier message shows its current content, not a saved version.',
+  'webPreview.invalidUrl':
+    'Use a separate HTTP/HTTPS development address with a hostname or IPv4 address, without login credentials. Web Shell and daemon addresses cannot be previewed.',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'webPreview.inspect': 'Inspect',
+        'webPreview.inspectHint':
+          'Click any element in the preview to send its selector and HTML to chat',
+        'webPreview.inspectLoopbackOnly':
+          'Inspect is available for local loopback development servers (localhost / 127.0.0.1)',
+        'webPreview.inspectActive':
+          'Inspect mode active — click an element to send it to chat (Shift+click to pick multiple, Esc to cancel).',
+        'webPreview.diagnostics': 'Console',
+        'webPreview.diagnosticsHint':
+          'Capture console errors and runtime exceptions from this preview',
+        'webPreview.diagnosticsEmpty':
+          'No console warnings or runtime errors captured yet.',
+        'webPreview.sendDiagnostics': 'Send to chat',
+        'webPreview.clearDiagnostics': 'Clear captured diagnostics',
+        'webPreview.bridgeFailed':
+          'Could not start the local preview inspector bridge.',
+        'webPreview.stopCapture': 'Stop capture',
+        'webPreview.stopCaptureHint':
+          'Revoke the inspector bridge session and return to the direct preview',
+      } satisfies Messages)),
+  'terminal.title': 'Terminal',
+  'terminal.open': 'Open a terminal',
+  'terminal.notice.exited': (v) =>
+    `Process exited with code ${v?.exitCode ?? '?'}`,
+  'terminal.notice.error': (v) => `Error: ${v?.message ?? ''}`,
+  'terminal.notice.unknownError': 'Unknown error',
+  'terminal.notice.reconnecting': 'Connection lost — reconnecting…',
+  'terminal.notice.lost': 'This terminal is no longer available.',
+  'terminal.notice.protocolMismatch':
+    'Terminal protocol changed; restart the daemon and reload this page.',
+  'localFiles.title': 'Local files',
+  'localFiles.trigger': 'Local files',
+  'localFiles.hint':
+    'Lets this session read and write one directory on your own machine. Files stay on your computer; only what the agent asks for is sent to it.',
+  'localFiles.connect': 'Connect a directory…',
+  'localFiles.reconnect': 'Reconnect',
+  'localFiles.disconnect': 'Disconnect',
+  'localFiles.openInNewTab': 'Open in a new tab',
+  'localFiles.directory': 'Directory',
+  'localFiles.tools': (v) => `${v?.count ?? 0} tools`,
+  'localFiles.status.idle': 'Not connected',
+  'localFiles.status.connecting': 'Connecting…',
+  'localFiles.status.registering': 'Registering…',
+  'localFiles.status.connected': 'Connected',
+  'localFiles.status.reconnecting': 'Reconnecting…',
+  'localFiles.status.heldElsewhere': 'Connected in another tab',
+  'localFiles.status.needsSession': 'Waiting for a session',
+  'localFiles.status.needsGesture': 'Reconnect to continue',
+  'localFiles.status.failed': 'Failed',
+  'localFiles.status.unavailable': 'Unavailable here',
+  'localFiles.status.resolving': 'Resolving…',
+  'localFiles.needsSessionHint':
+    'Start a session first. The bridge binds to exactly one session, so no other session can reach your files.',
+  'localFiles.blocker.insecureContext': (v) =>
+    v?.localPort !== undefined
+      ? `This page is not a secure context, so the browser will not grant local file access. Serve the Web Shell over https, or run the copied SSH tunnel command and open http://localhost:${v.localPort}.`
+      : 'This page is not a secure context, so the browser will not grant local file access. Serve the Web Shell over https, or forward the daemon port with SSH and open http://localhost:<port>.',
+  'localFiles.blocker.crossOriginFrame':
+    'Local file access is blocked inside a cross-origin frame. Open the Web Shell in its own browser tab to connect a directory.',
+  'localFiles.blocker.unsupportedBrowser':
+    'This browser has no File System Access API. Use Chrome or Edge to connect a local directory.',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'localFiles.blocker.mobileUnsupported':
+          'This mobile browser cannot mount a local directory. Use the Web Shell on a desktop computer with Chrome or Edge.',
+        'localFiles.blocker.mobileInsecureContext':
+          'This page is not a secure context, so the browser will not grant local file access. Open Web Shell over https in Chrome 132+ on Android, or use Chrome or Edge on desktop (iOS browsers do not support directory access).',
+      } satisfies Messages)),
+  'localFiles.blocker.workspaceIneligible':
+    "This conversation's workspace cannot host a local directory (untrusted or live workspace). Use a session in a trusted, regular workspace instead.",
+  'localFiles.blocker.workspaceResolving':
+    'Which workspace this conversation belongs to is not known yet.',
+  'localFiles.blocker.unsupportedDaemon':
+    'This daemon does not advertise the client filesystem bridge (client_mcp_over_ws). Start the daemon with QWEN_SERVE_CLIENT_MCP_OVER_WS=1 to enable local files.',
+  'localFiles.changeDirectory': 'Change directory…',
+  'localFiles.session': 'Session',
+  'localFiles.newSession': 'New session',
+  'localFiles.retry': 'Retry',
+  'localFiles.copyStartupCommand': 'Copy startup command',
+  'localFiles.copyTunnelCommand': 'Copy SSH tunnel command',
+  'localFiles.copied': 'Command copied',
+  'localFiles.copyFailed': 'Could not copy the command',
+  'localFiles.changeDirectoryFailed':
+    'Could not change the directory. The current directory is still connected.',
+  'localFiles.changeDirectoryDeferred':
+    'Directory change saved. It takes effect once the workspace finishes resolving; until then the current directory stays connected.',
+  'localFiles.gestureToast': (v) =>
+    v?.name
+      ? `Local directory "${v.name}" needs to be reconnected. Open Local files to grant access again.`
+      : 'Local files need to be reconnected. Open Local files to grant access again.',
+  ...FILES_MESSAGES_EN,
+  ...ACTIVITY_MESSAGES_EN,
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'runningCommands.history.succeeded': (v) => `${v?.count} succeeded`,
+        'runningCommands.history.failed': (v) => `${v?.count} failed`,
+        'runningCommands.history.cancelled': (v) => `${v?.count} cancelled`,
+        'runningCommands.history.unknown': (v) => `${v?.count} unknown`,
+        'runningCommands.history.first': 'Go to first failed command',
+        'runningCommands.history.poll': (v) =>
+          `${v?.waits} ${v?.waits === 1 ? 'wait' : 'waits'} · ${v?.checks} ${v?.checks === 1 ? 'check' : 'checks'}`,
+      } satisfies Messages)),
   'rightPanel.add': 'Add panel',
   'attachment.showPreview': 'Preview',
   'attachment.showSource': 'Source',
@@ -1262,8 +2849,18 @@ const EN: Messages = {
   'attachment.readFailed': 'Failed to read attachment.',
   'attachment.loadingFile': 'Loading file...',
   'attachment.loadingPreview': 'Loading preview...',
+  'pdf.previousPage': 'Previous page',
+  'pdf.nextPage': 'Next page',
+  'pdf.openFull': 'Open full PDF',
+  'pdf.page': (v) => `PDF page ${v?.page ?? 1}`,
+  'pdf.fileChanged': 'File changed while loading. Reopen the preview to retry.',
+  'pdf.workerFailed': 'Could not start the PDF preview.',
+  'pdf.externalFontMap':
+    'This PDF needs a font map. Open the full PDF to view it.',
   'sideTask.creating': 'Creating side task…',
   'sideTask.createFailed': 'Failed to create side task',
+  'sideTask.commandsLoadingTimedOut':
+    'Command information is still unavailable. Your side-task prompt has been kept and will be checked when it loads.',
   'sideTask.promptFailed': 'Failed to send the side-task question',
   'sideTask.renameFailed': 'Failed to name side task',
   'turnOutputs.preview': 'Preview',
@@ -1277,29 +2874,82 @@ const EN: Messages = {
   'turnOutputs.openFileTree': 'Open file tree',
   'turnOutputs.closeFileTree': 'Close file tree',
   'turnOutputs.artifactMissing': 'File not found in the workspace',
+  'turnOutputs.artifactChanged': 'Modified since recorded',
+  'turnOutputs.artifactReference': 'Reference',
+  'turnOutputs.artifactOversized': 'Oversized',
+  'turnOutputs.artifactContentUnavailable': 'Unavailable',
   'turnOutputs.artifactUnavailable': (v) =>
     v?.path
       ? `File not found in the workspace · ${v.path}`
       : 'File not found in the workspace',
   'sidebar.label': 'Workspace sidebar',
+  'sidebar.home': 'Home',
+  'sidebar.channelSettings': 'Settings',
+  'sidebar.liveSettings': 'Settings',
+  'sidebar.liveSettingsUnavailable':
+    'Live settings are not available on this server.',
+  'sidebar.more': 'More',
+  'sidebar.navigation': 'Main navigation',
   'sidebar.toggleMenu': 'Toggle menu',
-  'sidebar.newChat': 'New chat',
-  'sidebar.newTask': 'New task',
-  'sidebar.newWorktreeTask': 'New worktree task',
+  'sidebar.newTask': 'New session',
+  'sidebar.overloadPaused': 'System overloaded — new tasks paused',
+  'sidebar.overloadDetail': (v) =>
+    `Host load ratio ${v?.['ratio'] ?? '?'}, event-loop p99 ${v?.['lag'] ?? '?'} ms (${v?.['reason'] ?? 'unknown'}). New tasks resume when load subsides.`,
+  'sidebar.newWorktreeTask': 'New worktree session',
+  'sidebar.moveWorkspaceUp': 'Move up',
+  'sidebar.moveWorkspaceDown': 'Move down',
   'sidebar.plugins': 'Plugins',
   'sidebar.channels': 'Channels',
+  'sidebar.channelEvents': 'Channel events',
   'sidebar.sessionSource': 'Session source',
+  'sidebar.archiveSessionSource': 'Archived session source',
   'sidebar.sessionSource.tasks': 'Tasks',
   'sidebar.sessionSource.channels': 'Channels',
   'sidebar.channelType.other': 'Other channels',
   'sidebar.live': 'Live',
-  'sidebar.project': 'Project',
+  'sidebar.liveVoicePending': 'Voice chat',
+  'sidebar.project': 'Workspaces',
   'sidebar.pinnedSessions': 'Pinned',
+  'sidebar.sessionSort': 'Sort sessions',
+  'sidebar.sessionDisplay': 'Display options',
+  'sidebar.rowLayout': 'Session layout',
+  'sidebar.compactRows': 'Compact',
+  'sidebar.detailedRows': 'Detailed',
+  'sidebar.groupBy': 'Group by',
+  'sidebar.groupWorkspace': 'Workspace',
+  'sidebar.groupActivityDate': 'Activity date',
+  'sidebar.groupThisWeek': 'This week',
+  'sidebar.groupLast30Days': 'Last 30 days',
+  'sidebar.groupOlder': 'Older',
+  'sidebar.recentConversations': 'Recent conversations',
+  'sidebar.sortBy': 'Sort by',
+  'sidebar.sortActivity': 'Recent activity',
+  'sidebar.sortQuestion': 'Last question',
+  'sidebar.workspaceFilter': 'Workspace',
+  'sidebar.filterAll': 'All',
+  'sidebar.restoreDefaults': 'Restore defaults',
+  'sidebar.recentSessions': 'Recent',
+  'sidebar.standalonePinUnavailable':
+    'Pinning no-workspace sessions is not supported yet.',
   'sidebar.workspaceSelectLabel': 'Workspace',
+  'sidebar.noWorkspace': 'No workspace',
+  'sidebar.liveSessions': 'Live sessions',
+  'sidebar.noWorkspaceSessions': 'No-workspace sessions',
   'sidebar.copySessionId': 'Copy session ID',
   'sidebar.copySessionIdFailed': 'Failed to copy session ID',
   'sidebar.sessionIdCopied': 'Session ID copied',
+  'sidebar.copySessionLink': 'Copy session link',
+  'sidebar.sessionLinkCopied': 'Session link copied',
+  'sidebar.sessionLinkCopyFailed': 'Failed to copy session link',
+  'sidebar.actionBusy': 'Action in progress',
+  'sidebar.pullRequests': 'Pull requests',
+  'sidebar.sessionDetails': 'Session details',
   'sidebar.workspaceUntrusted': 'untrusted',
+  'sidebar.manageWorkspaces': 'Manage workspaces…',
+  'sidebar.collapseAllWorkspaces': 'Collapse all workspaces',
+  'sidebar.expandAllWorkspaces': 'Expand all workspaces',
+  'sidebar.workspaceOrderError':
+    'Could not load or save workspace order. Reload and try again.',
   'sidebar.workspaceReadOnly': 'read-only',
   'sidebar.workspaceTrustToOpen': 'Trust this workspace to open the session.',
   'sidebar.addWorkspace': 'Add workspace',
@@ -1311,15 +2961,16 @@ const EN: Messages = {
     'The daemon response was interrupted. Check the refreshed workspace list before creating another workspace.',
   'sidebar.scratchOutcomeRefresh': 'Refresh workspace list',
   'sidebar.scratchOutcomeAcknowledge': 'I checked the workspace list',
-  'sidebar.addWorkspaceTitle': 'Add Workspace',
+  'sidebar.addWorkspaceTitle': 'Add workspace',
   'sidebar.addWorkspacePath': 'Directory path',
   'sidebar.addWorkspaceBrowse': 'Browse…',
+  'sidebar.addWorkspaceBrowsing': 'Choosing directory…',
   'sidebar.addWorkspaceBrowseError':
-    'Unable to open the system folder picker. Enter an absolute path instead.',
+    'Unable to open the folder picker. Enter an absolute path instead.',
   'sidebar.addWorkspaceDisplayName': 'Display name (optional)',
   'sidebar.addWorkspaceDisplayNameHint':
     'Shown in Web Shell; the directory path remains the workspace identity.',
-  'sidebar.addWorkspaceRegister': 'Register',
+  'sidebar.addWorkspaceRegister': 'Add workspace',
   'sidebar.addWorkspaceCancel': 'Cancel',
   'sidebar.addWorkspaceError': 'Failed to add workspace',
   'sidebar.addWorkspaceBusyError': 'Another workspace operation is in progress',
@@ -1327,21 +2978,145 @@ const EN: Messages = {
     'The daemon did not confirm persistent workspace registration',
   'sidebar.addWorkspaceRefreshError':
     'Workspace added, but the workspace list could not be refreshed',
-  'sidebar.addWorkspaceAbsError': 'Path must be absolute',
-  'sidebar.addWorkspaceHint': 'Enter the absolute path to a project directory.',
+  'sidebar.addWorkspaceAbsError':
+    'Enter an absolute path or an SSH workspace URL.',
+  'sidebar.addWorkspaceHint':
+    'Enter a local absolute path or ssh://user@host/absolute/project. SSH requires key authentication, a trusted host key and Python 3 on the remote computer. Shell commands also require Bash; Qwen is not required there.',
   'sidebar.addWorkspaceSuggestions': 'Directory suggestions',
   'sidebar.addWorkspacePersist': 'Keep after daemon restart',
   'sidebar.addWorkspacePersistHint':
     'Persist this workspace registration in the daemon configuration.',
   'sidebar.addWorkspaceAdding': 'Adding…',
+  'sidebar.addWorkspaceSource': 'Source',
+  'sidebar.addWorkspaceSourceDirectory': 'Existing directory',
+  'sidebar.addWorkspaceSourceGit': 'Git repository',
+  'sidebar.gitCloneUrl': 'Repository URL',
+  'sidebar.gitCloneUrlPlaceholder': 'https://github.com/org/repo.git',
+  'sidebar.gitCloneUrlHint':
+    'Public URLs, SSH-agent addresses, and URLs that carry their own token work. The daemon passes the token to Git and never writes it into the cloned repository; Git credentials configured on the host are not used.',
+  'sidebar.gitCloneTarget': 'Clone into',
+  'sidebar.gitCloneTargetPlaceholder': '/absolute/path/for/new/repo',
+  'sidebar.gitCloneTargetHint':
+    'An absolute path that does not exist yet. Its parent directory must already exist.',
+  'sidebar.gitCloneTargetSuggestHint':
+    'Type a parent path to pick from its subfolders.',
+  'sidebar.gitCloneSubmit': 'Clone and add',
+  'sidebar.gitCloneProgress': (vars) => `Cloning… ${vars?.percent}%`,
+  'sidebar.gitCloneProgressLabel': 'Clone progress',
+  'sidebar.gitCloneCancel': 'Cancel clone',
+  'sidebar.gitCloneCancelled': 'Clone cancelled.',
+  'sidebar.gitCloneFailed': 'Clone failed',
+  'sidebar.gitCloneInvalidInput':
+    'Enter a Git URL and an absolute target path.',
+  'sidebar.gitCloneInvalidTarget': 'Enter an absolute target path.',
+  'sidebar.gitCloneUnknown':
+    'Could not confirm the clone result. Check the workspace list before cloning again.',
+  'sidebar.gitCloneJobGone':
+    'This clone job is no longer available, so its result cannot be confirmed. Check the workspace list or whether the target exists before cloning again.',
+  'sidebar.gitCloneRecheck': 'Check again',
+  'sidebar.gitCloneBack': 'Back',
+  'sidebar.gitCloneRegisterRetry': (vars) =>
+    `Cloned to ${vars?.path}. Submit to register it.`,
+  'workspaceHost.source': 'Folder source',
+  'workspaceHost.thisComputer': 'This computer',
+  'workspaceHost.folderOn': (vars) => `Folder on ${vars?.address}`,
+  'workspaceHost.folderOnThisComputer': 'Folder on this computer',
+  'workspaceHost.browseHint':
+    'Choose a folder below, or type an absolute path.',
+  'workspaceHost.parent': 'Parent folder',
+  'workspaceHost.addFolder': 'Add this folder',
+  'workspaceHost.noFolders': 'No subfolders in this directory.',
+  'workspaceHost.folderListError':
+    'Could not read folders from this computer. Check the path or connection.',
+  'workspaceHost.navigationUnavailable':
+    'Browser storage is unavailable, so the remote folder flow cannot continue safely.',
+  'workspaceHost.unsupported':
+    'This computer does not support adding workspaces.',
+  'workspaceHost.loadingFolders': 'Loading folders from this computer…',
+  'workspaceHost.connectionError':
+    'Could not load workspace capabilities from this computer.',
+  'workspaceDirectories.title': 'Workspace directories',
+  'workspaceDirectories.description':
+    'Tools can read and edit these directories in addition to the workspace root. New sessions inherit this list.',
+  'workspaceDirectories.warning':
+    'Adding a directory widens file access beyond the workspace root. Only add directories you trust.',
+  'workspaceDirectories.primary': 'Primary',
+  'workspaceDirectories.empty': 'No extra directories.',
+  'workspaceDirectories.add': 'Add directory',
+  'workspaceDirectories.addTitle': 'Add directory to workspace',
+  'workspaceDirectories.addSubmit': 'Add directory',
+  'workspaceDirectories.pathHint':
+    'Enter an absolute path on the machine running this workspace.',
+  'workspaceDirectories.remove': 'Remove directory',
+  'workspaceDirectories.loading': 'Loading directories…',
+  'workspaceDirectories.loadFailed':
+    'Could not load the workspace directories.',
+  'workspaceDirectories.removeFailed': 'Could not remove the directory',
   'sidebar.removeWorkspace': 'Remove workspace',
   'sidebar.workspaceActions': 'Workspace actions',
+  'sidebar.renameWorkspace': 'Rename…',
+  'sidebar.renameWorkspaceTitle': 'Rename workspace',
+  'sidebar.workspaceNamePrompt': 'Display name',
+  'sidebar.workspaceNameHint': 'Leave empty to show the folder name.',
+  'sidebar.workspaceNameInvalid': 'Names cannot contain control characters.',
+  'sidebar.renameWorkspaceFailed': 'Failed to rename workspace',
+  'sidebar.copyWorkspacePath': 'Copy path',
+  'sidebar.copyWorkspacePathFailed': 'Failed to copy workspace path',
+  'sidebar.openWorkspaceFolder': 'Open folder',
+  'sidebar.openWorkspaceFolderFailed': 'Failed to open the workspace folder',
+  'sidebar.openWorkspaceFolderOpened': 'Opened the workspace folder',
+  'sidebar.openWorkspaceTerminal': 'Open terminal',
+  'sidebar.openWorkspaceTerminalFailed': 'Failed to open a terminal',
+  'sidebar.openWorkspaceTerminalOpened': 'Opened a terminal at the workspace',
+  'sidebar.manageWorkspace': 'Manage',
+  'sidebar.trustWorkspace': 'Trust workspace',
+  'sidebar.trustingWorkspace': 'Trusting…',
+  'sidebar.reloadWorkspace': 'Reload runtime',
+  'sidebar.reloadWorkspaceFailed': 'Failed to reload workspace runtime',
+  'sidebar.workspaceCount': (v) => `${v?.count ?? 0} workspaces`,
+  'sidebar.sessionsRunning': (v) =>
+    `${v?.count ?? 0} running session${v?.count === 1 ? '' : 's'}`,
+  'sidebar.sessionsAttention': (v) =>
+    `${v?.count ?? 0} session${v?.count === 1 ? '' : 's'} waiting for you`,
+  'sidebar.sessionsTotal': (v) =>
+    `${v?.count ?? 0}${v?.truncated ? '+' : ''} session${v?.count === 1 && !v?.truncated ? '' : 's'}`,
+  'sidebar.overview.sessions': 'Sessions',
+  'sidebar.overview.mcp': 'MCP',
+  'sidebar.overview.skills': 'Skills',
+  'sidebar.overview.extensions': 'Extensions',
+  'sidebar.overview.channels': 'Channels',
+  'sidebar.overview.context': 'Context',
+  'sidebar.overview.hooks': 'Hooks',
+  'sidebar.overview.settings': 'Settings',
+  'sidebar.overview.mcpDetail': (v) =>
+    `${v?.connected ?? 0} of ${v?.configured ?? 0} connected` +
+    (Number(v?.failed) > 0 ? `, ${v?.failed} failed` : '') +
+    (Number(v?.disabled) > 0 ? `, ${v?.disabled} disabled` : ''),
+  'sidebar.overview.skillsDetail': (v) =>
+    `${v?.enabled ?? 0} of ${v?.total ?? 0} enabled`,
+  'sidebar.overview.extensionsDetail': (v) =>
+    `${v?.active ?? 0} of ${v?.total ?? 0} active`,
+  'sidebar.overview.channelsDetail': (v) =>
+    `${v?.connected ?? 0} of ${v?.configured ?? 0} connected` +
+    (Number(v?.failed) > 0 ? `, ${v?.failed} failed` : ''),
+  'sidebar.overview.contextDetail': (v) =>
+    `${v?.files ?? 0} context file${v?.files === 1 ? '' : 's'}, ${v?.rules ?? 0} rule${v?.rules === 1 ? '' : 's'}`,
+  'sidebar.overview.hooksDetail': (v) =>
+    `${v?.count ?? 0} hook${v?.count === 1 ? '' : 's'}`,
+  'sidebar.overview.hooksDisabled': (v) =>
+    `${v?.count ?? 0} hook${v?.count === 1 ? '' : 's'} (disabled)`,
+  'sidebar.overview.hooksUntrusted': (v) =>
+    `${v?.count ?? 0} hook${v?.count === 1 ? '' : 's'}, ${v?.untrusted ?? 0} not loaded (folder not trusted). Enable security.folderTrust.enabled and trust the folder, or run qwen interactively to review.`,
+  'sidebar.overview.hooksBroken': (v) =>
+    `${v?.count ?? 0} hook${v?.count === 1 ? '' : 's'}, ${v?.broken ?? 0} broken. Open Hooks management to disable or fix them.`,
+  'sidebar.overview.openFacet': (v) =>
+    `Manage ${v?.facet ?? ''} for ${v?.workspace ?? ''}: ${v?.detail ?? ''}`,
   'sidebar.forceRemoveWorkspace': 'Force remove',
-  'sidebar.removeWorkspaceTitle': 'Remove Workspace',
+  'sidebar.removeWorkspaceTitle': 'Remove workspace',
   'sidebar.removeWorkspaceConfirm': (v) =>
-    `Remove the runtime and persistent registration for “${v?.name ?? ''}”? Files, settings, and session history will not be deleted.`,
+    `Remove the runtime and persistent registration for “${v?.['name'] ?? ''}”? Files, settings, and session history will not be deleted.`,
   'sidebar.removeWorkspaceBusy': (v) =>
-    `“${v?.name ?? ''}” still has active runtime resources. Force removal will terminate them.`,
+    `“${v?.['name'] ?? ''}” still has active runtime resources. Force removal will terminate them.`,
   'sidebar.removeWorkspaceCurrentSession':
     'Switch to another workspace or close the current session before forcing removal.',
   'sidebar.removeWorkspaceInProgress':
@@ -1358,23 +3133,76 @@ const EN: Messages = {
   'sidebar.removeWorkspaceVoiceSessions': (v) =>
     `Voice sessions: ${v?.count ?? 0}`,
   'sidebar.noSessions': 'No sessions.',
-  'sidebar.projectFallback': 'Project',
+  'sidebar.untitledSession': 'Untitled session',
+  'user.sentFrom': (v) => `From ${v?.workspace ?? ''} · ${v?.session ?? ''}`,
+  'user.sentTo': (v) => `To ${v?.workspace ?? ''} · ${v?.session ?? ''}`,
+  'user.sentFromParent': (v) => `Parent session · ${v?.session ?? ''}`,
+  'user.sentFromParentWorkspace': (v) =>
+    `Parent session · ${v?.workspace ?? ''} · ${v?.session ?? ''}`,
+  'user.sentFromByPerson': 'Sent by person',
+  'sidebar.projectFallback': 'Workspace',
   'sidebar.sessionsOverview': 'Session Overview',
   'sidebar.splitView': 'Split View',
+  'sidebar.addToSplitView': 'Add to Split View',
+  'sidebar.splitAtCapacity': (v) =>
+    `Split View already shows ${v?.max ?? 6} sessions — close a pane to add another`,
+  'sidebar.splitAlreadyOpen': 'This session is already open in Split View',
+  'sidebar.splitCurrentDisabled':
+    'The current session cannot be added while Split View is closed',
   'sidebar.settings': 'Settings',
+  'update.button': 'Update',
+  'update.restarting': 'Restarting…',
+  'update.readyTitle': (v) => `Update to v${v?.version} and restart`,
+  'update.manualTitle': (v) => `Update to v${v?.version} (manual)`,
+  'update.manualHint':
+    'This installation cannot be updated from the Web Shell. Update guidance:',
+  'update.failed':
+    'Update could not finish. Check the service connection and retry.',
+
   'sidebar.daemonStatus': 'Daemon Status',
   'sidebar.scheduledTasks': 'Scheduled Tasks',
+  'sidebar.workflows': 'Workflows',
   'sidebar.goals': 'Goals',
+  'sidebar.prWatches': 'PR watches',
   'sidebar.themeLight': 'Switch to light theme',
   'sidebar.themeDark': 'Switch to dark theme',
   'sidebar.collapse': 'Collapse',
   'sidebar.expand': 'Expand',
   'sidebar.showAllSessions': 'Show all',
-  'sidebar.collapseProject': 'Collapse project',
-  'sidebar.expandProject': 'Expand project',
+  'sidebar.showMoreSessions': (v) => `Show ${v?.['count'] ?? 0} more`,
+  'sidebar.subSessions': (v) => plural(v?.['count'], 'sub-session'),
+  'sidebar.parentSession': 'Parent session',
+  'sidebar.parentSessionNamed': (v) => `Parent: ${v?.['name'] ?? ''}`,
+  'sidebar.subSessionStatusError': 'Error',
+  'sidebar.collapseProject': 'Collapse workspace',
+  'sidebar.expandProject': 'Expand workspace',
   'sidebar.search': 'Search sessions',
   'sidebar.searchPlaceholder': 'Search sessions',
+  'sidebar.searchResults': 'Sessions',
+  'sidebar.searchLoading': 'Searching sessions…',
+  'sidebar.searchEmpty': 'No sessions found',
+  'sidebar.searchEmptyHint':
+    'Try a different title or a phrase from a conversation.',
+  'sidebar.searchRecentEmpty': 'Your recent sessions will appear here.',
+  'sidebar.searchPartialFailure': 'Some sessions could not be searched.',
+  'sidebar.searchStageMetadata': 'Matching titles, branches and PRs',
+  'sidebar.searchStageContent': 'Searching conversations',
+  'sidebar.searchWorkspaceProgress': (v) =>
+    `${v?.['completed'] ?? 0}/${v?.['total'] ?? 0} workspaces`,
+  'sidebar.searchFileProgress': (v) =>
+    `${v?.['scanned'] ?? 0}/${v?.['total'] ?? 0} files`,
+  'sidebar.searchStop': 'Stop',
+  'sidebar.searchStopped': 'Search stopped.',
+  'sidebar.searchTimedOut':
+    'Some workspaces timed out, so their results are partial.',
+  'sidebar.searchTruncated':
+    'Only the 200 most recent sessions per workspace are searched.',
+  'sidebar.searchScopeAll': 'All workspaces',
+  'sidebar.searchScopeCurrent': 'Current workspace',
+  'sidebar.searchNavigate': 'Navigate',
+  'sidebar.searchOpen': 'Open',
   'sidebar.rename': 'Rename',
+  'sidebar.branch': 'Branch chat',
   'sidebar.export': 'Export conversation record',
   'sidebar.exportFailed': 'Failed to export session',
   'sidebar.delete': 'Delete',
@@ -1382,30 +3210,113 @@ const EN: Messages = {
   'sidebar.unarchive': 'Restore',
   'sidebar.moreActions': 'More actions',
   'sidebar.archiveCurrentDisabled': 'The current session cannot be archived',
+  'sidebar.archiveRunningDisabled':
+    'A running session cannot be archived; archiving would stop its work',
+  'sidebar.deleteRunningDisabled':
+    'A session with background work cannot be deleted; deleting would stop it',
   'sidebar.archivedTitle': 'Archived',
+  'sidebar.standaloneLoadFailed': 'Failed to load recent conversations',
+  'sidebar.standaloneActionFailed': 'Conversation action failed',
+  'sidebar.standaloneDeleteConfirm':
+    'Delete this conversation and its private files?',
+  'sidebar.standaloneCleanupPending':
+    'The conversation was deleted. Private file cleanup will finish automatically.',
   'sidebar.archivedEmpty': 'No archived sessions.',
   'sidebar.archiveFailed': 'Failed to archive session',
   'sidebar.unarchiveFailed': 'Failed to restore session',
-  'sidebar.loadingSessions': 'Loading sessions...',
   'sidebar.loadFailed': 'Failed to load sessions. Click to retry.',
   'sidebar.renameFailed': 'Failed to rename session',
+  'sidebar.renameAiSuggest': 'Generate title with AI',
+  'sidebar.renameAiSuggesting': 'Generating title…',
+  'sidebar.renameAiSuggestEmpty': 'Not enough conversation to generate a title',
+  'sidebar.renameAiSuggestTooLarge':
+    'Conversation is too large to generate a title',
+  'sidebar.renameAiSuggestNoModel':
+    'No fast model is available. Configure one in model settings, then try again.',
+  'sidebar.renameAiSuggestRateLimited':
+    'The fast model is rate limited or out of quota. Try again later or choose another fast model in model settings.',
+  'sidebar.renameAiSuggestAuthError':
+    'The fast model rejected authentication. Check its API key or choose another fast model in model settings.',
+  'sidebar.renameAiSuggestNetworkError':
+    'Could not reach the fast model endpoint. Check the network or endpoint and try again.',
+  'sidebar.renameAiSuggestTimeout':
+    'The fast model timed out. Try again or choose another fast model in model settings.',
+  'sidebar.renameAiSuggestInvalidResponse':
+    'The fast model returned an unusable response. Try again or choose another fast model in model settings.',
+  'sidebar.renameAiSuggestFailed': 'Failed to generate title',
   'sidebar.deleteFailed': 'Failed to delete session',
-  'sidebar.newSessionFailed': 'Failed to create a new chat',
+  'sidebar.newSessionFailed': 'Failed to create a new session',
   'sidebar.switchFailed': 'Failed to switch session',
-  'sidebar.currentDeleteDisabled': 'Current session cannot be deleted',
+  'sidebar.currentDeleteDisabled':
+    'The current session is running and cannot be deleted',
+  'sidebar.currentStandaloneDeleteDisabled':
+    'Open another chat first to delete the current no-workspace session',
   'sidebar.deleteConfirmDescription': (v) =>
-    `Delete "${v?.name ?? ''}"? This cannot be undone.`,
+    `Delete "${v?.['name'] ?? ''}"? This cannot be undone.`,
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : {
+        'sidebar.deleteConfirmWorktreeHint':
+          'Managed worktrees are removed automatically when clean; worktrees with uncommitted changes stay on disk.',
+      }),
   'sidebar.clients': (v) => `${v?.count ?? 0} client(s)`,
   'sidebar.running': 'Running',
+  'retryStatus.compact': (v) => {
+    const reason = v?.['reason'];
+    return `Retrying (${v?.attempt ?? 0}/${v?.maxRetries ?? 0}${reason ? ` · ${reason}` : ''})`;
+  },
+  'sidebar.activeWork': 'Active work',
+  'sidebar.activityUnknown': 'Background activity unknown',
   'sidebar.waitingForApproval': 'Waiting for approval',
+  'sidebar.waitingForApprovalShort': 'Approval',
   'sidebar.sessionPr': (v) => `Pull Request #${v?.number ?? ''}`,
   'sidebar.sessionPrMultiple': (v) =>
     `Pull Request #${v?.number ?? ''} (${v?.count ?? 0} total)`,
+  'sidebar.sessionPrOpenExternal': (v) =>
+    `Open pull request #${v?.number ?? ''} on GitHub`,
+  'sidebar.sessionGoal': (v) =>
+    `Goal: ${v?.status ?? ''} — ${v?.objective ?? ''}`,
+  'sidebar.sessionPrStateMerged': 'Merged',
+  'sidebar.sessionPrStateClosed': 'Closed',
+  'sidebar.sessionIssue': (v) => `Issue #${v?.number ?? ''}`,
+  'sidebar.sessionIssueStateCompleted': 'Completed',
+  'sidebar.sessionIssueStateNotPlanned': 'Not planned',
   'sidebar.userInputNeeded': 'User input needed',
+  'sidebar.userInputNeededShort': 'Input',
+  'sidebar.continuationNeeded': 'Continue execution needed',
+  'sidebar.continuationNeededShort': 'Continue',
   'sidebar.completedUnread': 'Finished',
   'sidebar.pin': 'Pin',
+  'sidebar.selectSessions': 'Select sessions',
+  'sidebar.exitSelection': 'Exit selection',
+  'sidebar.selectedSessions': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'session' : 'sessions'} selected`,
+  'sidebar.selectAll': 'Select all',
+  'sidebar.deselectAll': 'Deselect all',
+  'sidebar.selectAllInWorkspace': (v) =>
+    `Select all visible sessions in ${v?.['name'] ?? ''}`,
+  'sidebar.deselectAllInWorkspace': (v) =>
+    `Deselect all visible sessions in ${v?.['name'] ?? ''}`,
+  'sidebar.bulkDeleteConfirmTitle': (v) =>
+    v?.count === 1 ? 'Delete 1 session?' : `Delete ${v?.count ?? 0} sessions?`,
+  'sidebar.bulkDeleteConfirmDescription': (v) =>
+    v?.count === 1
+      ? '1 selected session and its conversation history will be permanently deleted. This cannot be undone.'
+      : `${v?.count ?? 0} selected sessions and their conversation history will be permanently deleted. This cannot be undone.`,
+  'sidebar.bulkDeleteIncludesCurrent':
+    'Includes the current conversation, which will be closed after deletion.',
+  'sidebar.bulkDeleteSkippedNote': (v) =>
+    v?.count === 1
+      ? '1 selected session is running or cannot be deleted and will be skipped.'
+      : `${v?.count ?? 0} selected sessions are running or cannot be deleted and will be skipped.`,
   'sidebar.unpin': 'Unpin',
   'sidebar.sessionGroup': 'Group',
+  'sidebar.moveToWorkspace': 'Move to workspace…',
+  'sidebar.moveToWorkspaceHint':
+    "The conversation continues in the chosen workspace and runs its tools there. It leaves this workspace's groups.",
+  'sidebar.moveToWorkspaceFailed': 'Could not move the session',
+  'sidebar.moveRunningDisabled':
+    'Wait for the session to finish before moving it',
   'sidebar.groupFilter': 'Session group',
   'sidebar.groupAll': 'All',
   'sidebar.groupPinned': 'Pinned',
@@ -1416,7 +3327,7 @@ const EN: Messages = {
   'sidebar.groupDelete': 'Delete group',
   'sidebar.groupColor': 'Group color',
   'sidebar.groupNamePrompt': 'Group name',
-  'sidebar.groupDeleteConfirm': (v) => `Delete group "${v?.name ?? ''}"?`,
+  'sidebar.groupDeleteConfirm': (v) => `Delete group "${v?.['name'] ?? ''}"?`,
   'sidebar.groupsLoadFailed': 'Failed to load session groups',
   'sidebar.groupCreateFailed': 'Failed to create group',
   'sidebar.groupAssignFailedAfterCreate':
@@ -1434,12 +3345,7 @@ const EN: Messages = {
   'sidebar.groupColor.picker': 'Choose custom group color',
   'sidebar.groupColor.hex': 'Hex color',
   'sidebar.groupColor.invalid': 'Enter a six-digit Hex color such as #416ef5.',
-  'quickKeys.cursor': 'Move cursor',
-  'quickKeys.escape': 'Cancel run',
-  'quickKeys.history': 'History',
   'quickKeys.retry': 'Retry failed',
-  'quickKeys.searchHistory': 'Search history',
-  'quickKeys.tab': 'Accept completion',
   'error.unsupportedTheme':
     'Unsupported theme. Use /theme light or /theme dark.',
   'queue.delete': 'Delete',
@@ -1448,6 +3354,12 @@ const EN: Messages = {
   'queue.cleared': 'Queue cleared.',
   'queue.deleteTip': 'Remove from queue',
   'queue.editTip': 'Remove from queue and edit again',
+  'queue.shellEdit': 'Edit shell command',
+  'queue.shellEditTip': 'Remove from queue and fill into the input',
+  'queue.shellDelete': 'Remove shell command',
+  'queue.shellDeleteTip': 'Remove this queued shell command',
+  'shellHistory.quickLabel': 'Recent shell commands',
+  'shellHistory.quickHint': 'Click to fill into the input for editing',
   'queue.submitting': 'Submitting...',
   'queue.midTurnQueued': 'Queued...',
   'queue.serverQueued': 'Queued on server...',
@@ -1459,11 +3371,6 @@ const EN: Messages = {
     'This restored queue summary cannot recover its original attachments.',
   'queue.admissionUnknown':
     'Delivery is uncertain. Check the session before trying again.',
-  'queue.restoreUnknown': 'Restore local copy',
-  'queue.discardUnknown': 'Discard local copy',
-  'queue.continueEditing': 'Continue editing',
-  'queue.continueEditingConfirm':
-    'The prompt may already be running. Continue editing only if you accept the risk of sending it twice.',
   'queue.commandBlocked':
     "Slash commands can't be queued while a turn is running.",
   'queue.commandGoalBlocked':
@@ -1477,11 +3384,21 @@ const EN: Messages = {
       : `${count} queued shell commands will not run.`;
   },
   'queue.queueFailed': 'Failed to queue message',
+  'queue.attachmentCleanupFailed': 'Failed to discard uploaded attachments',
   'queue.deleteFailed': 'Failed to move message out of queue',
   'queue.editFailed': 'Failed to edit queued message',
   'queue.insertFailed': 'Failed to insert queued message',
   'queue.insertTip': 'Insert into the current turn',
   'queue.insertCommandDisabled': 'Commands cannot be inserted mid-turn',
+  'queue.sendNow': 'Send now',
+  'queue.sendAll': 'Send all now',
+  'queue.thisTurn': 'This turn',
+  'queue.midTurnCount': (v) => `${v?.count} queued for this turn`,
+  'queue.sendNowTip':
+    'Send queued messages now. May interrupt the current response or tools. Eligible shell commands continue in the background.',
+  'queue.sendNowFailed': 'Failed to send queued messages now',
+  'queue.dragToReorder': 'Drag to reorder',
+  'queue.reorderFailed': 'Failed to reorder queued messages',
   'queue.footer':
     'Press ↑ to edit the latest queued message · Esc to clear queue',
   'queue.imageCount': (v) => `(+${v?.count ?? 0} images)`,
@@ -1518,6 +3435,27 @@ const EN: Messages = {
   'retry.hint': 'Press Ctrl+Y to retry or click to retry',
   'retry.none': 'No failed request to retry.',
   'system.taskNotification': 'Task notification',
+  'background.result': 'Background result',
+  'background.agent': 'Background agent',
+  'background.running': 'Background tasks running',
+  'background.task': 'Background task',
+  'background.peer': 'Cross-session message',
+  'background.details': 'View details',
+  'background.processing': (v) => `Processing ${v?.label ?? ''} results`,
+  'background.peerFrom': (v) => `From another session (${v?.who ?? ''})`,
+  'background.peerController': (v) => `Controller (${v?.who ?? ''})`,
+  'background.peerProcess': (v) => `Process (${v?.who ?? ''})`,
+  'background.source': 'Source',
+  'background.pending': 'Awaiting processing',
+  'background.pendingCompact': 'Pending',
+  'background.rounds.shell': (v) => `${v?.count ?? 0} background shell rounds`,
+  'background.rounds.monitor': (v) => `${v?.count ?? 0} monitor rounds`,
+  'background.rounds.agent': (v) => `${v?.count ?? 0} background agent rounds`,
+  'background.rounds.workflow': (v) =>
+    `${v?.count ?? 0} background workflow rounds`,
+  'background.rounds.generic': (v) => `${v?.count ?? 0} background rounds`,
+  'background.rounds.expand': 'Expand background rounds',
+  'background.rounds.collapse': 'Collapse background rounds',
   'system.taskCompleted': 'Background task completed',
   'system.taskFailed': 'Background task failed',
   'system.taskCancelled': 'Background task cancelled',
@@ -1554,6 +3492,7 @@ const EN: Messages = {
   'notification.agent.cancelled': (v) =>
     `Background agent "${v?.description ?? ''}" was cancelled.`,
   'branch.failed': 'Failed to branch session.',
+  'branch.openFailed': 'The branch was created. Open it from the session list.',
   'branch.stale':
     'This response is no longer on the active history path. The transcript has been refreshed.',
   'branch.staleRefreshFailed':
@@ -1561,12 +3500,24 @@ const EN: Messages = {
   'branch.staleUnsupported':
     'This response is no longer on the active history path. Branching from this point is not supported by the current session.',
   'branch.success': (v) =>
-    `Copied session. New session name: "${v?.name ?? ''}". Switched to the new session.`,
+    `Copied session. New session name: "${v?.['name'] ?? ''}". Switched to the new session.`,
+  'branch.dialog.title': 'Branch session',
+  'branch.dialog.current.title': 'Current workspace',
+  'branch.dialog.current.description':
+    'Copy the conversation and continue using the current checkout.',
+  'branch.dialog.worktree.title': 'New worktree',
+  'branch.dialog.worktree.description':
+    'Create an isolated checkout from the current Git HEAD. Files are not restored to the state of this response.',
+  'branch.dialog.cancel': 'Cancel',
+  'branch.dialog.confirm': 'Branch',
+  'branch.dialog.creating': 'Creating…',
+  'branch.worktreeActivationFailed':
+    'The branched session was created, but its worktree could not be opened automatically. Reopen it from the session list.',
   'fork.empty': 'Please provide a directive. Usage: /fork <directive>',
   'fork.failed': (v) => `Failed to launch fork: ${v?.reason ?? ''}`,
   'fork.notStarted': 'Background agent was not launched.',
   'fork.started': (v) =>
-    `Started background agent: "${v?.name ?? ''}". Track it in background tasks.`,
+    `Started background agent: "${v?.['name'] ?? ''}". Track it in background tasks.`,
   'command.hidden': 'This command is not available.',
   'help.shortcut.approvals': 'Cycle approval modes',
   'help.shortcut.cancel': 'Close dialogs or cancel operation',
@@ -1579,7 +3530,78 @@ const EN: Messages = {
     'Model response stream was interrupted. Please retry.',
   'error.loopDetected':
     'The model got stuck while using tools or reached a safety limit, so this turn was stopped. Your session is still open—try a more specific instruction to continue.',
+  'error.loopDetected.explicitCap': (vars) =>
+    `This turn reached the limit of ${vars?.limit} tool calls set by model.maxToolCallsPerTurn, so it was stopped. Your session is still open—raise the limit in your settings, or send a new instruction to continue.`,
+  'error.loopDetected.providerDuplicateId':
+    'The model service sent a tool call that had already run, so this turn was stopped instead of running it again. Your session is still open—send a new message to continue.',
   'shell.command': 'Shell Command',
+  'managed.shell.unavailable':
+    'Shell commands are unavailable for this session.',
+  'managed.shell.idle':
+    'Wait until this session is idle before running a shell command.',
+  'managed.shell.textOnly': 'Enter a command without attachments.',
+  'shell.result.timedOut': 'Timed out',
+  'shell.result.notices': 'Notices',
+  'shell.result.truncated': 'Output preview truncated',
+  'shell.result.outputFiles': 'Output files',
+  'shell.result.output': 'Output',
+  'shell.result.command': 'Command',
+  'shell.result.copy': 'Copy command',
+  'shell.result.details': 'Execution details',
+  'shell.result.directory': 'Directory',
+  'shell.result.timeout': 'Timeout',
+  'shell.result.timeoutMs': (v) => `${v?.milliseconds} ms`,
+  'shell.result.defaultTimeout': 'Use default',
+  'shell.result.exitCode': 'Exit code',
+  'shell.result.signal': 'Signal',
+  'shell.result.pending': 'Pending',
+  'shell.result.elapsed': 'Elapsed',
+  'shell.result.lines': 'Output lines',
+  'shell.result.bytes': 'Output bytes',
+  'shell.result.running': 'Running',
+  'shell.result.completed': 'Completed',
+  'shell.result.success': 'Succeeded',
+  'shell.result.cancelled': 'Cancelled',
+  'shell.result.waiting': 'Waiting for output…',
+  'shell.result.empty': 'No output',
+  'shell.result.unavailable': 'Output is unavailable for this tool call.',
+  'shell.result.exited': (v) => `Exited with code ${v?.code}`,
+  'shell.card.aborted': 'Aborted',
+  'shell.card.timedOut': 'Timed out',
+  'shell.card.failed': 'Failed',
+  'shell.card.exitCode': (v) => `exit ${v?.code}`,
+  'shell.card.rerun': 'Run again',
+  'shell.card.edit': 'Edit command',
+  'shell.card.stop': 'Stop',
+  'shell.card.openTerminal': 'Open in terminal',
+  'shell.card.expand': 'Show all',
+  'shell.card.collapse': 'Show less',
+  'shell.card.copyOutput': 'Copy output',
+  'turnCalls.open': 'View tool calls',
+  'turnCalls.title': 'Tool calls',
+  'turnCalls.count': (v) => `${v?.count ?? 0} tool calls`,
+  'turnCalls.tool': 'Tool call',
+  'turnCalls.elapsed': (v) => `Elapsed: ${v?.duration ?? ''}`,
+  'turnCalls.startedAt': (v) => `Start time: ${v?.time ?? ''}`,
+  'turnCalls.endedAt': (v) => `End time: ${v?.time ?? ''}`,
+  'turnCalls.empty': 'No tool call records for this turn',
+  'turnCalls.arguments': 'Arguments',
+  'turnCalls.result': 'Result',
+  'turnCalls.other': 'Other',
+  'turnCalls.completed': 'Completed',
+  'turnCalls.unknown': 'Unknown status',
+  'turnCalls.loading': 'Loading this turn’s call records…',
+  'turnCalls.loadError': 'Could not load all call records for this turn.',
+  'turnCalls.indexError': 'Could not refresh the prompt list.',
+  'turnCalls.unresolved':
+    'Could not locate this prompt in the session history. Try refreshing.',
+  'turnCalls.running': 'Running',
+  'turnCalls.pending': 'Pending',
+  'turnCalls.cancelled': 'Cancelled',
+  'turnCalls.filter': 'Filter by tool type',
+  'turnCalls.prompt': 'Prompt',
+  'turnCalls.refresh': 'Refresh',
+  'turnCalls.all': 'All tools',
   'help.subcommands': 'subcommands',
   'help.tab.commands': 'Built-in commands',
   'help.tab.custom': 'custom-commands',
@@ -1590,10 +3612,16 @@ const EN: Messages = {
   'slash.category.system': 'System commands',
   'language.changed': (v) => `UI language changed to ${v?.language ?? ''}`,
   'language.current': (v) => `Current UI language: ${v?.language ?? ''}`,
-  'language.invalid': 'Invalid language. Available: en, zh-CN',
+  'language.invalid': `Invalid language. Available: ${WEB_SHELL_LANGUAGES.join(', ')}`,
   'language.options': 'Available options:',
   'language.set': 'Set UI language',
-  'language.usage': 'Usage: /language ui [en|zh-CN]',
+  'language.outputBusy':
+    "The output language can't be changed while the session is busy. Try again when it's idle.",
+  'language.outputGoalBlocked':
+    "The output language can't be changed while a Goal owns this session or its state is still loading.",
+  'language.refreshFailed':
+    'UI language saved, but it could not be fully applied.',
+  'language.usage': `Usage: /language ui [${WEB_SHELL_LANGUAGES.join('|')}] [--project|--global] | output <language>`,
   'localCommand.noSession':
     'No active session yet. Send your first message before using this command.',
   'localCommand.diffNoWorkspace':
@@ -1604,6 +3632,41 @@ const EN: Messages = {
     'No workspace is available yet to show pull requests for.',
   'localCommand.prsUnsupported':
     'This daemon does not support listing pull requests.',
+  'prCommand.usage':
+    'Usage: /pr [number | url | ~number | unbind <number | url>]',
+  'prCommand.noneBound': 'No PRs bound to this session.',
+  'prCommand.boundList': (v) => `Bound PRs: ${v?.list ?? ''}`,
+  'prCommand.invalidRef':
+    'Invalid PR reference. Usage: /pr [number | url | ~number | unbind <number | url>]',
+  'prCommand.resolveFailed': (v) =>
+    `Could not resolve PR #${v?.number ?? ''} via gh. Pass the full PR URL instead.`,
+  'prCommand.ghUnavailable':
+    'GitHub CLI (gh) is unavailable or timed out. Pass the full PR URL to bind without it.',
+  'prCommand.bound': (v) =>
+    `Bound PR #${v?.number ?? ''} to this session: ${v?.url ?? ''}`,
+  'prCommand.alreadyBound': (v) =>
+    `PR #${v?.number ?? ''} is already bound to this session: ${v?.url ?? ''}`,
+  'prCommand.bindFailed': (v) => `Failed to bind PR #${v?.number ?? ''}.`,
+  'prCommand.bindFailedWithMessage': (v) =>
+    `Failed to bind PR #${v?.number ?? ''}: ${v?.message ?? ''}`,
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'prCommand.unbound': (v) =>
+          `Unbound PR #${v?.number ?? ''} from this session: ${v?.url ?? ''}`,
+        'prCommand.notBound': (v) =>
+          `PR #${v?.number ?? ''} is not bound to this session.`,
+        'prCommand.urlMismatch': (v) =>
+          `PR #${v?.number ?? ''} is bound to a different URL on this session: ${v?.url ?? ''}`,
+        'prCommand.unbindFailed': (v) =>
+          `Failed to unbind PR #${v?.number ?? ''}.`,
+        'prCommand.unbindFailedWithMessage': (v) =>
+          `Failed to unbind PR #${v?.number ?? ''}: ${v?.message ?? ''}`,
+        'prCommand.unbindUnsupported':
+          'This daemon does not support unbinding pull requests.',
+      } satisfies Messages)),
+  'prCommand.readFailed': 'Could not read the PR bindings for this session.',
+  'prCommand.attachmentsUnsupported': 'Remove attachments before /pr.',
   'local.agents': 'Manage subagents',
   'local.bug': 'Submit a bug report',
   'local.compress': 'Compress the context into a summary',
@@ -1619,6 +3682,7 @@ const EN: Messages = {
   'local.effort': 'Set reasoning effort for capable models',
   'local.export': 'Export the current session history to a file',
   'local.forget': 'Remove matching entries from managed auto-memory',
+  'local.pr': 'Bind a GitHub pull request to this session',
   'local.hooks': 'Manage Qwen Code hooks',
   'local.importConfig': 'Import MCP servers from Claude configs',
   'local.init': 'Analyze the project and create a QWEN.md file',
@@ -1628,6 +3692,8 @@ const EN: Messages = {
   'local.summary': 'Generate a project summary file',
   'local.workflows':
     'List workflow runs or cooperatively pause/resume a live run',
+  'skilldesc.autofixPr':
+    'Watch a pull request and fix its CI, review feedback and conflicts',
   'skilldesc.batch': 'Run batch operations across many files in parallel',
   'skilldesc.dataviz': 'Design guidance for charts and data visualizations',
   'skilldesc.extensionCreator':
@@ -1635,7 +3701,6 @@ const EN: Messages = {
   'skilldesc.goalDraft':
     'Turn a fuzzy intention into a verifiable /goal objective',
   'skilldesc.loop': 'Run a prompt on a schedule or self-paced wakeups',
-  'skilldesc.newApp': 'Workflow for building a new app from scratch',
   'skilldesc.qcHelper': 'Answer questions about using Qwen Code',
   'skilldesc.review': 'Review changed code for bugs, security, and quality',
   'skilldesc.simplify': 'Clean up recent changes for reuse and simplicity',
@@ -1665,27 +3730,37 @@ const EN: Messages = {
   'local.approvalMode': 'Change approval mode',
   'local.auth': 'Connect an LLM provider',
   'auth.title': 'Connect a Provider',
+  'auth.connectModel': 'Connect model',
+  'auth.required': 'Connect a model before sending your message.',
+  'auth.saved': 'Model configuration saved.',
   'auth.step.group': 'Type',
+  'auth.step.authorization': 'Authorization',
   'auth.step.provider': 'Provider',
   'auth.step.protocol': 'Protocol',
+  'auth.step.api': 'API',
   'auth.step.baseUrl': 'Base URL',
   'auth.step.apiKey': 'API Key',
   'auth.step.models': 'Model IDs',
   'auth.step.advanced': 'Advanced Config',
+  'auth.format': 'API format',
+  'auth.optionalAdvanced': 'Advanced Config (optional)',
+  'auth.reviewConfig': 'Review configuration',
   'auth.protocol.openai': 'OpenAI-compatible',
   'auth.protocol.openaiDesc': 'Standard OpenAI API format (most common)',
   'auth.protocol.anthropic': 'Anthropic-compatible',
   'auth.protocol.anthropicDesc': 'Anthropic Messages API format',
   'auth.protocol.gemini': 'Gemini-compatible',
   'auth.protocol.geminiDesc': 'Google Gemini API format',
+  'auth.api.chatCompletions': 'Chat Completions',
+  'auth.api.responses': 'Responses',
   'auth.apiKeyRequired': 'API key cannot be empty.',
-  'auth.baseUrlInvalid': 'Base URL must start with http:// or https://.',
+  'auth.baseUrlInvalid': 'Enter a valid HTTP or HTTPS URL without credentials.',
   'auth.baseUrlPrompt': 'Enter the API endpoint for this protocol.',
   'auth.baseUrlRequired': 'Base URL cannot be empty.',
   'auth.documentation': 'Documentation',
   'auth.modelsRequired': 'Model IDs cannot be empty.',
   'auth.review': 'Review',
-  'auth.reviewText': 'The following JSON will be saved to settings.json:',
+  'auth.reviewText': 'Review the connection and model settings before saving.',
   'auth.save': 'Save',
   'auth.saving': 'Saving...',
   'auth.termsTitle': 'Terms of Services and Privacy Notice',
@@ -1695,7 +3770,7 @@ const EN: Messages = {
   'auth.advanced.prompt': 'Optional: configure advanced generation settings.',
   'auth.advanced.thinking': 'Enable thinking',
   'auth.advanced.thinkingDesc':
-    'Allows the model to perform extended reasoning before responding.',
+    'Enable extended reasoning. Leave off to use the model default.',
   'auth.advanced.modality': 'Enable modality',
   'auth.advanced.modalityDesc':
     'Enables multimodal input capabilities (image, video, etc.).',
@@ -1705,8 +3780,17 @@ const EN: Messages = {
   'auth.advanced.modalityPdf': 'PDF',
   'auth.advanced.contextWindow': 'Context window',
   'auth.advanced.contextDesc':
-    'Max input tokens (leave empty to auto-detect from model name).',
+    'Context window capacity in tokens. Leave empty to infer the limit from the model ID.',
   'auth.advanced.contextPlaceholder': 'Context window (optional)',
+  'auth.advanced.maxTokens': 'Maximum output tokens',
+  'auth.advanced.maxTokensDesc':
+    'Maximum tokens per response. Leave empty to infer the limit from the model ID.',
+  'auth.advanced.tokenLimitInvalid': (v) =>
+    `${v?.field ?? 'Token limit'} must be a whole number between 1 and 10,000,000.`,
+  'auth.advanced.modalitiesRequired':
+    'Select at least one input type or turn off modality.',
+  'auth.advanced.defaults': 'Use model defaults',
+  'auth.apiKeySet': 'Set (hidden)',
   'local.btw':
     'Ask a quick side question without affecting the main conversation. Usage: /btw <your question>',
   'btw.empty': 'Please provide a question. Usage: /btw <your question>',
@@ -1737,13 +3821,34 @@ const EN: Messages = {
   'local.goal': 'Set a goal and keep working until it is met',
   'local.recap': 'Generate a session recap',
   'recap.label': 'Recap',
+  'recap.title': 'Last turn recap',
+  'recap.lastTurn': 'Latest turn started',
+  'recap.dismiss': 'Dismiss recap',
+  'recap.regenerate': 'Regenerate recap',
   'recap.loading': 'Generating recap...',
   'recap.empty': 'Not enough conversation context for a recap yet.',
   'recap.failed': 'Failed to generate recap',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : {
+        'recap.unavailable': 'No recap available.',
+        'recap.goal': 'Goal (request)',
+        'recap.done': 'Completed',
+        'recap.blocked': 'Blockers',
+        'recap.next': 'Next step',
+        'recap.request': 'Show request',
+        'recap.answer': 'Show answer',
+        'recap.draft': 'Draft next step',
+        'recap.sourceMissing': 'Source no longer available. Run /recap again.',
+        'recap.draftBlocked':
+          'Draft unchanged. Check the source and use an empty message box.',
+      }),
   'rewind.action': 'Rewind',
   'rewind.confirm': 'Confirm rewind',
   'rewind.empty': 'No rewind snapshots are available for this session.',
   'rewind.failed': (v) => `Failed to rewind session: ${v?.reason ?? ''}`,
+  'rewind.identityUnavailable':
+    'This snapshot has no prompt identity to rewind to.',
   'rewind.loading': 'Loading rewind snapshots...',
   'rewind.promptFallback': (v) => `Prompt ${v?.id ?? ''}`,
   'rewind.rewinding': 'Rewinding...',
@@ -1753,7 +3858,7 @@ const EN: Messages = {
   'local.rename': 'Rename current session',
   'rename.empty':
     'Please enter a session name, for example /rename project debugging, or use /rename --auto.',
-  'rename.success': (v) => `Session renamed to ${v?.name ?? ''}`,
+  'rename.success': (v) => `Session renamed to ${v?.['name'] ?? ''}`,
   'local.reset': 'Reset current conversation',
   'local.resume': 'Resume a previous session',
   'local.skills': 'View available skills',
@@ -1928,7 +4033,7 @@ const EN: Messages = {
   'mcp.annotations': 'Annotations',
   'mcp.oauth.server': 'Server',
   'mcp.oauth.starting': (v) =>
-    `Starting OAuth authentication for MCP server '${v?.name ?? ''}'...`,
+    `Starting OAuth authentication for MCP server '${v?.['name'] ?? ''}'...`,
   'mcp.oauth.title': 'OAuth Authentication',
   'mcp.oauth.timeout': 'Authentication timed out. Refresh to check the status.',
   'mcp.oauth.authenticationFailed': 'Authentication failed.',
@@ -1987,16 +4092,15 @@ const EN: Messages = {
   'mcp.runtime.removeNotUpdated':
     'Configuration was deleted, but the current session was not updated.',
   'mcp.discovery.empty': 'No MCP servers are configured.',
-  'mcp.discovery.initializing': 'Initializing MCP servers…',
   'mcp.discovery.timeout':
     'MCP discovery is taking longer than expected. Refresh to check again.',
   'mcp.add.settingsUnavailable': 'Workspace settings are unavailable.',
   'mcp.action.remove': 'Delete',
   'mcp.remove.title': 'Delete MCP Server',
   'mcp.remove.description': (v) =>
-    `Remove MCP server “${v?.name ?? ''}” from this workspace?`,
+    `Remove MCP server “${v?.['name'] ?? ''}” from this workspace?`,
   'mcp.remove.description.global': (v) =>
-    `Remove MCP server “${v?.name ?? ''}” from global settings?`,
+    `Remove MCP server “${v?.['name'] ?? ''}” from global settings?`,
   'mcp.remove.done': (v) => `Deleted ${v?.name ?? 'MCP server'}.`,
   'mcp.remove.notWorkspace':
     'This MCP server is not defined in workspace settings.',
@@ -2006,7 +4110,7 @@ const EN: Messages = {
   'mcp.serverTool': 'Server tool',
   'mcp.servers': (v) => `${v?.count ?? 0} servers`,
   'mcp.configuredServers': 'Configured MCP servers:',
-  'mcp.fromExtension': (v) => `(from ${v?.name ?? ''})`,
+  'mcp.fromExtension': (v) => `(from ${v?.['name'] ?? ''})`,
   'mcp.extensionMcp': 'Extension MCP',
   'mcp.invalidReason': (v) => `invalid: ${v?.reason ?? ''}`,
   'mcp.invalidReasonLabel': 'Reason:',
@@ -2036,15 +4140,17 @@ const EN: Messages = {
   'mcp.shortcut.selectBack': '↑↓ to navigate · Enter to select · Esc to back',
   'mcp.shortcut.selectClose': '↑↓ to navigate · Enter to select · Esc to close',
   'mcp.settings': 'Settings',
-  'mcp.extension': (v) => `Extension: ${v?.name ?? ''}`,
+  'mcp.extension': (v) => `Extension: ${v?.['name'] ?? ''}`,
   'mcp.starting': (v) =>
     `⏳ MCP servers are starting up (${v?.count ?? 0} initializing)...`,
   'mcp.startingNote':
     'Note: First startup may take longer. Tool availability will update automatically.',
-  'mcp.restartSkipped': (v) => `Skipped ${v?.name ?? ''}: ${v?.reason ?? ''}`,
-  'mcp.restarted': (v) => `Restarted ${v?.name ?? ''} in ${v?.duration ?? 0}ms`,
+  'mcp.restartSkipped': (v) =>
+    `Skipped ${v?.['name'] ?? ''}: ${v?.reason ?? ''}`,
+  'mcp.restarted': (v) =>
+    `Restarted ${v?.['name'] ?? ''} in ${v?.duration ?? 0}ms`,
   'mcp.restartEntries': (v) =>
-    `Restarted ${v?.restarted ?? 0}/${v?.total ?? 0} ${v?.name ?? ''} entries${v?.failedReasons ? ` (failed: ${v.failedReasons})` : ''}`,
+    `Restarted ${v?.restarted ?? 0}/${v?.total ?? 0} ${v?.['name'] ?? ''} entries${v?.failedReasons ? ` (failed: ${v.failedReasons})` : ''}`,
   'mcp.source': 'Source',
   'mcp.source.extension': 'Extension',
   'mcp.source.project': 'Project MCP (.mcp.json)',
@@ -2053,6 +4159,8 @@ const EN: Messages = {
   'mcp.status': 'Status',
   'mcp.status.blocked': 'Blocked',
   'mcp.status.authenticating': 'Authenticating',
+  'mcp.status.authenticationFailed': 'Authentication failed',
+  'mcp.status.needsAuthentication': 'Needs authentication',
   'mcp.status.needsApproval': 'Needs approval',
   'mcp.status.rejected': 'Rejected',
   'mcp.status.connected': 'connected',
@@ -2079,6 +4187,8 @@ const EN: Messages = {
   'mcp.userMcp': 'Global MCP',
   'mcp.workingDirectory': 'Working Directory',
   'goal.aborted': 'Goal aborted',
+  'goal.blocked': 'Goal blocked',
+  'goal.usageLimited': 'Goal usage limited',
   'goal.paused': 'Goal paused',
   'goal.achieved': 'Goal achieved',
   'goal.check': 'Goal check',
@@ -2086,6 +4196,8 @@ const EN: Messages = {
   'goal.failed': 'Goal could not be achieved',
   'goal.judge': 'Judge',
   'goal.label': 'Goal',
+  'goal.expandDetails': 'Expand details',
+  'goal.collapseDetails': 'Collapse details',
   'goal.lastCheck': 'Last check',
   'goal.notYetMet': 'not yet met',
   'goal.set': 'Goal set',
@@ -2104,6 +4216,11 @@ const EN: Messages = {
   'goal.turn': (v) => `${v?.count ?? 0} turn`,
   'goal.turnLabel': (v) => `turn ${v?.count ?? 0}`,
   'goal.turns': (v) => `${v?.count ?? 0} turns`,
+  'goal.turnsOfBudget': (v) =>
+    `${v?.count ?? 0} / ${v?.budget ?? 0} ${v?.budget === 1 ? 'turn' : 'turns'}`,
+  'goal.activeOfBudget': (v) => `${v?.used ?? ''} / ${v?.budget ?? ''}`,
+  'goal.tokens': (v) => `${v?.used ?? 0} tokens`,
+  'goal.tokensOfBudget': (v) => `${v?.used ?? 0} / ${v?.budget ?? 0} tokens`,
   'goals.title': 'Goals',
   'goals.subtitle':
     'A goal keeps its session working until the condition is met. Only sessions that are currently loaded appear here — a goal advances only while its session is running.',
@@ -2113,11 +4230,12 @@ const EN: Messages = {
   'goals.empty': 'No active goals. Set one with /goal <condition>.',
   'goals.refresh': 'Refresh',
   'goals.new': 'New goal',
+  'goals.workspace': 'Workspace',
   'goals.newHint':
-    'The goal starts in a new session and runs until its condition holds.',
+    'The goal starts in a new session and runs until its condition holds. For an enforced turn or time ceiling, run /config model.goalMaxTurns=20 or /config model.goalMaxActiveMinutes=30 in the chat; it applies after the daemon restarts, to Goals created afterwards.',
   'goals.condition': 'Condition',
   'goals.conditionPlaceholder':
-    'e.g. `npm test` exits 0 and `npm run lint` reports no warnings (paste the output); do not modify test files; stop as blocked after 20 turns',
+    'e.g. `npm test` exits 0 and `npm run lint` reports no warnings (paste the output); do not modify test files; as model guidance, stop as blocked after 20 turns',
   'goals.cancel': 'Cancel',
   'goals.create': 'Set goal',
   'goals.creating': 'Starting…',
@@ -2131,12 +4249,20 @@ const EN: Messages = {
   'goals.idle': 'Waiting',
   'goals.dropped': (v) =>
     `${v?.count ?? 0} session${Number(v?.count) === 1 ? '' : 's'} could not be reached — any goals they are running are missing from this list.`,
+  'goals.workspacesSkipped': (v) =>
+    `${v?.count ?? 0} workspace${Number(v?.count) === 1 ? '' : 's'} not shown (untrusted or remote).`,
   'goals.notYetEvaluated': 'not yet evaluated',
   'goals.openSessionHint': "Open this goal's session",
+  'goals.viewAll': 'View all goals',
+  'goals.budget.turns': 'Turns',
+  'goals.budget.tokens': 'Tokens',
+  'goals.budget.time': 'Active time',
   'goals.error.emptyCondition': 'Enter a condition for the goal.',
   'goals.error.clearKeyword': (v) =>
     `"${v?.word ?? ''}" clears a goal rather than setting one. Describe the condition to work toward.`,
   'goals.error.createFailed': 'Failed to start the goal',
+  'goals.error.workspaceUnavailable':
+    'The selected workspace is unavailable or untrusted.',
   'goals.error.saveFailed': 'Failed to save the goal',
   'goals.error.goalUnavailable': 'The goal is no longer available.',
   'goals.error.requiresObjective': (v) =>
@@ -2170,7 +4296,8 @@ const EN: Messages = {
   'memory.contentEmpty': 'Memory content is empty.',
   'memory.file': 'Memory file',
   'memory.fileOpen': 'Memory file opened.',
-  'memory.fileTruncated': 'Memory file opened. Content is truncated.',
+  'memory.fileTruncated':
+    'The complete memory file text is unavailable. Editing is disabled.',
   'memory.files': 'Memory Files',
   'memory.footer': 'Enter to confirm · Esc to cancel',
   'memory.footer.back': 'Esc to go back',
@@ -2188,11 +4315,14 @@ const EN: Messages = {
   'memory.openFolderUnsupported':
     'Opening the auto-memory folder is not available from web-shell yet.',
   'memory.placeholder': (v) => `Write ${v?.scope ?? 'memory'} content...`,
-  'memory.project': 'Project',
+  'memory.project': 'Workspace',
   'memory.project.desc': 'Saved to this workspace memory file',
   'memory.refresh': 'Refresh',
   'memory.refresh.desc': 'Reload memory file information',
   'memory.refreshed': 'Memory refreshed.',
+  'memory.refreshFailed': 'Could not refresh memory. Please try again.',
+  'memory.refreshSuperseded':
+    'Memory changed while refreshing. Please try again.',
   'memory.save': 'Save Memory',
   'memory.savedIn': (v) => `Saved in ${v?.path ?? ''}`,
   'memory.saved': (v) =>
@@ -2214,21 +4344,21 @@ const EN: Messages = {
   'mode.name.auto-edit': 'auto-edit',
   'mode.name.auto': 'auto',
   'mode.name.yolo': 'yolo',
+  'plan.toggle.on': 'Plan before executing',
+  'plan.toggle.off': (v) =>
+    `Planning; execute with ${v?.mode} after approval. Click to exit planning.`,
+  'approval.option.executePlan': (v) => `Approve and execute · ${v?.mode}`,
   'mode.label.plan': 'Plan',
-  'mode.label.planReview': 'Plan & Review',
   'mode.label.default': 'Ask Approval',
   'mode.label.auto-edit': 'Auto Edit',
   'mode.label.auto': 'Classifier Approval',
   'mode.label.yolo': 'Full Access',
   'mode.listLabel.plan': 'Plan (plan)',
-  'mode.listLabel.planReview': 'Plan & Review (plan)',
   'mode.listLabel.default': 'Ask Approval (default)',
   'mode.listLabel.auto-edit': 'Auto Edit (auto-edit)',
   'mode.listLabel.auto': 'Classifier Approval (auto)',
   'mode.listLabel.yolo': 'Full Access (yolo)',
   'mode.desc.plan': 'Analyze only, do not modify files or execute commands',
-  'mode.desc.planReview':
-    'Use Plan mode and review its workflow when one is available',
   'mode.desc.default':
     'Ask before running commands, editing files, or accessing external resources',
   'mode.desc.auto-edit':
@@ -2237,6 +4367,8 @@ const EN: Messages = {
     'Evaluate tool risk automatically, run safe actions, and confirm risky ones',
   'mode.desc.yolo': 'Automatically approve all tool calls in trusted contexts',
   'mode.select': 'Approval Mode',
+  'mode.changePending':
+    'A mode change or plan confirmation is pending. Try again when it finishes.',
   'mode.autoApproved': ((v) =>
     v?.tool
       ? `Auto-approved: ${v.tool}`
@@ -2268,20 +4400,50 @@ const EN: Messages = {
   'model.footer': 'Enter select, ↑↓ navigate, Esc close',
   'model.searchHint': 'Press / to search',
   'model.fastHint': 'for suggestions and side tasks',
+  'model.refresh': 'Refresh models',
+  'model.refreshing': 'Refreshing models…',
+  'model.refreshFailed': (v) => `Unable to refresh models: ${v?.error ?? ''}`,
   'model.noMatch': (v) => `No model matching "${v?.query ?? ''}"`,
+  'model.unavailable':
+    'Models are unavailable; the daemon default will be used.',
   'model.none': 'No models available',
   'model.select': 'Select Model',
+  'model.favorites': 'Favorites',
+  'model.recent': 'Recently used',
+  'model.pin': 'Add to favorites',
+  'model.unpin': 'Remove from favorites',
   'model.section': 'Model',
+  'model.search': 'Search models',
   'reasoning.options': 'Options',
   'reasoning.thinking': 'Thinking',
   'reasoning.thinkingOff': 'Thinking Off',
   'reasoning.effort': 'Effort',
+  'reasoning.effort.none': 'Off',
+  'reasoning.effort.default': 'On',
   'reasoning.effort.low': 'Low',
   'reasoning.effort.medium': 'Medium',
+  'reasoning.effort.high': 'High',
   'reasoning.effort.xhigh': 'Extra High',
+  'reasoning.effort.max': 'Max',
   'reasoning.updateFailed': 'Failed to update reasoning options',
   'model.setFast': 'Set Fast Model',
   'model.setVoice': 'Set Voice Model',
+  'auth.purpose.label': 'Model purpose',
+  'auth.purpose.chat': 'Conversation',
+  'auth.purpose.chatHint':
+    'Use this provider for conversation. The current model is retained when it is included in the configuration.',
+  'auth.purpose.image': 'Image generation',
+  'auth.purpose.voice': 'Voice transcription',
+  'auth.purpose.realtime': 'Live Voice',
+  'auth.purpose.imageHint':
+    'Use a DashScope- or MiniMax-compatible HTTPS image-generation endpoint without query or fragment. Adding this model keeps your conversation model.',
+  'auth.purpose.voiceHint':
+    'Use OpenAI Chat Completions with qwen3-asr-flash, qwen3-asr-flash-realtime, fun-asr-realtime, or paraformer-realtime. Adding this model keeps your conversation model.',
+  'model.setAdvisor': 'Set Advisor Model',
+  'model.setImage': 'Set Image Model',
+  'model.useMain': 'Use main model',
+  'model.disabled': 'Disabled',
+
   'model.setVision': 'Set Vision Model',
   'model.switch': 'Switch Model',
   'model.unknown': 'unknown',
@@ -2298,23 +4460,66 @@ const EN: Messages = {
   'parallelAgents.failed': (v) => `${v?.count ?? 0} failed`,
   'skills.actions': 'Skill actions',
   'skills.disable': 'Disable',
+  'skills.disableInWorkspace': 'Disable in this workspace',
   'skills.disabled': 'Skill disabled.',
   'skills.enable': 'Enable',
   'skills.enabled': 'Skill enabled.',
   'skills.install.action': 'Upload',
   'skills.install.description':
     'Install a skill from GitHub, a local folder, or a ZIP archive.',
+  'skills.install.archiveHelp': (v) =>
+    `ZIP: ${v?.compressed ?? ''} MiB compressed, ${v?.expanded ?? ''} MiB extracted, ${v?.entries ?? ''} entries; root SKILL.md up to ${v?.manifest ?? ''} MiB. Installation continues after upload finishes.`,
+  'skills.install.legacyHelp':
+    'Up to 64 MiB total, 32 MiB per file, and 2000 files.',
+  'skills.install.legacyZipHelp':
+    'ZIP up to 7,864,071 bytes; 64 MiB extracted, 32 MiB per file, and 2000 files.',
+  'skills.install.error.archiveTooLarge': (v) =>
+    `The ZIP archive exceeds the ${v?.limit ?? ''} MiB compressed limit.`,
+  'skills.install.error.archivePackageTooLarge':
+    'The archive exceeds 200 MiB extracted, or its root SKILL.md exceeds 32 MiB.',
+  'skills.install.error.archiveEntries':
+    'The archive contains too many ZIP entries (max 4096, including folders and ignored metadata).',
+  'skills.install.error.zipUpgrade':
+    'This daemon accepts ZIP files up to 7,864,071 bytes. Upgrade the daemon to upload larger archives.',
+  'skills.install.checkingResult': 'Checking the installation result…',
+  'skills.install.stillRunning':
+    'The installation is still running. Check the result again; the archive will not be uploaded again.',
+  'skills.install.resultUnknown':
+    'The installation result could not be confirmed. Check again; this does not mean the installation failed.',
+  'skills.install.notCommitted': 'This archive was not installed.',
+  'skills.install.recoveryRequired':
+    'Installation recovery is required. Preserve the recovery paths shown below.',
+  'skills.install.checkResult': 'Check result',
+  'skills.install.stopChecking': 'Stop checking',
+  'skills.install.stoppedChecking':
+    'Stopped checking. This does not cancel or undo the installation. Verify its outcome before uploading again.',
+  'skills.install.cancelRequest': 'Cancel installation',
+  'skills.install.activationWarning': (v) =>
+    `Installed, but runtime activation failed: ${v?.detail ?? ''}`,
   'skills.install.error.authentication':
     'Authentication is required to upload skills.',
   'skills.install.error.folderRequired': 'Enter a folder path.',
   'skills.install.error.githubRequired': 'Enter a GitHub SKILL.md URL.',
   'skills.install.error.invalidName':
-    'The skill name is missing or contains unsupported characters.',
+    'Enter a name such as my-skill using only ASCII letters, digits, dots, underscores, or hyphens.',
   'skills.install.error.manifestMissing':
     'The package must contain a SKILL.md file at its root.',
   'skills.install.error.invalidPackage':
-    'The skill package is invalid. Check its structure and SKILL.md content.',
-  'skills.install.error.zipTooLarge': 'The ZIP file must not exceed 6 MB.',
+    'Correct the reported file or package structure, then upload the skill again.',
+  'skills.install.error.frontmatter':
+    'Put the opening --- on the first line of SKILL.md (remove any leading blank lines), and add a closing --- after the YAML fields.',
+  'skills.install.error.invalidManifest':
+    'Open SKILL.md, correct the field reported above, then upload the skill again.',
+  'skills.install.error.nameMismatch':
+    'Make the entered skill name match the name in SKILL.md, then upload the skill again.',
+  'skills.install.error.unsafePath':
+    'Use a regular skill directory and files instead of symbolic links, and check the reported installation path.',
+  'skills.install.error.packageTooLarge':
+    'The skill exceeds the installer limit of 32 MiB per file or 64 MiB total.',
+  'skills.install.error.tooManyFiles':
+    'The skill package has too many files (max 2000).',
+  'skills.install.error.zipTooLarge':
+    'The ZIP file must not exceed 7,864,071 bytes.',
   'skills.install.error.invalidFolder': 'Enter a valid local skill folder.',
   'skills.install.error.githubFailed':
     'Could not download the skill from GitHub. Check the URL or authentication and try again.',
@@ -2337,14 +4542,14 @@ const EN: Messages = {
   'skills.install.selectZip': 'Select a ZIP archive.',
   'skills.install.title': 'Upload skill',
   'skills.install.succeeded': (v) =>
-    `Skill “${v?.name ?? ''}” uploaded successfully.`,
-  'skills.install.zipSelected': (v) => `Selected: ${v?.name ?? ''}`,
+    `Skill “${v?.['name'] ?? ''}” installed successfully.`,
+  'skills.install.zipSelected': (v) => `Selected: ${v?.['name'] ?? ''}`,
   'skills.delete.action': 'Delete skill',
   'skills.delete.description': (v) =>
-    `Delete “${v?.name ?? ''}” from disk? This cannot be undone.`,
+    `Delete “${v?.['name'] ?? ''}” from disk? This cannot be undone.`,
   'skills.delete.failed': 'Failed to delete skill.',
   'skills.delete.succeeded': (v) =>
-    `Skill “${v?.name ?? ''}” deleted successfully.`,
+    `Skill “${v?.['name'] ?? ''}” deleted successfully.`,
   'skills.delete.title': 'Delete skill?',
   'skills.empty': 'No skills available.',
   'skills.count': (v) =>
@@ -2386,6 +4591,11 @@ const EN: Messages = {
   'skills.notToggleable': 'This skill cannot be enabled or disabled.',
   'skills.run': 'Reference skill',
   'skills.search': 'Search skills…',
+  'skills.settingUpdated': 'Workspace setting updated.',
+  'skills.settingUpdatedAvailabilityUnchanged':
+    'Workspace setting updated. Effective Skill availability did not change.',
+  'skills.settingUnchanged':
+    'Skill already has the requested workspace setting; no setting was changed.',
   'skills.status': 'Status',
   'skills.status.disabled': 'disabled',
   'skills.status.enabled': 'enabled',
@@ -2395,10 +4605,10 @@ const EN: Messages = {
   'skills.toggleUnsupported':
     'The connected daemon does not support skill enable or disable actions.',
   'skills.title': 'Skills',
+  'plugins.backToChat': 'Back to conversation',
   'plugins.extensions': 'Extensions',
   'plugins.agents': 'Agents',
   'plugins.mcp': 'MCP',
-  'plugins.mcpLoadFailed': 'Failed to load MCP status',
   'plugins.sections': 'Plugin sections',
   'plugins.skills': 'Skills',
   'plugins.title': 'Plugins',
@@ -2443,34 +4653,226 @@ const EN: Messages = {
   'stats.toolTime': 'Tool Time',
   'stats.total': 'Total',
   'stats.totalReviewed': 'Total Reviewed Suggestions:',
-  'tokenUsage.avgLatency': 'Avg latency',
-  'tokenUsage.cached': 'Cached input',
-  'tokenUsage.input': 'Input',
-  'tokenUsage.loadError': 'Failed to load token usage.',
-  'tokenUsage.models': 'By model',
-  'tokenUsage.noData': 'No API calls in this session yet.',
-  'tokenUsage.noSubagents': 'No subagent calls in this session yet.',
-  'tokenUsage.noTools': 'No tool calls in this session yet.',
-  'tokenUsage.open': 'Session token usage',
-  'tokenUsage.output': 'Total output',
-  'tokenUsage.refresh': 'Refresh',
-  'tokenUsage.requests': 'Requests',
-  'tokenUsage.retry': 'Retry',
-  'tokenUsage.subagents': 'Subagents',
-  'tokenUsage.thoughts': 'Reasoning (included in total output)',
-  'tokenUsage.title': 'Token Usage',
-  'tokenUsage.toolRow': (v) =>
-    `${v?.count ?? 0} calls · ${v?.rate ?? 0}% ok · ${v?.duration ?? ''}`,
-  'tokenUsage.tools': 'Tools',
-  'tokenUsage.updatedAt': (v) => `Updated ${v?.time ?? ''}`,
-  'tokenUsage.unavailable': 'Token usage is unavailable for this session.',
+  'contextUsage.refresh': 'Refresh',
+  'contextUsage.remaining': 'Remaining',
+  'contextUsage.advanced': 'Advanced · usage by category',
+  'contextUsage.snapshot': 'Snapshot',
+  'contextUsage.viewCurrent': 'View current context',
+  'contextUsage.compress': 'Compress context',
+  'contextUsage.compressing': 'Compressing…',
+  'contextUsage.compressed': 'Compression completed. Context usage refreshed.',
+  'contextUsage.compressedUnknown':
+    'Compression completed. Context usage refreshed.',
+  'managed.compression.unconfirmed':
+    'Compression is unconfirmed. Check its status before continuing.',
+  'managed.compression.recoveryBlocked': 'Compression is waiting for recovery.',
+  'managed.compression.confirm': 'Check compression status',
+  'managed.compression.storage':
+    'Could not save the compression request. Compression was not started.',
+  'managed.compression.storageUpdate':
+    'Could not save the latest compression status. Check it again after refreshing.',
+  'managed.compression.conflict':
+    'The context changed. Review its latest state and try again.',
+  'managed.compression.busy':
+    'The session is busy. Wait until it is idle before compressing.',
+  'contextUsage.compressCancelled':
+    'Cancellation requested. Refresh to check current usage.',
+  'contextUsage.compressInterrupted':
+    'Connection changed during compression. Refresh to check current usage.',
+  'contextUsage.compressFailed': 'Compression failed. You can try again.',
+  'contextUsage.previewTruncated':
+    'This file is large; the preview shows only its beginning.',
+  'contextUsage.compressRefreshFailed':
+    'Compression completed, but usage could not be refreshed. Use Refresh to retry.',
+  'contextUsage.compressUnavailable':
+    'Requires an idle, connected session with permission to compress context.',
+  'contextCompression.result': (v) =>
+    `Context compressed ${v?.from ?? ''} → ${v?.to ?? ''}`,
+  'contextCompression.instructionsTruncated': (v) =>
+    `Compression instructions were truncated to ${v?.max ?? ''} characters.`,
+  'contextCompression.noop': 'No compression needed.',
+  'contextUsage.retry': 'Retry',
+  'contextUsage.loadError': 'Failed to load context usage.',
+  'contextUsage.previousReading':
+    'Could not refresh. Showing a previous reading.',
+  'contextUsage.unavailable': 'Context usage is unavailable for this session.',
+  'contextUsage.unknown':
+    'Context usage has not been observed for this session yet.',
+  ...TOKEN_USAGE_MESSAGES_EN,
+  ...COMPOSER_COMPRESSION_STRIP_MESSAGES_EN,
+  ...CONTEXT_COMPRESSION_MODES_MESSAGES_EN,
+  ...CHANNEL_EVENTS_MESSAGES_EN,
+  'trajectory.title': 'Trajectory',
+  'trajectory.description': 'View time and tokens',
+  'trajectory.turn': (v) => `Turn ${v?.index ?? 0}`,
+  'trajectory.turnPartial': (v) => `Turn ${v?.index ?? 0} (continued)`,
+  'trajectory.turnSummary': (v) =>
+    `${plural(v?.requests, 'request')} · ${plural(v?.tools, 'tool')} · main model total ${v?.duration ?? ''}`,
+  'trajectory.turnSummaryNoRequests': (v) =>
+    `— · ${plural(v?.tools, 'tool')} · main model total ${v?.duration ?? ''}`,
+  'trajectory.request': 'Model request',
+  'trajectory.requestFailed': 'Request failed',
+  'trajectory.toolFailed': 'Tool failed',
+  'trajectory.ttft': (v) => `First token ${v?.duration ?? ''}`,
+  'trajectory.subagentRollup': (v) =>
+    `subagent ${plural(v?.requests, 'request')} · ${plural(v?.tools, 'tool')} · ${v?.duration ?? ''}`,
+  'trajectory.badge.user': 'you',
+  'trajectory.badge.message': 'say',
+  'trajectory.badge.thought': 'think',
+  'trajectory.badge.tool': 'tool',
+  'trajectory.badge.subagent': 'sub',
+  'trajectory.badge.shell': 'shell',
+  'trajectory.badge.permission': 'ask',
+  'trajectory.badge.status': 'note',
+  'trajectory.badge.cancelled': 'stop',
+  'trajectory.badge.other': 'other',
+  'trajectory.cancelled': 'Turn cancelled',
+  'trajectory.overview.label': (v) =>
+    `Timeline of ${plural(v?.spans, 'timed record')}, ${v?.busy ?? ''} of activity`,
+  'trajectory.overview.busy': (v) => `${v?.duration ?? ''} active`,
+  'trajectory.range.status': (v) =>
+    `Visible records ${v?.shown ?? 0} / window records ${v?.total ?? 0} (including context)`,
+  'trajectory.collapsed': (v) => `${v?.count ?? 0} records collapsed`,
+  'trajectory.expand': (v) => `Expand ${v?.['name'] ?? ''}`,
+  'trajectory.collapse': (v) => `Collapse ${v?.['name'] ?? ''}`,
+  'trajectory.parentUnresolved': 'Parent call not located',
+  'trajectory.contextRow': 'Context',
+  'trajectory.inspector.hiddenByCollapse':
+    'The group containing this record is collapsed.',
+  'trajectory.reveal': 'Expand and locate',
+  'trajectory.range.clear': 'Clear time selection',
+  'trajectory.range.empty': 'No request or tool ran in the selected time.',
+  'trajectory.mode.clock': 'Real time, idle included',
+  'trajectory.clock.window': (v) =>
+    `${v?.elapsed ?? ''} elapsed, ${v?.active ?? ''} active`,
+  'trajectory.clock.label': (v) =>
+    `Timeline of ${v?.spans ?? 0} timed records over ${v?.elapsed ?? ''}, ${v?.active ?? ''} of activity`,
+  'trajectory.clock.status': 'Showing real time, idle included',
+  'trajectory.active.status': 'Showing active time only',
+  'trajectory.zoom.in': 'Zoom in',
+  'trajectory.zoom.out': 'Zoom out',
+  'trajectory.zoom.reset': 'Show the whole run',
+  'trajectory.zoom.window': (v) => `${v?.to ?? ''} of ${v?.busy ?? ''}`,
+  'trajectory.zoom.aria': (v) => `, zoomed to ${v?.from ?? ''}–${v?.to ?? ''}`,
+  'trajectory.zoom.status': (v) =>
+    `Showing ${v?.from ?? ''}–${v?.to ?? ''} of ${v?.busy ?? ''}`,
+  'trajectory.range.aria': (v) =>
+    `, ${v?.from ?? ''} to ${v?.to ?? ''} selected`,
+  'trajectory.metric.elapsed.help':
+    'Elapsed span: earliest recorded start to latest end, including gaps; plotted records only.',
+  'trajectory.metric.active.help':
+    'Active coverage: time with at least one recorded request or tool running. Parallel time counts once.',
+  'trajectory.metric.main.help':
+    'Main model total: sum of main-session model request durations, excluding subagent requests and tools. Failed attempts may count.',
+  'trajectory.metric.missing.help':
+    'Unplotted requests and tools remain in the list. An em dash means unrecorded; zero is a measured zero.',
+  'trajectory.unplotted': (v) =>
+    `Unplotted: ${v?.starts ?? 0} without start · ${v?.timing ?? 0} without duration`,
+  'trajectory.noStart':
+    'Recorded durations have no start time, so no bars can be plotted.',
+  'trajectory.refreshStale': 'Refresh failed; showing the last successful read',
+  'trajectory.historyGap':
+    'History may have changed while disconnected. Refresh the latest window to update.',
+  'trajectory.lifecycleIncomplete':
+    'Lifecycle details may be incomplete or outside the retained limit.',
+  'trajectory.inspector.title': 'Record details',
+  'trajectory.inspector.close': 'Close details',
+  'trajectory.inspector.selectRecord': 'Select a record to inspect.',
+  'trajectory.inspector.stale':
+    'The record window changed. Select a record again.',
+  'trajectory.inspector.hiddenByRange':
+    'This record is outside the selected time.',
+  'trajectory.inspector.model': 'Model',
+  'trajectory.inspector.status': 'Status',
+  'trajectory.inspector.permissionTitle': 'Title',
+  'trajectory.inspector.permissionPending': 'pending',
+  'trajectory.inspector.executionId': 'Execution ID',
+  'trajectory.inspector.responseId': 'Response ID',
+  'trajectory.inspector.promptId': 'Prompt ID',
+  'trajectory.inspector.subagent': 'Subagent',
+  'trajectory.inspector.parentCall': 'Parent call ID',
+  'trajectory.inspector.duration': 'Duration',
+  'trajectory.inspector.start': 'Recorded start',
+  'trajectory.inspector.end': 'Calculated end',
+  'trajectory.inspector.ttft': 'First token',
+  'trajectory.inspector.invalidTtft':
+    'Recorded first-token timing is inconsistent',
+  'trajectory.inspector.tool': 'Tool',
+  'trajectory.inspector.callId': 'Call ID',
+  'trajectory.inspector.kind': 'Kind',
+  'trajectory.inspector.images': 'Image types',
+  'trajectory.inspector.files': 'Files',
+  'trajectory.inspector.resourceLinks': 'Resource links',
+  'trajectory.inspector.command': 'Command',
+  'trajectory.inspector.reason': 'Reason',
+  'trajectory.inspector.truncated': 'Content truncated',
+  'trajectory.inspector.formatFailed': 'Could not format recorded field',
+  'trajectory.inspector.expand': 'Show more',
+  'trajectory.inspector.copied': 'Copied',
+  'trajectory.inspector.copyFailed': 'Could not copy content',
+  'trajectory.mode.group': 'Time scale',
+  'trajectory.mode.active': 'Active time, idle removed',
+  'trajectory.mode.active.short': 'Active time',
+  'trajectory.mode.clock.short': 'Real time',
+  'trajectory.legend.ttft': 'Main: first token wait',
+  'trajectory.legend.after': 'After first token',
+  'trajectory.legend.error': 'Failed',
+  'trajectory.overview.lane.requests': 'Model requests',
+  'trajectory.overview.lane.tools': 'Tool calls',
+  'trajectory.overview.lane.subagents': 'Subagent requests',
   'status.contextUsed': (v) => `${v?.pct ?? '0.0'}% context used`,
   'status.disconnected': 'Disconnected',
-  'status.modeHint': '(shift + tab or click to switch)',
-  'status.shortcuts': '? for shortcuts',
   'stream.cancel': 'esc to cancel',
   'stream.cancelArmed': 'Press Esc again to stop',
-  'stream.tokens': (v) => `${v?.count ?? 0} tokens`,
+  'stream.retryNow': 'Retry now',
+  'stream.retryStatus': (v) =>
+    `Retrying ${v?.attempt ?? 0}/${v?.maxRetries ?? 0} · ${v?.remaining ?? '0s'}`,
+  'stream.retryStatusTitle': (v) =>
+    `Retrying attempt ${v?.attempt ?? 0} of ${v?.maxRetries ?? 0} in ${v?.remaining ?? '0s'}`,
+  'stream.duration': (v) => {
+    const hours = Number(v?.hours ?? 0);
+    const minutes = Number(v?.minutes ?? 0);
+    const seconds = Number(v?.seconds ?? 0);
+    const parts: string[] = [];
+    if (hours > 0) parts.push(`${hours}h`);
+    if (minutes > 0) parts.push(`${minutes}m`);
+    if (seconds > 0) parts.push(`${seconds}s`);
+    return parts.length > 0 ? parts.join(' ') : '0s';
+  },
+  'stream.tokens': (v) => `${v?.count ?? 0} tok`,
+  'stream.tokensEstimate':
+    'Estimated output tokens, derived from streamed characters; includes tool arguments and subagent usage.',
+  'waitingGame.title': 'Juust Relax',
+  'waitingGame.activityTitle': 'Q&A activity',
+  'waitingGame.usageTitle': 'Token usage',
+  'waitingGame.openActivity': 'Open task activity',
+  'waitingGame.startGame': 'Start a random game',
+  'waitingGame.backToHeatmap': 'Back to activity',
+  'waitingGame.heatmap': 'Activity',
+  'waitingGame.tokens': 'Usage',
+  'waitingGame.heatmapTooltip': (v) =>
+    `${v?.time ?? ''} · ${v?.count ?? 0} Q&A`,
+  'waitingGame.jumpToMessage': 'Click to locate',
+  'waitingGame.tokenTotal': 'Total tokens',
+  'waitingGame.tokenInput': 'Input',
+  'waitingGame.tokenOutput': 'Output',
+  'waitingGame.tokenCached': 'Cached',
+  'waitingGame.tokenContext': 'Context',
+  'waitingGame.tokenEmpty': 'No token data yet',
+  'waitingGame.snakeControls': 'Arrows / WASD turn · Space pause · Esc close',
+  'waitingGame.collapse': 'Collapse',
+  'waitingGame.region': 'Waiting minigame',
+  'waitingGame.score': (v) => `Score ${v?.score ?? 0}`,
+  'waitingGame.best': (v) => `Best ${v?.score ?? 0}`,
+  'waitingGame.controls':
+    '↑↓ move · → speed up · ← rotate · Space pause/resume · clear a column +50',
+  'waitingGame.paused': 'Paused',
+  'waitingGame.pausedHint': 'Press Space to resume',
+  'waitingGame.gameOver': 'Game over',
+  'waitingGame.restart': 'Play again',
+  'waitingGame.cleared': (v) => `Cleared ${v?.count ?? 0} · +${v?.score ?? 0}`,
+  'waitingGame.mute': 'Mute game sound',
+  'waitingGame.unmute': 'Unmute game sound',
   'theme.current': (v) => `current: ${v?.theme ?? ''}`,
   'theme.auto': 'Auto',
   'theme.dark': 'Dark',
@@ -2504,22 +4906,108 @@ const EN: Messages = {
   'todo.title': 'Current tasks',
   'planExecution.dialogTitle': 'Plan & tasks',
   'planExecution.title': 'Plan execution',
+  'planExecution.overview': 'Workflow overview',
+  'planExecution.overallProgress': 'Overall progress',
+  'planExecution.stepsCompleted': 'Steps completed',
+  'planExecution.activeAgents': 'Active agents',
+  'planExecution.needsAttention': 'Needs attention',
   'planExecution.stepDetails': 'Step details',
   'planExecution.subagents': 'Subagents',
+  'planExecution.noSubagents': 'No agent has been linked to this step yet.',
   'planExecution.openDetails': 'Open subagent details',
+  'planExecution.currentActivity': 'Current activity:',
+  'planExecution.toolCalls': (v) => `${v?.count ?? 0} tool calls`,
+  'planExecution.tokens': (v) => `${v?.count ?? 0} tokens`,
   'planExecution.view': 'View plan execution',
   'planExecution.dependsOn': 'Depends on:',
+  'planExecution.unblocks': 'Unblocks:',
   'planExecution.unassigned': 'Unassigned executions',
   'planExecution.attention': 'Needs attention',
+  'planExecution.agentCount': (v) =>
+    `${v?.count ?? 0} ${Number(v?.count ?? 0) === 1 ? 'agent' : 'agents'}`,
   'planExecution.status.running': 'Running',
   'planExecution.status.paused': 'Paused',
   'planExecution.status.completed': 'Completed',
   'planExecution.status.blocked': 'Blocked',
   'planExecution.status.in_progress': 'In progress',
   'planExecution.status.ready': 'Ready',
+  'planExecution.edgesHidden': (v) =>
+    `Too many dependencies to draw (${v?.count ?? 0}). Each step lists what it depends on instead.`,
+  'workflow.chatTitle': 'Chat',
+  'workflow.title': 'Workflow',
+  'workflow.inspector.summary': 'Workflow progress',
+  'workflow.inspector.selectedStep': 'Selected step',
+  'workflow.inspector.allSteps': 'Steps',
+  'workflow.inspector.recentActivity': 'Recent Agent activity',
+  'workflow.inspector.expandGraph': 'Expand dependency graph',
+  'workflow.inspector.graphCanvas': 'Dependency graph',
+  'workflow.inspector.canvasHint':
+    'Select a graph node to inspect its dependencies and Agent runs here.',
+  'workflow.inspector.activeAgents': (v) =>
+    `${v?.count ?? 0} active Agent${v?.count === 1 ? '' : 's'}`,
+  'workflow.inspector.attentionCount': (v) => `${v?.count ?? 0} need attention`,
+  'workflow.planReview.title': 'Plan & Review',
+  'workflow.planReview.question': 'Confirm the plan and start collaboration?',
+  'workflow.planReview.confirm': 'Confirm and start',
+  'workflow.planReview.continuePlanning': 'Continue planning',
+  'workflow.empty.title': 'This session has no structured workflow yet',
+  'workflow.empty.copy':
+    'Return to Chat, enter Plan & Review, and ask for Todos with stable IDs and dependencies.',
+  'workflow.empty.action': 'Return to Chat and create a plan',
+  'workflow.tabs.attention': 'Needs attention',
+  'workflow.connection.connected': 'Daemon connected',
+  'workflow.connection.reconnecting': 'Daemon reconnecting',
+  'workflow.session.defaultTitle': 'Current Session Workflow',
+  'workflow.session.workspace': 'workspace',
+  'workflow.dependencies.upstream': 'Depends on',
+  'workflow.dependencies.none': 'None',
+  'workflow.dependencies.unblocks': 'Unblocks',
+  'workflow.dependencies.noDownstream': 'No downstream steps',
+  'workflow.activity.empty': 'No Agent runs are linked to a Todo yet.',
+  'workflow.activity.showAll': (v) => `Show all ${v?.count ?? 0} runs`,
+  'workflow.deliverables.title': 'Session deliverables',
+  'workflow.deliverables.none': 'No artifacts have been published yet',
+  'workflow.status.running': 'Running',
+  'workflow.status.paused': 'Paused',
+  'workflow.status.completed': 'Completed',
+  'workflow.status.failed': 'Failed',
+  'workflow.status.cancelled': 'Cancelled',
+  'workflow.task.completed': 'Completed',
+  'workflow.task.attention': 'Needs attention',
+  'workflow.task.running': 'Collaboration running',
+  'workflow.task.waitingExecution': 'Waiting to execute',
+  'planExecution.locateCurrent': 'Locate current step',
+  'status.mode': 'Approval mode',
   'chat.scrollToBottom': 'Scroll to bottom',
   'chatHeader.toggleEnvironment': 'Toggle environment information',
+  'chatHeader.backToParentSession': (v) =>
+    `Back to parent session: ${v?.['name'] ?? ''}`,
   'chatHeader.toggleRightPanel': 'Toggle right panel',
+  'chatHeader.openArtifacts': (v) => `Artifacts (${v?.count ?? 0})`,
+  'chatHeader.openScheduledTasks': (v) => `Scheduled tasks (${v?.count ?? 0})`,
+  'chatHeader.scheduledTasksPaused': (v) =>
+    `Scheduled tasks (${v?.count ?? 0}, paused)`,
+  'environment.scheduledTasks': 'Scheduled tasks',
+  'environment.scheduledTasks.scopeDurable': 'Persistent',
+  'environment.scheduledTasks.scopeSession': 'Session',
+  'environment.scheduledTasks.scopeWakeup': 'Loop',
+  'environment.scheduledTasks.statusActive': 'Active',
+  'environment.scheduledTasks.statusPaused': 'Paused',
+  'environment.scheduledTasks.nextRun': (v) => `Next in ${v?.when ?? ''}`,
+  'environment.scheduledTasks.stop': 'Stop',
+  'environment.scheduledTasks.viewAll': 'Manage all',
+  'scheduledTasks.durableHistoricalSnapshot':
+    'This is a durable scheduled task. Showing its creation snapshot because its live status is unavailable.',
+  'scheduledTasks.sessionScopedActive':
+    'Active in this session. Stopping cancels future runs immediately.',
+  'scheduledTasks.sessionScopedPaused':
+    'Paused in this session. Stopping removes the remaining schedule.',
+  'scheduledTasks.sessionScopedCancelled':
+    'This session-scoped scheduled task is no longer active.',
+  'scheduledTasks.stopSessionTask': 'Stop task',
+  'scheduledTasks.error.cancelFailed': 'Failed to stop the scheduled task',
+  'tasks.pill.scheduled': (v) =>
+    `${v?.count ?? 0} ${(v?.count ?? 0) === 1 ? 'scheduled task' : 'scheduled tasks'}`,
   'environment.title': 'Environment',
   'environment.changes': 'Changes',
   'environment.changeCount': (v) => `${v?.count ?? 0} changed`,
@@ -2529,11 +5017,67 @@ const EN: Messages = {
   'environment.history': 'Commit history',
   'environment.agents': 'Subagents',
   'environment.unnamedAgent': (v) => `Agent (${v?.index ?? 0})`,
+  'environment.subSessions': 'Sub-sessions',
+  'workflow.open': 'Open agent workflow',
+  'workflow.mainAgent': 'Main agent',
+  'workflow.empty': 'No subagents in this workflow',
+  'workflow.loadFailed': 'Failed to load agent workflow',
   'environment.unavailable': 'Unavailable',
+  'sources.title': 'Sources',
+  'sources.count': (v) =>
+    `${v?.count ?? 0} ${(v?.count ?? 0) === 1 ? 'source' : 'sources'}`,
+  'sources.currentTurn': 'Sources for this turn',
+  'sources.add': 'Add source',
+  'sources.empty': 'Add files or links for reference.',
+  'sources.explanation':
+    'Adding a reference does not send its contents to the assistant.',
+  'sources.remove': 'Remove source',
+  'sources.open': 'Open source',
+  'sources.viewAll': 'View all',
+  'sources.type': 'Reference type',
+  'sources.workspaceFile': 'Workspace file',
+  'sources.link': 'Link',
+  'sources.location': 'Path or link',
+  'sources.name': 'Title (optional)',
+  'sources.description': 'Description (optional)',
+  'sources.registrationFailed':
+    'Message sent; some source details could not be saved',
+  'sources.attachmentsLoadFailed': (v) =>
+    `Failed to load uploaded files: ${v?.error ?? 'Unknown error'}`,
+  'sources.openOriginal': 'Open original',
+  'sources.unavailable':
+    'This reference is no longer available in this workspace.',
+  'environment.attachments': 'Attachments',
+  'environment.artifacts': 'Artifacts',
+  'environment.artifactsEmpty':
+    'Artifacts generated in this session will appear here.',
+  'rightPanel.attachmentLoadFailed': (v) =>
+    `Failed to load attachment: ${v?.error ?? 'Unknown error'}`,
+  'rightPanel.savedContentUnavailable': 'Saved panel content is unavailable',
+  'rightPanel.restoreFailed': (v) =>
+    `Failed to restore panel: ${v?.error ?? 'Unknown error'}`,
   'userMessage.showMore': 'Show more',
   'userMessage.showLess': 'Collapse',
-  'userMessage.sendFailed': 'Failed to send',
-  'userMessage.retrySend': 'Retry sending message',
+  'userMessage.automatic.title': 'Automatic trigger',
+  'userMessage.retrySend': 'Resend',
+  'userMessage.retryUncertain': 'May not have sent — click to resend',
+  'userMessage.deliveryUncertain':
+    'Message may not have sent. Click ! to resend.',
+  'userMessage.edit': 'Edit message',
+  'message.moreActions': 'More message actions',
+  ...MESSAGE_DELETION_MESSAGES_EN,
+  ...TURN_BOOKMARKS_MESSAGES_EN,
+  'userMessage.editSubmit': 'Send',
+  'userMessage.editSending': 'Sending…',
+  'userMessage.editBusy': 'Wait for the current turn to finish before editing.',
+  'userMessage.editStale':
+    'The message changed. Reopen the editor and try again.',
+  'userMessage.editAttachmentUnavailable':
+    'An attachment is unavailable. The message was not rewound.',
+  'userMessage.editSyncFailed':
+    'Could not confirm the rewind. Your edit is retained while waiting for synchronization.',
+  'userMessage.editFailed': (v) =>
+    `Could not resend the edited message: ${v?.reason ?? ''}`,
   'turn.processed': 'Processed',
   'turn.processing': 'Processing',
   'turn.collapse': 'Collapse steps',
@@ -2552,6 +5096,19 @@ const EN: Messages = {
     return `${n} thought${n === 1 ? '' : 's'}`;
   },
   'turn.stopped': 'You cancelled this request',
+  'turn.stoppedAfter': (v) =>
+    `You cancelled this request after ${v?.duration ?? '0s'}`,
+  'turn.stoppedNeutral': 'Request stopped',
+  'turn.stoppedNeutralAfter': (v) =>
+    `Request stopped after ${v?.duration ?? '0s'}`,
+  'turn.stoppedPermissionTimeout':
+    'Timed out waiting for approval; request stopped',
+  'turn.stoppedPermissionTimeoutAfter': (v) =>
+    `Timed out waiting for approval; request stopped after ${v?.duration ?? '0s'}`,
+  'turn.stoppedQuestionTimeout':
+    'Timed out waiting for your answer; request stopped',
+  'turn.stoppedQuestionTimeoutAfter': (v) =>
+    `Timed out waiting for your answer; request stopped after ${v?.duration ?? '0s'}`,
   'message.renderError': 'This message could not be displayed.',
   'tasks.title': 'Background tasks',
   'tasks.empty': 'No tasks currently running',
@@ -2561,12 +5118,73 @@ const EN: Messages = {
   'tasks.moreAbove': (v) => `^ ${v?.count ?? 0} more above`,
   'tasks.moreBelow': (v) => `v ${v?.count ?? 0} more below`,
   'tasks.running': 'Running',
+  'tasks.pausing': 'Pausing',
   'tasks.completed': 'Completed',
   'tasks.failed': 'Failed',
   'tasks.cancelled': 'Stopped',
   'tasks.paused': 'Paused',
   'tasks.kind.shell': 'Shell',
   'tasks.kind.monitor': 'Monitor',
+  'tasks.kind.workflow': 'Workflow',
+  'workflow.graph.waiting': 'Waiting for the first agent dispatch…',
+  'workflow.graph.notRecorded': 'No execution graph was saved for this run.',
+  'workflow.inline.loading': 'Loading live workflow execution…',
+  'workflow.inline.unavailable':
+    'This workflow run is no longer available in the current session.',
+  'workflow.graph.omitted': (v) =>
+    `Graph limited for performance: ${v?.lanes ?? 0} phases, ${v?.nodes ?? 0} agents, and ${v?.edges ?? 0} connections omitted.`,
+  'workflow.noPhase': 'No phase',
+  'workflow.phase.notStarted': 'Not started',
+  'workflow.dispatchCount': (v) =>
+    `${v?.count ?? 0} dispatch${v?.count === 1 ? '' : 'es'}`,
+  'workflow.selectedDispatch': 'Selected dispatch',
+  'workflow.dependencies': 'Depends on',
+  'workflow.action.pause': 'Pause',
+  'workflow.action.resume': 'Resume',
+  'workflow.action.retry': 'Retry failed path',
+  'workflow.action.rerun': 'Rerun all',
+  'workflow.action.unavailable': 'Workflow state changed before the action.',
+  'workflow.action.argsUnavailable':
+    'No restart: its history does not have the args it was launched with.',
+  'workflow.action.failed': 'Could not update the workflow.',
+  'workflow.history.retry': (v) => `Retried from ${v?.runId ?? ''}`,
+  'workflow.history.rerun': (v) => `Rerun from ${v?.runId ?? ''}`,
+  'workflow.history.cached': (v) => `${v?.count ?? 0} cached`,
+  'workflow.history.saved': (v) => `${v?.count ?? 0} saved runs`,
+  'workflow.history.restored': 'Saved run',
+  'workflow.history.showRuns': (v) => `Run history (${v?.count ?? 0})`,
+  'workflow.history.hideRuns': 'Hide history',
+  'workflow.history.filter': 'Filter runs',
+  'workflow.history.filterAll': 'All statuses',
+  'workflow.history.visibleCount': (v) =>
+    `${v?.count ?? 0} of ${v?.total ?? 0}`,
+  'workflow.history.filterEmpty': 'No saved runs match this filter.',
+  'workflow.history.exportVisible': 'Export visible',
+  'workflow.history.delete': 'Delete',
+  'workflow.history.deleteSaved': 'Delete saved run',
+  'workflow.history.confirmDelete': 'Confirm delete',
+  'workflow.history.deleteUnavailable': 'The saved run is no longer available.',
+  'workflow.history.deleteFailed': 'Could not delete the saved run.',
+  'workflow.history.compareRun': (v) => `Compare run ${v?.runId ?? ''}`,
+  'workflow.history.compare': 'Compare runs',
+  'workflow.history.hideComparison': 'Hide comparison',
+  'workflow.history.source': 'Source run',
+  'workflow.history.compared': 'Compared run',
+  'workflow.history.current': 'Current run',
+  'workflow.history.status': 'Status',
+  'workflow.history.agents': 'Agents',
+  'workflow.approvalNeeded': 'Approval needed',
+  'workflow.respondInChat': 'Respond in chat',
+  'workflow.metric.agents': 'agents',
+  'workflow.metric.running': 'running',
+  'workflow.metric.queued': 'queued',
+  'workflow.metric.tokens': 'tokens',
+  'workflow.dispatch.queued': 'Queued',
+  'workflow.dispatch.running': 'Running',
+  'workflow.dispatch.completed': 'Completed',
+  'workflow.dispatch.failed': 'Failed',
+  'workflow.dispatch.cancelled': 'Cancelled',
+  'workflow.dispatch.cached': 'Cached',
   'tasks.action.stop': 'Stop',
   'tasks.action.abandon': 'Abandon',
   'tasks.action.confirmStop': 'Confirm stop',
@@ -2574,14 +5192,23 @@ const EN: Messages = {
   'tasks.action.confirmHint': 'This will end the blocking turn.',
   'tasks.pill.agent': (v) => `${v?.count ?? 0} local agent`,
   'tasks.pill.agents': (v) => `${v?.count ?? 0} local agents`,
-  'tasks.pill.agentPaused': (v) => `${v?.count ?? 0} local agent paused`,
-  'tasks.pill.agentsPaused': (v) => `${v?.count ?? 0} local agents paused`,
-  'tasks.pill.done': (v) => `${v?.count ?? 0} task done`,
-  'tasks.pill.doneMany': (v) => `${v?.count ?? 0} tasks done`,
+  'tasks.pill.session': (v) => `${v?.count ?? 0} other session`,
+  'tasks.pill.sessions': (v) => `${v?.count ?? 0} other sessions`,
+  'tasks.pill.sessionWaiting': (v) =>
+    `${v?.count ?? 0} ${v?.count === 1 ? 'session needs' : 'sessions need'} your answer`,
+  'tasks.waitingForInput': 'Needs your answer',
   'tasks.pill.monitor': (v) => `${v?.count ?? 0} monitor`,
   'tasks.pill.monitors': (v) => `${v?.count ?? 0} monitors`,
   'tasks.pill.shell': (v) => `${v?.count ?? 0} shell`,
   'tasks.pill.shells': (v) => `${v?.count ?? 0} shells`,
+  'tasks.pill.workflow': (v) => `${v?.count ?? 0} workflow`,
+  'tasks.pill.workflows': (v) => `${v?.count ?? 0} workflows`,
+  'tasks.explain.tooltip': 'Explain what this task is doing',
+  'tasks.explain.aria': (v) => `Explain task: ${v?.label ?? ''}`,
+  'tasks.explain.display': (v) =>
+    `Explain what this task is doing: ${v?.label ?? ''}`,
+  'tasks.explain.question': (v) =>
+    `This session has a background task. Using the conversation context and the task facts below, explain what this task is doing and why it was started. Answer concisely in 2-4 sentences.\n\nTask facts:\n${v?.facts ?? ''}`,
   'tasks.confirmStop': 'x again to confirm stop · ends the blocking turn',
   'tasks.shortcut.select': '↑/↓ select',
   'tasks.shortcut.view': 'Enter view',
@@ -2594,6 +5221,21 @@ const EN: Messages = {
   'tasks.shortcut.cancelConfirm': 'Esc cancel',
   'tasks.detail.workingDir': 'Working dir',
   'tasks.detail.outputFile': 'Output file',
+  'tasks.detail.startedAt': 'Started',
+  'tasks.detail.endedAt': 'Ended',
+  'tasks.detail.totalDuration': 'Total duration',
+  'tasks.detail.residentMemory': 'Resident memory',
+  'tasks.detail.output': 'Output',
+  'tasks.detail.outputSize': (v) => `: ${v?.size ?? ''}`,
+  'tasks.detail.outputEmpty': 'No output yet',
+  'tasks.detail.outputNone': 'No output',
+  'tasks.detail.runtimeUnavailable': 'Task details are no longer available',
+  'tasks.detail.outputPartial':
+    'Output is available, but file details could not be read',
+  'tasks.detail.outputRefreshFailed': 'Could not refresh output. ',
+  'tasks.detail.outputTruncated': 'Showing the end only',
+  'tasks.detail.outputUnavailable': 'Output unavailable',
+  'tasks.detail.lastWrite': 'Last write',
   'tasks.detail.command': 'Command',
   'tasks.detail.events': (v) => `${v?.count ?? 0} events`,
   'tasks.detail.exit': (v) => `exit ${v?.exitCode ?? ''}`,
@@ -2648,28 +5290,35 @@ const EN: Messages = {
   'tools.updating': 'Updating...',
   'tool.collapse': '▲ Collapse',
   'tool.expand': 'Expand',
+  'tool.viewFile': 'View file',
+  'tool.viewImage': 'View image',
+  'tool.viewCurrentFile': 'View the current file',
   'tool.collapseHint': 'Collapse',
   'tool.status.failed': 'Failed',
   'toolGroup.moreKinds': (v) => ` +${v?.count ?? 0}`,
-  'toolGroup.summary': (v) =>
-    `Ran ${v?.count ?? 0} tool${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.ranAgents': (v) =>
-    `Ran ${v?.count ?? 0} agent${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.editedFiles': (v) =>
-    `Edited ${v?.count ?? 0} file${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.ranCommands': (v) =>
-    `Ran ${v?.count ?? 0} command${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.readFiles': (v) =>
-    `Read ${v?.count ?? 0} file${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.searched': (v) =>
-    `Searched ${v?.count ?? 0} time${v?.count === 1 ? '' : 's'}`,
+  'toolGroup.summary': actionCount('tool', 'Ran '),
+  'toolGroup.summary.ranAgents': actionCount('agent', 'Ran '),
+  'toolGroup.summary.editedFiles': actionCount(
+    'file edit',
+    'Edited files ',
+    'time',
+  ),
+  'toolGroup.summary.ranCommands': actionCount('command', 'Ran '),
+  'toolGroup.summary.readFiles': actionCount(
+    'file read',
+    'Read files ',
+    'time',
+  ),
+  'toolGroup.summary.searched': actionCount('search', 'Searched ', 'time'),
   'toolGroup.summary.updatedTodos': (v) =>
     `Updated task list${v?.count === 1 ? '' : ` ${v?.count ?? 0} times`}`,
   'toolGroup.summary.provideInformation': 'Provide information',
-  'toolGroup.summary.askedQuestions': (v) =>
-    `Asked ${v?.count ?? 0} question${v?.count === 1 ? '' : 's'}`,
-  'toolGroup.summary.otherTools': (v) =>
-    `Called ${v?.count ?? 0} other tool${v?.count === 1 ? '' : 's'}`,
+  'toolGroup.summary.askedQuestions': actionCount('question', 'Asked '),
+  'toolGroup.summary.otherTools': actionCount(
+    'other call',
+    'Called ',
+    'other tool',
+  ),
   'toolGroup.running': (v) =>
     Number(v?.count ?? 0) > 1
       ? `Running ${v?.count ?? 0} tools: ${v?.name ?? 'tool'}`
@@ -2691,29 +5340,107 @@ const EN: Messages = {
   'thinking.closeTranslation': 'Close',
   'thinking.inputTokens': (v) => `Input tokens: ${v?.count ?? '--'}`,
   'thinking.outputTokens': (v) => `Output tokens: ${v?.count ?? '--'}`,
-  'sessionsOverview.count': (v) => `${v?.count ?? 0} sessions`,
   'sessionsOverview.current': 'Current',
-  'sessionsOverview.empty': 'No sessions yet',
+  'sessionsOverview.empty':
+    'Send a message to start a session and track its status here.',
+  'changeOverview.emptyUncommitted':
+    'After editing a workspace file, refresh to see uncommitted changes.',
   'sessionsOverview.loadFailed': 'Failed to load sessions',
   'sessionsOverview.loading': 'Loading sessions…',
-  'sessionsOverview.openElsewhere': 'Currently open in another window',
+  'sessionsOverview.noData': 'No matching sessions',
   'sessionsOverview.openInSplit': 'Open in split',
   'sessionsOverview.openInSplitHint':
     'Show the selected sessions side by side in this window',
+  'sessionsOverview.splitLimit': (v) =>
+    `Select at most ${v?.max ?? 6} sessions to open them together`,
   'sessionsOverview.openInTab': 'Open in new tab',
   'sessionsOverview.openInTabHint':
     'Open the selected sessions as a split view in a new browser tab',
   'sessionsOverview.popupBlocked':
     'Pop-up blocked. Allow pop-ups for this site to open sessions in new tabs.',
   'sessionsOverview.refresh': 'Refresh',
+  'sessionsOverview.restoreWorktree': 'Restore snapshot',
+  'sessionsOverview.restoreWorktreeUnavailable':
+    'Snapshot is unavailable for this workspace',
+  'sessionsOverview.restoringWorktree': 'Restoring…',
+  'sessionsOverview.restoreWorktreeFailed': 'Snapshot restore failed',
   'sessionsOverview.selectAll': 'Select all',
-  'sessionsOverview.splitCap': (v) =>
-    `Only the first ${v?.max ?? 6} selected sessions will open in the split.`,
-  'sessionsOverview.selectSession': (v) => `Select ${v?.name ?? ''}`,
+  'sessionsOverview.titleColumn': 'Title',
+  'sessionsOverview.actions': 'Actions',
+  'sessionsOverview.time': 'Time',
+  'sessionsOverview.selectedRows': (v) =>
+    `${v?.count ?? 0} of ${v?.total ?? 0} row(s) selected.`,
+  'sessionsOverview.previousPage': 'Previous',
+  'sessionsOverview.nextPage': 'Next',
+  'sessionsOverview.pageInfo': (v) =>
+    `Page ${v?.page ?? 0} of ${v?.total ?? 0}`,
+  'sessionsOverview.rowsPerPage': 'Rows per page',
+  'sessionsOverview.workspaceFilter': 'Filter by workspace',
+  'sessionsOverview.allWorkspaces': 'All',
+  'sessionsOverview.searchPlaceholder': 'Search title, branch, PR or ID…',
+  'sessionsOverview.workspaceAll': 'All workspaces',
+  'sessionsOverview.workspacesSelected': (v) =>
+    `${v?.count ?? 0}/${v?.total ?? 0} workspaces`,
+  'sessionsOverview.statusColumn': 'Status',
+  'sessionsOverview.statusFilter': 'Filter by session status',
+  'sessionsOverview.filter.all': 'All',
+  'sessionsOverview.filter.attention': 'Needs attention',
+  'sessionsOverview.filter.running': 'Running',
+  'sessionsOverview.filter.idle': 'Idle',
   'sessionsOverview.status.idle': 'Idle',
+  'sessionsOverview.details': (v) => `Details for ${v?.['name'] ?? ''}`,
+  'sessionsOverview.sessionCount': (v) => `${v?.total ?? 0} session(s)`,
+  'sessionsOverview.confirmArchiveTitle': 'Archive session?',
+  'sessionsOverview.confirmArchive': (v) =>
+    `"${v?.['name'] ?? ''}" will be moved to archived sessions.`,
+  'sessionsOverview.confirmArchiveBulkTitle': (v) =>
+    `Archive ${v?.count ?? 0} sessions?`,
+  'sessionsOverview.confirmArchiveBulk': (v) =>
+    `${v?.count ?? 0} selected sessions will be moved to archived sessions.`,
+  'sessionsOverview.confirmDeleteTitle': 'Delete session?',
+  'sessionsOverview.confirmDelete': (v) =>
+    `"${v?.['name'] ?? ''}" and its conversation history will be permanently deleted. This cannot be undone.`,
+  'sessionsOverview.deleteFailed': 'Failed to delete session',
+  'sessionsOverview.archiveFailed': 'Failed to archive session',
+  'sessionsOverview.actionUnavailable':
+    'This action is unavailable for the selected session or workspace',
+  'sessionsOverview.bulkArchive': 'Archive',
+  'sessionsOverview.bulkArchiveHint': (v) =>
+    `Archive ${v?.count ?? 0} selected sessions`,
+  'sessionsOverview.bulkDelete': 'Delete',
+  'sessionsOverview.bulkDeleteHint': (v) =>
+    `Delete ${v?.count ?? 0} selected sessions`,
+  'sessionsOverview.confirmDeleteBulkTitle': (v) =>
+    `Delete ${v?.count ?? 0} sessions?`,
+  'sessionsOverview.confirmDeleteBulk': (v) =>
+    `${v?.count ?? 0} selected sessions and their conversation history will be permanently deleted. This cannot be undone.`,
+  'sessionsOverview.selectSession': (v) => `Select ${v?.['name'] ?? ''}`,
+  'sessionsOverview.status.askUserQuestion': 'User input needed',
   'sessionsOverview.status.needsApproval': 'Needs approval',
   'sessionsOverview.status.running': 'Running',
   'sessionsOverview.title': 'Session Overview',
+  'workspacesOverview.title': 'Workspaces',
+  'workspacesOverview.count': (v) => `${v?.count ?? 0} workspaces`,
+  'workspacesOverview.column.name': 'Name',
+  'workspacesOverview.column.path': 'Path',
+  'workspacesOverview.column.sessions': 'Sessions',
+  'workspacesOverview.column.mcp': 'MCP',
+  'workspacesOverview.column.git': 'Branch',
+  'workspacesOverview.column.lastActivity': 'Last activity',
+  'workspacesOverview.column.actions': 'Actions',
+  'workspacesOverview.primaryBadge': 'primary',
+  'workspacesOverview.running': (v) => `${v?.count ?? 0} running`,
+  'workspacesOverview.attention': (v) => `${v?.count ?? 0} need attention`,
+  'workspacesOverview.truncated':
+    'More sessions than one page; counts are a lower bound.',
+  'workspacesOverview.dirty': (v) => `${v?.count ?? 0} changed`,
+  'workspacesOverview.mcpFailed': (v) => `${v?.count ?? 0} failed`,
+  'workspacesOverview.newTask': 'New session',
+  'workspacesOverview.trust': 'Trust',
+  'workspacesOverview.trusting': 'Trusting…',
+  'workspacesOverview.trustFailed': 'Could not trust the workspace',
+  'workspacesOverview.remove': 'Remove workspace',
+  'workspacesOverview.back': 'Back',
   'splitView.title': 'Split View',
   'splitView.count': (v) => `${v?.count ?? 0} panes`,
   'splitView.addPane': 'Add session',
@@ -2727,9 +5454,21 @@ const EN: Messages = {
   'splitView.outerApprovalPending':
     'Your main session is waiting for approval.',
   'splitView.goToApproval': 'Go to it',
+  'splitView.pendingCount': (v) => `${v?.count ?? 0} awaiting input`,
+  'splitView.nextPending': 'Go to the next session awaiting input',
+  'splitView.noOtherSessions': 'No other sessions',
   'splitView.empty': 'No sessions in the split. Add one to get started.',
   'splitView.composerPlaceholder': 'Message this session…',
-  'settings.title': 'Settings',
+  'splitView.openInChat': 'Open in chat',
+  'splitView.paneReconnect': 'Reconnect',
+  'splitView.paneReconnecting': 'Reconnecting…',
+  'splitView.paneStatusRunning': 'Running',
+  'splitView.paneStatusApproval': 'Awaiting input',
+  'splitView.paneStatusError': 'Connection error',
+  'splitView.paneTabs': 'Split view panes',
+  'splitView.pickerSearchPlaceholder': 'Search sessions…',
+  'splitView.pickerSearchLabel': 'Filter sessions to add',
+  'splitView.pickerNoMatches': 'No matching sessions',
   'channels.title': 'Channels',
   'channels.description':
     'Connect Qwen Code to the places where your team already works.',
@@ -2739,6 +5478,7 @@ const EN: Messages = {
   'channels.workspace.label': 'Workspace',
   'channels.workspace.primary': 'Primary',
   'channels.loading': 'Loading channels',
+  'channels.configuredCount': (v) => plural(v?.count, 'configured channel'),
   'channels.configured': 'Configured channels',
   'channels.configured.description':
     'Manage the bots that receive and deliver messages for this workspace.',
@@ -2748,6 +5488,30 @@ const EN: Messages = {
   'channels.platform.available': 'Available',
   'channels.platform.configure': 'Configure',
   'channels.platform.add': 'Add connection',
+  'channels.platform.name.dingtalk': 'DingTalk',
+  'channels.platform.name.feishu': 'Feishu',
+  'channels.platform.name.wecom': 'WeCom',
+  'channels.platform.name.generic-webhook': 'Generic Webhook',
+  'channels.method.title': (v) =>
+    `Choose a ${v?.platform ?? 'Channel'} connection`,
+  'channels.method.description': (v) =>
+    `Choose how this Channel connects to ${v?.platform ?? 'the platform'}.`,
+  'channels.method.applicationBot': 'Application bot',
+  'channels.method.applicationBot.description':
+    'Receive messages and reply using an application bot.',
+  'channels.method.intelligentBot': 'Intelligent bot',
+  'channels.method.intelligentBot.description':
+    'Receive messages and reply using an intelligent bot.',
+  'channels.method.webhook': 'Webhook (send only)',
+  'channels.method.webhook.description':
+    'Send notifications to the group configured by a custom bot webhook.',
+  'channels.status.readyToSend': 'Ready to send',
+  'channels.statusDescription.readyToSend':
+    'Ready locally. Remote credentials are checked when sending.',
+  'channels.statusDescription.notReadyToSend':
+    'Not ready to send notifications.',
+  'channels.statusDescription.outbound':
+    'Sends notifications to the configured destination.',
   'channels.platform.configureNamed': (v) =>
     `Configure ${v?.platform ?? 'Channel'}`,
   'channels.status.stopped': 'Stopped',
@@ -2774,7 +5538,7 @@ const EN: Messages = {
   'channels.loadError.title': 'Channels could not be loaded',
   'channels.empty.title': 'No supported channels configured',
   'channels.empty.description':
-    'Configure DingTalk, WeCom, Feishu, GitHub, or GitLab to receive messages in this workspace.',
+    'Configure WeChat, DingTalk, WeCom, Feishu, GitHub, GitLab, or Email to receive messages in this workspace.',
   'channels.runtimeError': 'Channel runtime error',
   'channels.action.back': 'Back',
   'channels.action.refresh': 'Refresh',
@@ -2789,7 +5553,7 @@ const EN: Messages = {
   'channels.action.delete': 'Delete',
   'channels.action.deleteNamed': (v) => `Delete ${v?.name ?? 'Channel'}`,
   'channels.action.startWithServeNamed': (v) =>
-    `Start ${v?.name ?? ''} with serve`,
+    `Start ${v?.['name'] ?? ''} with serve`,
   'channels.delete.title': (v) => `Delete ${v?.name ?? 'Channel'}?`,
   'channels.delete.description':
     'The Channel will be stopped and removed from this workspace. This action cannot be undone.',
@@ -2802,10 +5566,20 @@ const EN: Messages = {
     'Update public settings or explicitly change stored credentials.',
   'channels.editor.section.identity': 'Identity',
   'channels.editor.section.credentials': 'Credentials',
+  'channels.editor.section.connection': 'Connection',
+  'channels.editor.section.routing': 'Notifications and routing',
+  'channels.editor.section.boundSessions': 'PR-bound sessions',
+  'channels.editor.section.boundSessions.description':
+    'Watch events apply to PRs bound to a live session. Enable delivery first, then choose the transitions to watch.',
   'channels.editor.section.session': 'Conversation management',
   'channels.editor.section.access': 'Access control',
   'channels.editor.section.access.description':
     'Configure direct-message and group access separately.',
+  'channels.editor.section.advanced': 'Advanced settings',
+  'channels.editor.section.advanced.description':
+    'Rarely changed tuning for connection, routing, and session behavior.',
+  'channels.editor.section.advanced.configuredCount': (v) =>
+    `${v?.count ?? 0} configured`,
   'channels.editor.session.isolation': 'Conversation isolation',
   'channels.editor.instanceName': 'Instance name',
   'channels.editor.instanceNamePlaceholder': 'e.g. release-bot',
@@ -2823,8 +5597,72 @@ const EN: Messages = {
   'channels.editor.field.sessionScope.option.chat_thread':
     'Per chat and thread',
   'channels.editor.field.sessionScope.option.single': 'One shared session',
+  'channels.qrLogin.title': 'Bind by QR code',
+  'channels.qrLogin.description':
+    'Scan with the QQ mobile app to bind a bot. The secret stays on this machine.',
+  'channels.qrLogin.start': 'Scan to bind',
+  'channels.qrLogin.refresh': 'New code',
+  'channels.qrLogin.waiting': 'Preparing the QR code…',
+  'channels.qrLogin.scanHint': 'Open QQ on your phone and scan this code.',
+  'channels.qrLogin.imageAlt': 'QQ bot binding QR code',
+  'channels.qrLogin.bound':
+    'Bot bound. The channel now uses the new credentials.',
+  'channels.qrLogin.failed': 'Binding failed',
+  'channels.qrLogin.expired': 'The code expired. Request a new one.',
+  'channels.qrLogin.cancelled': 'Binding cancelled.',
+  'channels.qrLogin.error': 'Could not complete the QR binding.',
   'channels.editor.field.dingtalk.clientId': 'Client ID (AppKey)',
   'channels.editor.field.dingtalk.clientSecret': 'Client Secret (AppSecret)',
+  'channels.editor.field.webhook.webhookUrl': 'Webhook URL',
+  'channels.editor.field.webhook.webhookUrl.description':
+    'The secret webhook address of your custom bot.',
+  'channels.editor.field.webhook.signingSecret': 'Signing secret',
+  'channels.editor.field.webhook.signingSecret.description':
+    'Required if signature verification is enabled for the custom bot.',
+  'channels.editor.field.genericWebhook.webhookUrl': 'Webhook URL',
+  'channels.editor.field.genericWebhook.webhookUrl.description':
+    'Your receiver’s HTTPS endpoint. Local or private endpoints require the advanced setting below.',
+  'channels.editor.field.genericWebhook.bearerToken': 'Bearer token',
+  'channels.editor.field.genericWebhook.bearerToken.description':
+    'Optional token sent in the Authorization header. Leave empty if your receiver does not require it.',
+  'channels.editor.field.genericWebhook.allowPrivateNetwork':
+    'Allow local and private endpoints',
+  'channels.editor.field.genericWebhook.networkDescription':
+    'Network access for this endpoint.',
+  'channels.editor.field.genericWebhook.allowPrivateNetwork.description':
+    'Allow this endpoint to use local or private addresses, including HTTP. Localhost refers to the Qwen Code daemon host or container. Public endpoints still require HTTPS.',
+  'channels.editor.field.weixin.groupPolicy': 'Group policy',
+  'channels.editor.field.weixin.groupPolicy.description':
+    'WeChat iLink Bot only supports direct messages, so groups stay disabled.',
+  'channels.editor.field.weixin.groupPolicy.option.disabled': 'Disabled',
+  'channels.editor.field.weixin.allowedUsers': 'Pre-approved users (optional)',
+  'channels.editor.field.weixin.allowedUsers.description':
+    'Leave empty and approve people under "Pending requests" below instead — an approval is remembered. Fill this only to pre-approve someone whose platform user ID you already have (looks like oAbCd…@im.wechat). A WeChat name or handle does not match here and is silently ignored.',
+  'channels.weixin.title': 'WeChat account',
+  'channels.weixin.description':
+    'Log in by scanning a QR code with WeChat. This account is shared by every WeChat channel on this daemon.',
+  'channels.weixin.loggedIn': 'Logged in',
+  'channels.weixin.loggedOut': 'Not logged in',
+  'channels.weixin.login': 'Log in with QR code',
+  'channels.weixin.relogin': 'Log in again',
+  'channels.weixin.logout': 'Log out',
+  'channels.weixin.refresh': 'Refresh QR code',
+  'channels.weixin.waiting': 'Scan the QR code with WeChat.',
+  'channels.weixin.preparing': 'Preparing a new QR code…',
+  'channels.weixin.scanned': 'Scanned. Confirm on your phone.',
+  'channels.weixin.ready': 'WeChat connected.',
+  'channels.weixin.expired': 'QR code expired. Refresh to try again.',
+  'channels.weixin.error': 'WeChat login failed. Try again.',
+  'channels.weixin.credentialsError':
+    'WeChat connected, but the daemon could not save the credential. Check that its home directory is writable, then try again.',
+  'channels.weixin.unsupported':
+    'This daemon does not support WeChat login. Update the daemon, or run "qwen channel configure-weixin" on the host.',
+  'channels.weixin.restartHint':
+    'Channels that are already running keep the previous account until they are restarted.',
+  'channels.weixin.userId': (v) => `User ID: ${v?.id ?? ''}`,
+  'channels.weixin.savedAt': (v) => `Logged in at ${v?.time ?? ''}`,
+  'channels.weixin.qrAlt': 'WeChat login QR code',
+  'channels.weixin.openUrl': 'Open the login URL',
   'channels.editor.field.wecom.botId': 'Bot ID',
   'channels.editor.field.wecom.secret': 'Bot Secret',
   'channels.editor.field.wecom.wsUrl': 'WebSocket URL',
@@ -2833,6 +5671,16 @@ const EN: Messages = {
   'channels.editor.field.github.token': 'Personal Access Token',
   'channels.editor.field.github.token.description':
     'Optional classic PAT with "notifications" scope. Overrides local gh authentication',
+  'channels.editor.field.github.token.localGhHint':
+    'Local gh authentication is selected. The token cannot be edited here, and any stored token is removed on save.',
+  'channels.editor.field.github.allowedRepos': 'Allowed repositories',
+  'channels.editor.field.github.allowedRepos.description':
+    'Comma-separated repository full names, for example owner/repo.',
+  'channels.editor.field.github.allowedRepos.placeholder': 'owner/repo',
+  'channels.editor.field.gitlab.allowedRepos': 'Allowed projects',
+  'channels.editor.field.gitlab.allowedRepos.description':
+    'Comma-separated project paths, for example group/subgroup/project.',
+  'channels.editor.field.gitlab.allowedRepos.placeholder': 'group/project',
   'channels.editor.field.github.useLocalGh':
     'Use local GitHub CLI authentication',
   'channels.editor.field.github.useLocalGh.description':
@@ -2840,19 +5688,147 @@ const EN: Messages = {
   'channels.editor.field.github.baseUrl': 'API Base URL',
   'channels.editor.field.github.baseUrl.description':
     'GitHub Enterprise API root (e.g. https://ghe.example.com/api/v3). Leave empty for github.com',
+  'channels.editor.field.github.pollInterval': 'Poll Interval (ms)',
+  'channels.editor.field.github.pollInterval.description':
+    "How often to check GitHub for new notifications. Leave empty for 60000 (one minute). A steady-state poll is raised to the endpoint's X-Poll-Interval when that is larger, which paces the PR watch too, so a smaller value will not make detection faster; at the default the header is also 60s.",
+  'channels.editor.field.github.repositorySettings': 'Per-repository settings',
+  'channels.editor.field.github.repositorySettings.description':
+    'Each allowlisted repository inherits the channel-wide settings below until you override it here.',
+  'channels.editor.field.github.requireMention': 'Require a mention',
+  'channels.editor.field.github.requireMention.inheritOn':
+    'Inherit (require a mention)',
+  'channels.editor.field.github.requireMention.inheritOff':
+    'Inherit (answer without a mention)',
+  'channels.editor.field.github.requireMention.on': 'Require a mention',
+  'channels.editor.field.github.requireMention.off': 'Answer without a mention',
+  'channels.editor.field.github.repositorySenders': 'Who may speak',
+  'channels.editor.field.github.repositorySenders.inheritOpen':
+    'Inherit (anyone)',
+  'channels.editor.field.github.repositorySenders.inheritAllowlist':
+    'Inherit (allowlist only)',
+  'channels.editor.field.github.repositorySenders.open': 'Anyone',
+  'channels.editor.field.github.repositorySenders.allowlist': 'Allowlist only',
+  'channels.editor.field.github.repositorySpeakers': 'Allowed speakers',
+  'channels.editor.field.github.repositorySpeakers.placeholder': 'alice, bob',
+  'channels.editor.field.github.repositorySpeakers.description':
+    'GitHub logins allowed to start tasks in this repository. Empty means nobody.',
+  'channels.editor.field.github.repositorySpeakers.inherited':
+    'GitHub logins allowed in this repository. Leave empty to use the channel-wide list.',
+  'channels.editor.field.gitlab.repositorySpeakers.description':
+    'GitLab usernames allowed to start tasks in this project. Empty means nobody.',
+  'channels.editor.field.gitlab.repositorySpeakers.inherited':
+    'GitLab usernames allowed in this project. Leave empty to use the channel-wide list.',
+  'channels.editor.field.github.retainedRepositorySettings.title':
+    'Repository settings still apply',
+  'channels.editor.field.github.retainedRepositorySettings.description': (v) =>
+    `These repositories keep their own speaker and mention settings even though the group policy no longer uses an allowlist: ${v?.repositories ?? ''}. Switch the group policy back to Allowlist to edit them.`,
+  'channels.editor.field.github.retainedRepositorySettings.disabled.title':
+    'Repository settings are kept but not applied',
+  'channels.editor.field.github.retainedRepositorySettings.disabled.description':
+    (v) =>
+      `The group policy is Disabled, so no repository traffic is processed. These repositories keep their own speaker and mention settings, and they apply again once the policy admits group traffic: ${v?.repositories ?? ''}. Switch the group policy back to Allowlist to edit them.`,
   'channels.editor.field.github.groupPolicy': 'Group Policy',
   'channels.editor.field.github.groupPolicy.description':
     'Must be "Open", "Allowlist", or "Pairing" for notifications to flow',
-  'channels.editor.field.github.senderPolicy': 'Sender Policy',
-  'channels.editor.field.github.senderPolicy.description':
-    'Use "Allowlist" with allowed users on public repos',
-  'channels.editor.field.github.allowedUsers':
-    'Allowed Users (comma-separated)',
-  'channels.editor.field.github.allowedUsers.description':
-    'GitHub usernames, used by Allowlist and Pairing policies',
   'channels.editor.field.github.reasonFilter': 'Reason Filter',
   'channels.editor.field.github.reasonFilter.description':
-    'Optional. Comma-separated notification reasons to process. Valid values: mention, review_requested, assign, author, comment, ci_activity, manual, state_change, subscribed, team_mention, security_alert, approval_requested, invitation, member_feature_requested, security_advisory_credit. Leave empty to process all.',
+    'Optional. Only notifications with a checked reason are processed. Leave every reason unchecked to process all of them.',
+  'channels.editor.field.github.reasonFilter.option.mention':
+    'mention — the bot is @mentioned',
+  'channels.editor.field.github.reasonFilter.option.review_requested':
+    'review_requested — the bot, or a team it belongs to, was asked to review a pull request',
+  'channels.editor.field.github.reasonFilter.option.assign':
+    'assign — the bot was assigned to the issue',
+  'channels.editor.field.github.reasonFilter.option.author':
+    'author — the bot created the thread',
+  'channels.editor.field.github.reasonFilter.option.comment':
+    'comment — the bot commented on the thread',
+  'channels.editor.field.github.reasonFilter.option.ci_activity':
+    'ci_activity — a workflow run the bot triggered completed',
+  'channels.editor.field.github.reasonFilter.option.manual':
+    'manual — the bot subscribed to the thread from an issue or pull request',
+  'channels.editor.field.github.reasonFilter.option.state_change':
+    'state_change — the bot changed the thread state, such as closing an issue',
+  'channels.editor.field.github.reasonFilter.option.subscribed':
+    'subscribed — the bot is watching the repository',
+  'channels.editor.field.github.reasonFilter.option.team_mention':
+    'team_mention — a team the bot belongs to is @mentioned',
+  'channels.editor.field.github.reasonFilter.option.security_alert':
+    'security_alert — GitHub found a security vulnerability in the repository',
+  'channels.editor.field.github.reasonFilter.option.approval_requested':
+    'approval_requested — the bot was asked to review and approve a deployment',
+  'channels.editor.field.github.reasonFilter.option.invitation':
+    'invitation — the bot accepted an invitation to contribute to the repository',
+  'channels.editor.field.github.reasonFilter.option.member_feature_requested':
+    'member_feature_requested — organization members asked to enable a feature such as Copilot',
+  'channels.editor.field.github.reasonFilter.option.security_advisory_credit':
+    'security_advisory_credit — the bot was credited for contributing to a security advisory',
+  'channels.editor.field.github.repoFilterMode': 'Repository Filter',
+  'channels.editor.field.github.repoFilterMode.description':
+    'Filter incoming notifications by repository. Notifications about PRs bound to a session are filtered too; only their PR state watch events bypass the filter.',
+  'channels.editor.field.github.repoFilterMode.option.off':
+    'Off — all repositories',
+  'channels.editor.field.github.repoFilterMode.option.allowlist':
+    'Allowlist — only listed repositories',
+  'channels.editor.field.github.repoFilterMode.option.blocklist':
+    'Blocklist — all except listed repositories',
+  'channels.editor.field.github.repoFilter': 'Filtered Repositories',
+  'channels.editor.field.github.repoFilter.description':
+    'Comma-separated owner/repo names. You can paste repository or PR URLs; they are shortened to owner/repo on save.',
+  'channels.editor.field.github.deliverToBoundSessions':
+    'Deliver To PR-Bound Sessions',
+  'channels.editor.field.github.deliverToBoundSessions.description':
+    'Deliver events for PRs bound to a live session into that session as a prompt, instead of a channel-owned session. Requires a daemon-managed channel.',
+  'channels.editor.field.github.requireBoundWatch':
+    'Require Active Watch For Review/Verify Sessions',
+  'channels.editor.field.github.requireBoundWatch.description':
+    'Only deliver events to review/verify bound sessions while they hold an active watch on that PR (an /autofix-pr watch or /verify-pr --watch). One-shot /review and /verify-pr sessions stay bound but receive nothing; events with no eligible session retire privately instead of a public reply. Requires Deliver To PR-Bound Sessions. Unknown watch state (detection failure) keeps delivering.',
+  'channels.editor.field.github.requireBoundWatch.disabledHint':
+    'Enable "Deliver To PR-Bound Sessions" above to require an active watch.',
+  'channels.editor.field.github.prCommentWatch': 'PR Comment Watch',
+  'channels.editor.field.github.prCommentWatch.description':
+    'Poll same-account conversation and inline review comments on bound PRs and deliver each new one to every bound session that did not post it. Enabled by default; turn off to disable. Requires Deliver To PR-Bound Sessions.',
+  'channels.editor.field.github.trustedCiBotLogin': 'Trusted CI Bot Login',
+  'channels.editor.field.github.trustedCiBotLogin.description':
+    'Optional GitHub login of the trusted CI failure patrol bot. When set alongside Deliver To PR-Bound Sessions, verified CI failure notices share the private deduplication receipt with daemon PR watch observations.',
+  'channels.editor.field.github.prWatchEvents': 'PR Watch Events',
+  'channels.editor.field.github.prWatchEvents.description':
+    'Deprecated. The daemon now detects PR-state transitions: configure serve.sessionPrWatch in the daemon settings. For one minor release the key is accepted and read as a per-host alias for PRs on this channel’s web host while that setting is unset and Deliver To PR-Bound Sessions is on.',
+  'channels.editor.field.github.prWatchEvents.disabledHint':
+    'Enable "Deliver To PR-Bound Sessions" above to select watch events.',
+  'channels.editor.field.github.prWatchEvents.option.ci_failure':
+    'ci_failure — CI checks turn red on a head commit',
+  'channels.editor.field.github.prWatchEvents.option.merge_conflict':
+    'merge_conflict — the PR develops a merge conflict',
+  'channels.editor.field.github.prWatchEvents.option.head_change':
+    'head_change — the PR’s head commit changes',
+  'channels.editor.field.github.prWatchEvents.option.state_change':
+    'state_change — the PR is merged or closed',
+  'channels.editor.field.github.boundSessionActions': 'Bound Session Actions',
+  'channels.editor.field.github.boundSessionActions.description':
+    'Optional. Instruction templates delivered to PR-bound sessions. Pick an event key below; a role prefix (review:, verify:, fix:) targets that binding role only. Requires Deliver To PR-Bound Sessions. Each role with a matching key gets its own delivery; roles without one skip the event. Variables: %repo%, %pr%, %url%, %title%, %event%, %sender%, %role%; %% for a literal %. Leave empty for the default generic prompt.',
+  'channels.editor.field.github.boundSessionActions.disabledHint':
+    'Enable "Deliver To PR-Bound Sessions" above to add templates.',
+  'channels.editor.field.github.boundSessionActions.group.any': 'Any role',
+  'channels.editor.field.github.boundSessionActions.group.review':
+    'review — code review sessions',
+  'channels.editor.field.github.boundSessionActions.group.verify':
+    'verify — verification sessions',
+  'channels.editor.field.github.boundSessionActions.group.fix':
+    'fix — fix sessions',
+  'channels.editor.field.github.boundSessionActions.empty':
+    'No templates configured yet.',
+  'channels.editor.field.github.boundSessionActions.addPlaceholder':
+    'Add template…',
+  'channels.editor.field.gitlab.action_prompt_template.empty':
+    'No templates configured yet.',
+  'channels.editor.field.gitlab.action_prompt_template.addPlaceholder':
+    'Add template…',
+  // Generic defaults for every record field; template-worded fields override
+  // them through their field label key (messageRoutes is routes, not templates).
+  'channels.editor.record.addPlaceholder': 'Add entry…',
+  'channels.editor.record.empty': 'No entries configured yet.',
+  'channels.editor.record.remove': (v) => `Remove ${v?.key ?? ''}`,
   'channels.editor.field.gitlab.token': 'Personal Access Token',
   'channels.editor.field.gitlab.token.description':
     'PAT with "read_api" + "api" scopes',
@@ -2862,13 +5838,6 @@ const EN: Messages = {
   'channels.editor.field.gitlab.groupPolicy': 'Group Policy',
   'channels.editor.field.gitlab.groupPolicy.description':
     'Must be "Open", "Allowlist", or "Pairing" for todos to be processed',
-  'channels.editor.field.gitlab.senderPolicy': 'Sender Policy',
-  'channels.editor.field.gitlab.senderPolicy.description':
-    'Use "Allowlist" with allowed users on public projects',
-  'channels.editor.field.gitlab.allowedUsers':
-    'Allowed Users (comma-separated)',
-  'channels.editor.field.gitlab.allowedUsers.description':
-    'GitLab usernames, used by Allowlist and Pairing policies',
   'channels.editor.field.gitlab.action_prompt_template': 'Action Templates',
   'channels.editor.field.gitlab.action_prompt_template.description':
     'Only actions with a template are processed; others are skipped. Template variables: %project%, %project_url%, %author%, %target_type%, %iid%, %title%, %description%, %todo_id%. Use %% for a literal %. Example for "mentioned": Project: %project% | Author: %author% | Title: %title%',
@@ -2890,6 +5859,36 @@ const EN: Messages = {
     'Unmergeable — MR becomes unmergeable (conflicts)',
   'channels.editor.field.gitlab.action_prompt_template.option.merge_train_removed':
     'Merge Train Removed — MR removed from merge train',
+  'channels.editor.field.email.address': 'Mailbox Address',
+  'channels.editor.field.email.imapHost': 'IMAP Host',
+  'channels.editor.field.email.imapUser': 'IMAP Username',
+  'channels.editor.field.email.imapPassword': 'IMAP Password',
+  'channels.editor.field.email.smtpHost': 'SMTP Host',
+  'channels.editor.field.email.smtpUser': 'SMTP Username',
+  'channels.editor.field.email.smtpPassword': 'SMTP Password',
+  'channels.editor.field.email.folder': 'IMAP Folder',
+  'channels.editor.field.email.imapPort': 'IMAP Port',
+  'channels.editor.field.email.smtpPort': 'SMTP Port',
+  'channels.editor.field.email.imapSecure': 'IMAP Implicit TLS',
+  'channels.editor.field.email.imapSecure.description':
+    'When disabled, STARTTLS is mandatory.',
+  'channels.editor.field.email.smtpSecure': 'SMTP Implicit TLS',
+  'channels.editor.field.email.smtpSecure.description':
+    'When disabled, STARTTLS is mandatory.',
+  'channels.editor.field.email.proactiveRecipients': 'Proactive Recipients',
+  'channels.editor.field.email.proactiveRecipients.description':
+    'Explicit bare addresses. Empty disables proactive email.',
+  'channels.editor.field.email.pollInterval': 'Poll Interval (ms)',
+  'channels.editor.field.email.maxMessageBytes': 'Message Size Limit (bytes)',
+  'channels.editor.field.email.maxAttachmentBytes':
+    'Attachment Size Limit (bytes)',
+  'channels.editor.field.email.maxTextLength': 'Text Character Limit',
+  'channels.editor.field.email.allowedUsers': 'Allowed email addresses',
+  'channels.editor.field.email.allowedUsers.description':
+    'Comma-separated bare mailbox addresses that can start private conversations.',
+  'channels.editor.field.email.operators': 'Session operator addresses',
+  'channels.editor.field.email.operators.description':
+    'Comma-separated bare mailbox addresses that may approve tool use and run /cancel, /clear or /loop in shared sessions.',
   'channels.editor.secret.environment': 'Stored in environment',
   'channels.editor.secret.stored': 'Stored securely',
   'channels.editor.secret.preserve': 'Keep',
@@ -2898,15 +5897,26 @@ const EN: Messages = {
   'channels.editor.secret.placeholder': (v) => `Enter ${v?.label ?? 'secret'}`,
   'channels.editor.secret.clearHint':
     'This credential will be removed when you save.',
-  'channels.editor.field.shared.senderPolicy': 'Direct message policy',
-  'channels.editor.field.shared.senderPolicy.description':
+  'channels.editor.field.shared.outputMode': 'Output Mode',
+  'channels.editor.field.shared.outputMode.description':
+    'Choose one final result for the complete task, each complete assistant response, or the last reply in each turn. Defaults to per turn: the main response finishes independently of background follow-ups. Applies to cards and ordinary messages.',
+  'channels.editor.field.shared.outputMode.option.per_task': 'Per task',
+  'channels.editor.field.shared.outputMode.option.per_response': 'Per response',
+  'channels.editor.field.shared.outputMode.option.per_turn':
+    'Per turn (default)',
+  'channels.editor.field.shared.privatePolicy': 'Direct message policy',
+  'channels.editor.field.dws.privatePolicy': 'Direct message policy',
+  'channels.editor.field.dws.privatePolicy.description':
+    'Controls which users can start direct-message, document-notification, and native-todo tasks.',
+  'channels.editor.field.shared.privatePolicy.description':
     'Choose who can start a direct conversation with this Channel.',
-  'channels.editor.field.shared.senderPolicy.option.pairing': 'Pairing',
-  'channels.editor.field.shared.senderPolicy.option.allowlist': 'Allowlist',
-  'channels.editor.field.shared.senderPolicy.option.open': 'Open',
+  'channels.editor.field.shared.privatePolicy.option.disabled': 'Disabled',
+  'channels.editor.field.shared.privatePolicy.option.pairing': 'Pairing',
+  'channels.editor.field.shared.privatePolicy.option.allowlist': 'Allowlist',
+  'channels.editor.field.shared.privatePolicy.option.open': 'Open',
   'channels.editor.field.shared.allowedUsers': 'Allowed user IDs',
   'channels.editor.field.shared.allowedUsers.description':
-    'Comma-separated stable user IDs that can access the Channel without pairing.',
+    'Comma-separated stable user IDs that can start private conversations without pairing.',
   'channels.editor.field.shared.groupPolicy': 'Group policy',
   'channels.editor.field.shared.groupPolicy.description':
     'Choose which group conversations can use this Channel.',
@@ -2919,6 +5929,20 @@ const EN: Messages = {
     'Comma-separated stable chat or repository IDs allowed to use this Channel.',
   'channels.editor.field.shared.allowedGroupIds.placeholder':
     'group-a, group-b',
+  'channels.editor.field.shared.groupSenders': 'Who can talk in groups',
+  'channels.editor.field.shared.groupSenders.description':
+    'Applies to every admitted group. Set a single group differently in settings.json.',
+  'channels.editor.field.shared.groupSenders.option.open': 'Any group member',
+  'channels.editor.field.shared.groupSenders.option.allowlist':
+    'Listed members only',
+  'channels.editor.field.shared.groupAllowedUsers': 'Allowed group member IDs',
+  'channels.editor.field.shared.groupAllowedUsers.description':
+    'Comma-separated stable user IDs who can talk in groups. Separate from the allowed user IDs for direct messages.',
+  'channels.editor.field.shared.groupAllowedUsers.placeholder':
+    'user-a, user-b',
+  'channels.editor.field.shared.operators': 'Session operators',
+  'channels.editor.field.shared.operators.description':
+    'Comma-separated user IDs who can approve tool use and run /cancel, /clear or /loop in shared sessions. Leave empty to grant no shared-session operator permissions.',
   'channels.editor.field.shared.sessionScope': 'Conversation isolation',
   'channels.editor.field.shared.sessionScope.description':
     'Choose how conversations share persistent agent context.',
@@ -2936,6 +5960,18 @@ const EN: Messages = {
     'Messages in the same group or topic share one conversation; best for collaboration.',
   'channels.editor.field.shared.sessionScope.detail.single':
     'Every message shares one conversation; best for a single-bot duty channel.',
+  'channels.editor.field.shared.multiSession': 'Named tasks',
+  'channels.editor.field.shared.instructions': 'Instructions',
+  'channels.editor.field.shared.instructions.description':
+    'Guidance injected into the context of each channel session. Some channels replace their own default guidance when this is set.',
+  'channels.editor.field.shared.multiSession.description':
+    'Keep a separate owner-scoped catalog of named tasks in daemon-managed mode.',
+  'channels.editor.policy.disabled.title': 'Disabled',
+  'channels.editor.policy.disabled.description':
+    'Disable private conversations.',
+  'channels.editor.policy.allowlist.title': 'Allowlist',
+  'channels.editor.policy.allowlist.description':
+    'Only listed users can start private conversations.',
   'channels.editor.policy.pairing.title': 'Pairing',
   'channels.editor.policy.pairing.description':
     'People receive a pairing code and can chat after you approve them.',
@@ -2998,3126 +6034,258 @@ const EN: Messages = {
   'channels.editor.validation.invalidName': 'Choose a different instance name.',
   'channels.editor.validation.invalidGroupId':
     'Enter a group ID other than __proto__, constructor, or prototype.',
+  'channels.editor.validation.invalidRepoId':
+    'Enter each repository as owner/repo.',
+  'channels.editor.validation.invalidProjectPath':
+    'Enter each project as a path, for example group/subgroup/project.',
+  'channels.editor.validation.conflictingRepoAliases':
+    'This channel lists one repository twice with different settings, spelled differently (for example Owner/repo and owner/repo). Remove one of the entries from settings.json before saving.',
+  'channels.editor.validation.conflictingProjectAliases':
+    'This channel lists one project twice with different settings, spelled differently (for example Group/Project and group/project). Remove one of the entries from settings.json before saving.',
+  'channels.editor.validation.invalidGroupEntry': (v) =>
+    `This channel stores a group entry that is not an object: ${v?.repositories ?? ''}. The daemon refuses every save while it is there, and the form has no row for it. Fix or remove that entry in settings.json, then reload the channel.`,
   'channels.editor.validation.invalidOption':
     "Remove values that aren't in the allowed list.",
+  'channels.editor.validation.requiresBoundDeliveryForWatchGate':
+    'Enable "Deliver To PR-Bound Sessions" to require an active watch.',
+  'channels.editor.validation.repoFilterRequired':
+    'List at least one repository, or set Repository Filter to Off.',
   'channels.editor.validation.number': 'Enter a valid number.',
-  'channels.editor.validation.outOfRange': (v) =>
-    `Enter a number greater than ${v?.min ?? 0}.`,
+  'channels.editor.validation.outOfRange': (v) => {
+    const lower =
+      v?.minInclusive !== undefined
+        ? `at least ${v.minInclusive}`
+        : v?.min !== undefined
+          ? `greater than ${v.min}`
+          : undefined;
+    if (lower !== undefined && v?.max !== undefined) {
+      return `Enter a number ${lower} and at most ${v.max}.`;
+    }
+    if (v?.max !== undefined) return `Enter a number at most ${v.max}.`;
+    return `Enter a number ${lower ?? 'greater than 0'}.`;
+  },
   'channels.editor.validation.policy': 'Choose an access policy.',
   'channels.editor.saveError': 'Changes were not saved',
   'channels.editor.reloadLatest': 'Reload latest',
   'channels.editor.cancel': 'Cancel',
   'channels.editor.save': 'Save',
-  'settings.loading': 'Loading settings...',
-  'settings.empty': 'No settings available.',
-  'settings.footer':
-    '↑↓ Navigate  Enter Toggle  Tab Scope  r Reload  ESC Close',
-  'settings.footer.edit': 'Enter Save  ESC Cancel',
-  'settings.footer.theme': '↑↓ Navigate  Enter Select  ESC Back',
-  'settings.scope.user': 'User',
-  'settings.scope.workspace': 'Workspace',
-  'settings.value.on': 'ON',
-  'settings.value.off': 'OFF',
-  'settings.action.edit': 'Edit',
-  'settings.action.select': 'Select',
-  'settings.action.save': 'Save',
-  'settings.modifiedIn': (v) => `(Modified in ${v?.scope ?? ''})`,
-  'settings.alsoModifiedIn': (v) => `(Also modified in ${v?.scope ?? ''})`,
-  'settings.invalidNumber': 'Invalid number',
-  'settings.requiresRestart': 'This change requires a restart to take effect.',
-  'settings.localControl.title': 'Local Control',
-  'settings.localControl.description':
-    'Continue this Qwen Code session from a phone on the same trusted network.',
-  'settings.localControl.on': 'On',
-  'settings.localControl.off': 'Off',
-  'settings.localControl.network': 'Local network',
-  'settings.localControl.selectNetwork': 'Choose a network',
-  'settings.localControl.qr': 'Local Control QR code',
-  'settings.localControl.enable': 'Turn on Local Control',
-  'settings.localControl.disable': 'Disconnect phone access',
-  'settings.localControl.encrypted': 'Encrypted',
-  'settings.localControl.unencrypted':
-    'Unencrypted — trusted networks only; re-enable after network changes',
-  'settings.localControl.awake': 'This Mac will stay awake',
-  'settings.localControl.maySleep': 'This Mac may sleep',
-  'settings.localControl.urlRedacted':
-    'The pairing URL is not shown here because this daemon has no bearer token. It was printed to the terminal where the daemon is running — pair from there.',
-  'settings.models.title': 'Models',
-  'settings.models.add': '+ Add Model',
-  'settings.models.setCurrent': 'Set current',
-  'settings.models.current': 'Current',
-  'settings.models.runtime': 'Runtime',
-  'settings.models.delete': 'Delete',
-  'settings.models.confirmDelete': 'Confirm',
-  'settings.models.cancel': 'Cancel',
-  'settings.models.empty': 'No configured models yet.',
-  'settings.models.loading': 'Loading models…',
-  'settings.models.deleteFailed': 'Failed to delete model',
-  'settings.models.fallbacks.title': 'Model Fallbacks',
-  'settings.models.fallbacks.hint': (v) =>
-    `Select up to ${v?.max ?? 3}; tried in order when the main model is at capacity.`,
-  'settings.models.fallbacks.confirm': 'Confirm',
-  'settings.models.fallbacks.empty': 'No selectable models.',
-  'settings.models.fallbacks.saveFailed': 'Failed to save fallback models',
-  'settings.models.fallbacks.limitReached': (v) =>
-    `Maximum of ${v?.max ?? 3} fallback models selected; deselect one to choose another.`,
-  'settings.corrupted': (v) =>
-    `Settings file was corrupted${v?.recovered === 'true' ? ' (recovered from backup)' : ''}`,
-  'settings.label.ui.chatWidth': 'Chat width',
-  'settings.description.ui.chatWidth':
-    'Frontend-only chat content width. Stored in this browser.',
-  'settings.option.ui.chatWidth.1000': 'Regular',
-  'settings.option.ui.chatWidth.wide': 'Ultra wide',
-  'settings.label.visionModel': 'Vision Model',
-  'settings.description.visionModel':
-    'Image-capable model used as the vision bridge. Leave empty to auto-select.',
+  'localControl.open': 'Mobile access',
+  'localControl.expires': (v) =>
+    `One-time QR · Expires in ${v?.seconds ?? ''}s · Refreshes automatically`,
+  'localControl.expired': 'QR code expired. Getting a fresh code…',
+  'localControl.retry': 'Retry',
+  'localControl.noNetwork':
+    'No local network address is available. Open the Web Shell through an address your phone can reach.',
+  'localControl.securePairing':
+    'Scan to grant access until this daemon restarts.',
+  'localControl.insecurePairing':
+    'Scan to grant access until this daemon restarts. Traffic is unencrypted; use a trusted network.',
+  'localControl.securePairingDynamic':
+    "Scan to grant access to this daemon. The device that scans stays signed in until the daemon restarts or that device's tab is closed.",
+  'localControl.insecurePairingDynamic':
+    "Scan to grant access to this daemon. The device that scans stays signed in until the daemon restarts or that device's tab is closed. Traffic is unencrypted; use a trusted network.",
+  'localControl.disabledHint':
+    'Local Control is off. Turn it on in Settings to pair a phone on the same network.',
+  'localControl.openSettings': 'Open Settings',
+  'localControl.guide': 'HTTPS and home screen setup',
   'welcome.changeModel': '(/model to change)',
   'welcome.defaultModel': 'unknown model',
+  'welcome.exitShellForSuggestion': 'Exit shell mode to use a task suggestion.',
   'welcome.modeHint': 'Shift+Tab or /approval-mode',
+  'welcome.placeholder': 'Describe a task or use @ to reference a file',
   'welcome.prompt': 'What would you like to do?',
+  'welcome.taskSuggestions': 'Task suggestions',
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : ({
+        'welcome.explore': 'Explore project',
+        'welcome.explorePrompt':
+          'Explain what this project does and point out its main files. Do not change any files.',
+        'welcome.run': 'How to run',
+        'welcome.runPrompt':
+          'Check the project documentation and configuration. Show me how to start it locally without running commands or changing files.',
+      } satisfies Messages)),
   'welcome.titlePrefix': 'Welcome to',
   'welcome.tipLabel': 'Tips:',
+  ...BROWSER_NOTIFICATION_MESSAGES_EN,
+  ...READ_ALOUD_MESSAGES_EN,
+  ...MCP_APP_MESSAGES_EN,
+  ...VOICE_MESSAGES_EN,
+  ...LIVE_MESSAGES_EN,
+  ...COLLAB_MESSAGES_EN,
+  ...SETTINGS_MESSAGES_EN,
+  ...MANAGED_TASK_MESSAGES_EN,
+  ...MANAGED_LIFECYCLE_MESSAGES_EN,
+  ...WORKSPACE_REGISTRATION_MESSAGES_EN,
+  ...ARTIFACT_LIBRARY_MESSAGES_EN,
+  ...WORKSPACE_ARTIFACT_LIBRARY_MESSAGES_EN,
+  ...CONTEXT_COMPRESSION_UX_MESSAGES_EN,
+  ...MANAGED_DELIVERABLES_MESSAGES_EN,
+  ...MANAGED_MCP_MESSAGES_EN,
+  ...MANAGED_EXTENSION_MESSAGES_EN,
+  ...TRAJECTORY_EXECUTION_MESSAGES_EN,
+  ...TRAJECTORY_FILTER_MESSAGES_EN,
+  ...TRAJECTORY_WINDOW_MESSAGES_EN,
+  ...ARCHIVED_SESSIONS_MESSAGES_EN,
+  ...PR_ATTENTION_MESSAGES_EN,
+  ...SESSION_STACK_MESSAGES_EN,
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : BACKGROUND_STATUS_MESSAGES_EN),
+  ...(import.meta.env.MODE === 'transcript'
+    ? {}
+    : REMOTE_ACCESS_APPROVAL_MESSAGES_EN),
+  ...WORKSPACE_PAGINATION_MESSAGES_EN,
+  ...DAEMON_STATUS_CONTROLS_MESSAGES_EN,
+  ...OAUTH_SESSION_MESSAGES_EN,
+  ...DAEMON_STATUS_MESSAGES_EN,
+  ...DAEMON_CLEANUP_MESSAGES_EN,
+  ...FONT_SCALE_MESSAGES_EN,
+  ...WORKSPACE_HOOKS_MESSAGES_EN,
+  ...CARE_MODE_MESSAGES_EN,
+  ...SPREADSHEET_MESSAGES_EN,
+  ...MARKDOWN_TABLE_CONTROLS_MESSAGES_EN,
+  ...OVERVIEW_MESSAGES_EN,
+  ...TRANSCRIPT_TOO_LARGE_MESSAGES_EN,
+  ...DAEMON_OPS_MESSAGES_EN,
+  ...LOCAL_WORKSPACE_MANAGED_IMPORT_MESSAGES_EN,
+  ...WORKSPACE_PRS_S1_MESSAGES_EN,
+  ...WORKSPACE_PRS_S2_MESSAGES_EN,
+  ...WORKSPACE_PRS_S3_MESSAGES_EN,
+  ...WORKSPACE_PRS_S4_MESSAGES_EN,
+  ...PR_PANEL_MESSAGES_EN,
+  ...WATCH_FLEET_MESSAGES_EN,
+  ...WATCH_FIX_CHECK_MESSAGES_EN,
+  ...MANAGED_LOCAL_OPS_MESSAGES_EN,
+  ...MONITOR_MESSAGES_EN,
+  ...WORKTREE_LOCK_MESSAGES_EN,
+  ...LIVE_COMMAND_MESSAGES.en,
+  ...TASK_OBSERVABILITY_MESSAGES_EN,
+  ...EVENT_INBOX_MESSAGES_EN,
+  ...CHANNELS_HUB_MESSAGES_EN,
+  ...WORKSPACE_REMOVAL_MESSAGES_EN,
 };
 
-const ZH: Messages = {
-  ...EN,
-  'git.currentBranch': (v) => `当前 Git 分支：${v?.branch ?? ''}`,
-  'git.detached': '游离 HEAD',
-  'git.clean': '工作区干净',
-  'git.operation.merge': '合并中',
-  'git.operation.rebase': '变基中',
-  'git.operation.cherry-pick': '拣选中',
-  'git.operation.revert': '回退中',
-  'git.operation.bisect': '二分中',
-  'git.conflicted': (v) => `${v?.count ?? 0} 个冲突`,
-  'git.staged': (v) => `${v?.count ?? 0} 已暂存`,
-  'git.unstaged': (v) => `${v?.count ?? 0} 已修改`,
-  'git.untracked': (v) => `${v?.count ?? 0} 未跟踪`,
-  'git.ahead': (v) => `领先 ${v?.count ?? 0}`,
-  'git.behind': (v) => `落后 ${v?.count ?? 0}`,
-  'git.stash': (v) => `${v?.count ?? 0} 个 stash`,
-  'branchPicker.label': 'Git',
-  'branchPicker.search': '搜索分支和操作',
-  'branchPicker.loading': '加载分支中…',
-  'branchPicker.noBranches': '无分支',
-  'branchPicker.noTags': '无标签',
-  'branchPicker.action.pull': '更新项目',
-  'branchPicker.action.push': '推送',
-  'branchPicker.action.commit': '提交',
-  'branchPicker.action.newBranch': '新建分支…',
-  'branchPicker.action.checkoutRef': '检出标签或修订…',
-  'branchPicker.action.viewChanges': '查看变更',
-  'branchPicker.newBranchPlaceholder': '分支名称',
-  'branchPicker.invalidBranchName':
-    '无效的分支名称 — 避免空格、~、^、:、? * 以及以 - 开头',
-  'branchPicker.checkoutRefPlaceholder': '标签名或提交 SHA',
-  'branchPicker.section.recent': '最近',
-  'branchPicker.section.local': '本地',
-  'branchPicker.section.remote': '远程',
-  'branchPicker.section.tags': '标签',
-  'branchPicker.checkedOut': (v) => `已检出 ${v?.branch ?? ''}`,
-  'branchPicker.createdBranch': (v) => `已创建分支 ${v?.branch ?? ''}`,
-  'branchPicker.pushSuccess': '推送成功',
-  'branchPicker.pullSuccess': '更新成功',
-  'gitCommit.title': '提交',
-  'gitCommit.messagePlaceholder': '提交信息（⌘/Ctrl+Enter 提交）',
-  'gitCommit.generating': '正在生成提交信息…',
-  'gitCommit.genFailed': '自动生成失败 — 请手动输入提交信息',
-  'gitCommit.prLogUnavailable': '无法加载所选目标分支的提交记录。',
-  'gitCommit.prPushFirst': '请先将分支推送到远程仓库，再创建合并请求。',
-  'gitCommit.commit': '提交',
-  'gitCommit.commitAndPush': '提交并推送',
-  'gitCommit.createPr': '创建合并请求',
-  'gitCommit.prTitlePlaceholder': '合并请求标题',
-  'gitCommit.prBodyPlaceholder': '描述（可选）',
-  'gitCommit.prEdit': '编辑',
-  'gitCommit.prPreview': '预览',
-  'gitCommit.prSubmit': '创建',
-  'gitCommit.prCreated': (v) => `合并请求 #${v?.number ?? ''} 已创建`,
-  'gitCommit.commitSuccess': (v) => `已提交 ${v?.sha ?? ''}`,
-  'gitCommit.commitPushSuccess': (v) => `已提交并推送 ${v?.sha ?? ''}`,
-  'gitCommit.commitSuccessPushFailed': (v) =>
-    `已提交 ${v?.sha ?? ''} — 推送失败：${v?.error ?? '未知错误'}`,
-  'branchSelect.baseBranch': '目标分支',
-  'branchSelect.search': '搜索分支…',
-  'branchSelect.loading': '加载中…',
-  'branchSelect.noMatches': '无匹配',
-  'branchSelect.error': '分支加载失败',
-  'branchSelect.retry': '重试',
-  'branchSelect.local': '本地',
-  'gitDiff.title': '变更',
-  'gitDiff.summary': (v) =>
-    `${v?.count ?? 0} 个文件 · +${v?.added ?? 0} −${v?.removed ?? 0}`,
-  'gitDiff.loading': '加载变更中…',
-  'gitDiff.empty': '工作区无变更',
-  'gitDiff.unavailable': '此工作区无 Git',
-  'gitDiff.error': '加载变更失败',
-  'gitDiff.binary': '二进制',
-  'gitDiff.untracked': '未跟踪',
-  'gitDiff.deleted': '已删除',
-  'gitDiff.noDiff': '无差异可显示',
-  'gitDiff.fileError': '加载此差异失败',
-  'gitDiff.truncated': '差异已截断——文件过大，未完整显示',
-  'gitDiff.hidden': (v) => `还有 ${v?.count ?? 0} 个文件未显示`,
-  'gitDiff.expand': (v) => `显示 ${v?.path ?? '文件'} 的变更`,
-  'gitDiff.collapse': (v) => `隐藏 ${v?.path ?? '文件'} 的变更`,
-  'gitMode.title': 'Git 模式',
-  'gitMode.current': '当前分支',
-  'gitMode.currentDesc': (v) => `直接在 ${v?.branch ?? 'main'} 上开发`,
-  'gitMode.branch': '新建分支',
-  'gitMode.branchDesc': (v) => `从 ${v?.branch ?? 'main'} 创建新分支`,
-  'gitMode.branchPlaceholder': 'feat/my-feature',
-  'gitMode.branchLabel': '分支名',
-  'gitMode.branchConflictWarning': '同一 workspace 同时只能有一个分支会话',
-  'gitMode.branchHint': '在工作目录中切换到新分支',
-  'gitMode.branchInvalidName': '分支名不合法',
-  'gitMode.worktree': 'Worktree 隔离',
-  'gitMode.worktreeDesc': '独立副本 · 可并行',
-  'gitMode.confirmBranch': '创建分支',
-  'gitMode.confirmWorktree': '创建 Worktree',
-  'gitMode.resetToCurrent': '恢复当前分支',
-  'gitLog.title': '提交历史',
-  'gitLog.subtitle': (v) => `${v?.count ?? 0} 条提交`,
-  'gitLog.loading': '加载历史中…',
-  'gitLog.empty': '暂无提交',
-  'gitLog.unavailable': '此工作区不可用 Git',
-  'gitLog.error': '加载历史失败',
-  'gitLog.loadMore': '加载更多',
-  'gitLog.loadingMore': '加载中…',
-  'gitLog.files': (v) =>
-    `${v?.count ?? 0} 个文件 · +${v?.added ?? 0} −${v?.removed ?? 0}`,
-  'gitLog.detailError': '加载提交详情失败',
-  'gitLog.hidden': (v) => `还有 ${v?.count ?? 0} 个文件未显示`,
-  'gitLog.copySha': (v) => `复制提交 ${v?.sha ?? ''}`,
-  'githubPrs.title': '拉取请求',
-  'githubPrs.subtitle': (v) => `${v?.count ?? 0} 个开放`,
-  'githubPrs.loading': '加载拉取请求中…',
-  'githubPrs.empty': '没有开放的拉取请求',
-  'githubPrs.unavailable': '当前工作区不是 git 仓库',
-  'githubPrs.error': '加载拉取请求失败',
-  'githubPrs.cliUnavailable':
-    'daemon 所在主机未安装 GitHub CLI(gh)。\n请先安装并运行 `gh auth login`,然后重试。',
-  'githubPrs.reviewApproved': '已批准',
-  'githubPrs.reviewChanges': '要求修改',
-  'githubPrs.reviewRequired': '需要审查',
-  'githubPrs.checksPassing': '检查通过',
-  'githubPrs.checksFailing': '检查失败',
-  'githubPrs.checksPending': '检查进行中',
-  'githubPrs.open': (v) => `在 GitHub 上打开拉取请求 #${v?.number ?? ''}`,
-  'workspace.paneLabel': (v) => `工作区：${v?.name ?? ''}`,
-  // Tool display names (chat-stream badge labels). Keyed by `toolName.<wire>`;
-  // a wire name with no entry here falls back to the English display name via
-  // `localizeToolDisplayName`. Acronyms and product names stay verbatim.
-  'toolName.edit': '编辑',
-  'toolName.write_file': '写入文件',
-  'toolName.read_file': '读取文件',
-  'toolName.zoom_image': '图片放大',
-  'toolName.grep': '搜索内容',
-  'toolName.grep_search': '搜索内容',
-  'toolName.glob': '查找文件',
-  'toolName.run_shell_command': '运行命令',
-  'toolName.todo_write': '任务清单',
-  'toolName.get_goal': '目标',
-  'toolName.update_goal': '更新目标',
-  'toolName.save_memory': '保存记忆',
-  'toolName.agent': '智能体',
-  'toolName.skill': '查看技能',
-  'toolName.enter_plan_mode': '进入计划模式',
-  'toolName.exit_plan_mode': '退出计划模式',
-  'toolName.web_fetch': '网络搜索',
-  'toolName.webfetch': '网络搜索',
-  'toolName.fetch': '网络搜索',
-  'toolName.web_search': '网络搜索',
-  'toolName.list_directory': '列出文件',
-  'toolName.lsp': 'LSP',
-  'toolName.ask_user_question': '询问用户',
-  'toolName.cron_create': '创建定时任务',
-  'toolName.cron_list': '定时任务列表',
-  'toolName.cron_delete': '删除定时任务',
-  'toolName.tts_notification': '语音通知',
-  'toolName.task_create': '创建任务',
-  'toolName.task_update': '更新任务',
-  'toolName.task_list': '任务列表',
-  'toolName.task_stop': '停止任务',
-  'toolName.team_create': '创建团队',
-  'toolName.team_delete': '删除团队',
-  'toolName.send_message': '发送消息',
-  'toolName.request_shutdown': '请求下线',
-  'toolName.list_agents': '列出 Agent',
-  'toolName.structured_output': '结构化输出',
-  'toolName.monitor': '监控',
-  'toolName.notebook_edit': '编辑 Notebook',
-  'toolName.tool_search': '工具搜索',
-  'toolName.enter_worktree': '进入 Worktree',
-  'toolName.exit_worktree': '退出 Worktree',
-  'toolName.workflow': '工作流',
-  'toolName.team_plan_approval': '团队计划审批',
-  'toolName.loop_wakeup': '循环唤醒',
-  'toolName.create_sub_session': '创建子会话',
-  'toolName.read_mcp_resource': '读取 MCP 资源',
-  'toolName.artifact': '制品',
-  'toolName.record_artifact': '记录制品',
-  'toolName.report_findings': '上报评审发现',
-  'toolName.image_gen': '生成图片',
-  'toolName.display_image': '显示图片',
-  // web-shell-only wire aliases (see TOOL_DISPLAY_NAMES in toolFormatting.ts)
-  'toolName.bash': '运行命令',
-  'toolName.shell': 'Shell 命令',
-  'toolName.read': '读取文件',
-  'toolName.readfile': '读取文件',
-  'toolName.write': '写入文件',
-  'toolName.writefile': '写入文件',
-  'toolName.search': '搜索内容',
-  'toolName.todowrite': '任务清单',
-  'toolName.savememory': '保存记忆',
-  'toolName.askuserquestion': '询问用户',
-  'toolName.toolsearch': '工具搜索',
-  'about.auth': '认证',
-  'about.baseUrl': 'Base URL',
-  'about.fastModel': '快速模型',
-  'about.memoryUsage': '内存使用',
-  'about.model': '模型',
-  'about.noProxy': 'no proxy',
-  'about.noSandbox': 'no sandbox',
-  'about.platform': '操作系统',
-  'about.proxy': '代理',
-  'about.qwenCode': 'Qwen Code',
-  'about.runtime': '运行环境',
-  'about.sandbox': '沙箱',
-  'about.sessionId': '会话 ID',
-  'about.title': '状态',
-  'agent.back': '返回',
-  'agent.builtInBadge': '（内置）',
-  'agent.action.delete': '删除智能体',
-  'agent.action.edit': '编辑智能体',
-  'agent.action.view': '查看智能体',
-  'agent.chooseAction': (v) => `选择操作：${v?.name ?? ''}`,
-  'agent.chooseActionTitle': '选择操作',
-  'agent.colorLabel': '颜色：',
-  'agent.colorUpdated': (v) => `已更新 ${v?.name ?? ''} 的颜色`,
-  'agent.create': '创建新的智能体',
-  'agent.create.button': '创建',
-  'agent.create.confirm': '确认并保存',
-  'agent.create.desc': '创建新的智能体',
-  'agent.create.descPlaceholder': '这个智能体做什么？',
-  'agent.create.describeAgent': '描述需求',
-  'agent.create.description': '描述',
-  'agent.create.editAgain': '编辑',
-  'agent.create.enterDescription': '输入描述',
-  'agent.create.enterName': '输入子智能体名称',
-  'agent.create.enterPrompt': '输入系统提示词',
-  'agent.create.generateFailed': (v) =>
-    `生成子智能体失败：${v?.error ?? '未知错误'}`,
-  'agent.create.generate': '生成',
-  'agent.create.generatedDescription': '描述',
-  'agent.create.generatedSystemPrompt': '系统提示词',
-  'agent.create.generatingConfig': '正在生成子智能体配置...',
-  'agent.create.generatingPrompt': '生成中...',
-  'agent.create.loading': '创建中...',
-  'agent.create.location': '选择位置',
-  'agent.create.method': '选择生成方式',
-  'agent.create.method.manual': '手动创建',
-  'agent.create.method.qwen': '使用 Qwen Code 生成',
-  'agent.create.method.qwen.recommended': '使用 Qwen Code 生成（推荐）',
-  'agent.create.method.qwen.desc': 'LLM 生成描述和系统提示词',
-  'agent.create.name': '名称',
-  'agent.create.namePlaceholder': 'my-agent',
-  'agent.create.nameHelp': '输入此子智能体清晰且唯一的名称。',
-  'agent.create.project': '项目',
-  'agent.create.project.cli': '工作区',
-  'agent.create.project.desc': '创建项目级智能体',
-  'agent.create.prompt': '系统提示词',
-  'agent.create.promptPlaceholder': '你是一个专门的智能体...',
-  'agent.create.promptPlaceholder.cli': '例如：你是一名专业的代码审查员...',
-  'agent.create.promptHelp':
-    '编写定义此子智能体行为的系统提示词。为了获得最佳效果，请全面描述。',
-  'agent.create.preview': '预览',
-  'agent.create.qwenHint':
-    '说明职责、使用场景和重要约束，然后分别生成各项内容。',
-  'agent.create.qwenPlaceholder':
-    '> 例如：专业的代码审查员，根据最佳实践审查代码...',
-  'agent.create.regenerate': '重新生成草稿',
-  'agent.create.required': '名称、描述和系统提示词均为必填项。',
-  'agent.create.tools': '允许的工具',
-  'agent.create.toolsHelp':
-    '使用逗号或换行分隔 canonical 工具名称；MCP 工具使用 mcp__server__tool，留空表示继承全部工具。',
-  'agent.create.disallowedTools': '禁用的工具',
-  'agent.create.model': '模型',
-  'agent.create.approvalMode': '审批模式',
-  'agent.create.maxTurns': '最大执行轮次',
-  'agent.create.maxTurnsHelp':
-    '限制智能体完成单次任务时的模型调用轮数，达到上限后将停止执行。留空表示不设置智能体层级的限制。',
-  'agent.create.maxTurnsInvalid': '最大执行轮次必须是正整数。',
-  'agent.create.mcpServers': 'MCP Server',
-  'agent.create.mcpServers.empty': '暂无可用的 MCP Server。',
-  'agent.create.mcpServers.select': '选择 MCP Server',
-  'agent.create.mcpServers.noneSelected': '尚未选择 MCP Server。',
-  'agent.create.modelGenerate': '模型生成',
-  'agent.create.modelGenerate.description':
-    '描述你的需求，然后分别生成并检查描述和系统提示词。',
-  'agent.create.color': '颜色',
-  'agent.create.jsonObjectHelp': '请输入 JSON 对象，或留空。',
-  'agent.create.save': '保存智能体',
-  'agent.create.scope': '类别',
-  'agent.create.manualDescHelp': '描述此子智能体应该在何时以及如何使用。',
-  'agent.create.manualDescPlaceholder':
-    '例如：根据最佳实践和潜在 bug 审查代码。',
-  'agent.create.tools.builtin': '内置工具',
-  'agent.create.tools.empty': '暂无可用工具。',
-  'agent.create.tools.mcp': 'MCP 工具',
-  'agent.create.tools.type': '工具类型',
-  'agent.create.tools.selectServer': '选择 MCP Server',
-  'agent.create.tools.selectTool': '选择工具',
-  'agent.create.tools.noneSelected': '尚未选择工具。',
-  'agent.create.tools.initializing': '正在初始化工具目录...',
-  'agent.create.tools.preheatFailed': 'ACP 预热未完成。',
-  'agent.create.tools.loadFailed': '内置工具加载失败。',
-  'agent.create.removeSelection': (v) => `移除 ${v?.name ?? ''}`,
-  'agent.create.toolsSelectHelp':
-    '选择此子智能体可以使用的工具；全部不选表示继承所有工具。',
-  'agent.create.toolsSelection': '选择工具',
-  'agent.create.tools.all': '所有工具',
-  'agent.create.tools.allDefault': '所有工具（默认）',
-  'agent.create.tools.allInfo': '已选择所有工具，包括 MCP 工具',
-  'agent.create.tools.allInfoFallback': '已选择所有工具，包括 MCP 工具',
-  'agent.create.tools.editLabel': '• 编辑工具:',
-  'agent.create.tools.executionLabel': '• 执行工具:',
-  'agent.create.tools.none': '（无）',
-  'agent.create.tools.readEdit': '读取和编辑工具',
-  'agent.create.tools.readEditExecute': '读取、编辑和执行工具',
-  'agent.create.tools.readOnlyLabel': '• 只读工具:',
-  'agent.create.tools.readOnly': '只读工具',
-  'agent.create.tools.selected': '已选择的工具:',
-  'agent.create.user': '用户',
-  'agent.create.user.cli': '全局',
-  'agent.create.user.desc': '创建用户级智能体',
-  'agent.create.useGenerated': '确认使用',
-  'agent.approval.inherit': '默认',
-  'agent.approval.default': '默认审批',
-  'agent.approval.plan': '仅规划',
-  'agent.approval.auto-edit': '自动批准编辑',
-  'agent.approval.yolo': '自动批准所有操作',
-  'agent.approval.bubble': '气泡审批',
-  'agent.approval.desc.inherit': '使用智能体默认的审批规则。',
-  'agent.approval.desc.bubble': '将工具审批请求转交给父会话处理。',
-  'agent.createFirstHint': "使用 '/agents create' 创建第一个智能体。",
-  'agent.created': (v) => `已创建 ${v?.name ?? ''}`,
-  'agent.edit.save': '保存修改',
-  'agent.updated': (v) => `已更新 ${v?.name ?? ''}`,
-  'agent.turnsBadge': (v) => `${v?.count ?? 0} 轮`,
-  'agent.delete': '删除',
-  'agent.delete.confirm': (v) => `确定要删除 "${v?.name ?? ''}" 吗？`,
-  'agent.delete.loading': '删除中...',
-  'agent.delete.no': '否',
-  'agent.delete.title': (v) => `删除 ${v?.name ?? ''}`,
-  'agent.delete.yes': '是，删除',
-  'agent.deleted': (v) => `已删除 ${v?.name ?? ''}`,
-  'agent.edit': '编辑',
-  'agent.edit.color': '编辑颜色',
-  'agent.edit.tools': '编辑工具',
-  'agent.editColorTitle': (v) => `编辑颜色：${v?.name ?? ''}`,
-  'agent.editTitle': (v) => `编辑 ${v?.name ?? ''}`,
-  'agent.empty': '未找到智能体。',
-  'agent.noMatches': '未找到匹配的智能体。',
-  'agent.footer.back': 'Esc 返回',
-  'agent.footer.cliBack': 'Enter 选择 · ↑↓ 导航 · Esc 返回',
-  'agent.footer.cliSelect': 'Enter 选择 · ↑↓ 导航 · Esc 关闭',
-  'agent.footer.close': 'Esc 关闭',
-  'agent.footer.deleteConfirm': 'Enter 确认，Esc 取消',
-  'agent.footer.enterNext': '按 Enter 继续，Esc 返回',
-  'agent.footer.generating': 'Esc 取消',
-  'agent.footer.createLocation': '按 Enter 继续，↑↓ 导航，Esc 取消',
-  'agent.footer.createContinue': '按 Enter 继续，↑↓ 导航，Esc 返回',
-  'agent.footer.final': '按 Enter 保存，e 保存并编辑，Esc 返回',
-  'agent.footer.nav': '↑↓ 导航 · Enter 选择 · Esc 返回',
-  'agent.footer.navBack': '↑↓ 导航 · Enter 选择 · Esc 返回',
-  'agent.footer.navSelect': '↑↓ 导航 · Enter 选择 · Esc 关闭',
-  'agent.footer.viewerBack': 'Esc 返回',
-  'agent.filePathLabel': '文件路径：',
-  'agent.label': '智能体',
-  'agent.location': '位置',
-  'agent.level.builtin': '内置',
-  'agent.level.extension': '扩展',
-  'agent.level.project': '项目',
-  'agent.level.user': '用户',
-  'agent.level.filter': '按智能体级别筛选',
-  'agent.manage': '管理',
-  'agent.manage.desc': '管理已有智能体',
-  'agent.modelLabel': '模型：',
-  'agent.overriddenBadge': '（已被项目级智能体覆盖）',
-  'agent.readonly': '该智能体是只读的。',
-  'agent.select': '请选择一个智能体。',
-  'agent.selectAction': '选择操作',
-  'agent.descriptionLabel': '描述：',
-  'agent.systemPromptLabel': '系统提示词：',
-  'agent.level.label': '级别',
-  'agent.step': (v) => `步骤 ${v?.n ?? ''}`,
-  'agent.tools': '工具',
-  'agent.toolsLabel': '工具：',
-  'agent.detail.overview': '基本信息',
-  'agent.detail.tools': '工具',
-  'agent.detail.mcp': 'MCP',
-  'agent.detail.hooks': 'Hooks',
-  'agent.detail.systemPrompt': '系统提示词',
-  'agent.toolsUpdated': (v) => `已更新 ${v?.name ?? ''} 的工具`,
-  'agent.usingCount': (v) => `使用中：${v?.count ?? 0} 个智能体`,
-  'agent.view': '查看',
-  'agents.closed': '智能体面板已关闭。',
-  'agents.title': '智能体',
-  'subagent.result': '结果',
-  'subagent.tools': (v) => `工具 (${v?.count ?? 0})`,
-  'subagent.toolsCount': (v) => `${v?.count ?? 0} 个工具`,
-  'subagent.toggleStream': '展开/收起子智能体详情',
-  'subagent.pending': '等待中',
-  'subagent.running': '运行中',
-  'subagent.background': '后台任务',
-  'subagent.completed': '已完成',
-  'subagent.failed': '失败',
-  'subagent.cancelled': '已取消',
-  'subagent.paused': '已暂停',
-  'subagent.detailsLoading': '正在加载子智能体详情…',
-  'subagent.detailsLoadFailed': '子智能体详情加载失败。',
-  'agentType.general-purpose': '通用',
-  'agentType.explore': '探索',
-  'agentType.statusline-setup': '状态栏设置',
-  'agentType.review-agent': '代码评审',
-  'agentType.test-engineer': '测试工程师',
-  'agentType.fork': '分支',
-  'timeline.parallelAgents': '并行智能体',
-  'timeline.thinking': '思考',
-  'timeline.assistantUpdate': '助手更新',
-  'timeline.toolCalls': (v) => `${v?.count ?? 0} 个工具调用`,
-  'timeline.planUpdate': '计划更新',
-  'timeline.statusUpdate': '状态更新',
-  'timeline.userTurn': '用户轮次',
-  'timeline.planDetail': '计划更新',
-  'timeline.parallelAgentsDetail': (v) => `${v?.count ?? 0} 个并行智能体`,
-  'timeline.noActivity': '无活动',
-  'timeline.sessionTimeline': '会话时间线',
-  'timeline.turnPrefix': (v) => `第 ${v?.index ?? 0} 轮`,
-  'timeline.currentTurn': '当前轮次',
-  'timeline.kind.thought': '思考',
-  'timeline.kind.commentary': '助手更新',
-  'timeline.kind.tool': '工具调用',
-  'timeline.kind.agents': '并行智能体',
-  'timeline.kind.plan': '计划更新',
-  'timeline.kind.status': '状态更新',
-  'timeline.kind.none': '轮次',
-  'common.copy': '复制',
-  'common.download': '下载',
-  'common.downloading': '正在下载…',
-  'common.downloadFailed': (v) => `下载失败：${v?.message ?? ''}`,
-  'common.open': '打开',
-  'common.openFailed': (v) => `无法打开链接：${v?.message ?? ''}`,
-  'artifact.openLink': '打开链接',
-  'common.na': '不适用',
-  'common.server': '服务器',
-  'common.agent': '智能体',
-  'common.auto': '自动',
-  'common.runtime': '运行时',
-  'common.failedToLoad': '加载失败',
-  'auth.notSet': '（未设置）',
-  'auth.apiKeyPlaceholder': 'sk-...',
-  'auth.modelsPlaceholder': '模型ID-1, 模型ID-2',
-  'model.usingModel': (v) =>
-    `正在使用${v?.isRuntime ? '运行时' : ''}模型：${v?.modelId ?? ''}`,
-  'mermaid.label': 'mermaid',
-  'mermaid.errorLabel': 'mermaid（错误）',
-  'user.uploadedImage': (v) => `用户上传的图片 ${v?.index ?? 1}`,
-  'voice.noSpeech': '未检测到语音。',
-  'voice.stopDictation': '停止语音输入',
-  'voice.transcribing': '正在转录…',
-  'voice.starting': '正在启动…',
-  'voice.errorRetry': (v) =>
-    `语音错误 — 点击重试${v?.message ? `：${v.message}` : ''}`,
-  'voice.noSpeechRetry': '未检测到语音 — 点击重试',
-  'voice.startDictation': '开始语音输入',
-  'voice.error': '语音错误',
-  'live.title': '实时语音',
-  'live.open': '打开实时语音',
-  'live.manage': '管理正在进行的实时语音',
-  'live.readyDescription': 'Qwen Live Host 和所有必需权限均已就绪。',
-  'live.setupDescription':
-    '安装 Qwen Live Host 并完成全部授权后，才能使用实时语音。',
-  'live.noFallback':
-    '实时语音不会使用浏览器麦克风，也不会降级为缺少 Appshot 的模式。',
-  'live.shortcutHint': (v) => `全局快捷键：${v?.shortcut ?? ''}`,
-  'settings.liveShortcut.capture': '请按下快捷键',
-  'settings.liveShortcut.clear': '清除',
-  'settings.liveShortcut.off': '关闭',
-  'settings.liveSetup.title': 'Qwen Live',
-  'settings.liveSetup.experimental': '实验性',
-  'settings.liveSetup.description':
-    '在这台 Mac 的任意界面通过 Realtime 语音、Appshot 和任务交接与 Qwen 对话。',
-  'settings.liveSetup.enable': '启用 Qwen Live',
-  'settings.liveSetup.apiKey': 'DashScope Realtime API Key',
-  'settings.liveSetup.apiKeyPlaceholder': '输入 DashScope API Key',
-  'settings.liveSetup.apiKeyReplace': '输入新 Key 以替换当前配置',
-  'settings.liveSetup.configured': '已配置',
-  'settings.liveSetup.notConfigured': '必填',
-  'settings.liveSetup.save': '保存',
-  'settings.liveSetup.removeKey': '移除 Key',
-  'settings.liveSetup.shortcut': '全局快捷键',
-  'settings.liveSetup.host': 'Qwen Live Host',
-  'settings.liveSetup.openHost': '打开 Host',
-  'settings.liveSetup.retry': '重试',
-  'settings.liveSetup.permission.microphone': '麦克风',
-  'settings.liveSetup.permission.accessibility': '辅助功能',
-  'settings.liveSetup.permission.screenRecording': '屏幕录制',
-  'settings.liveSetup.permissionHint':
-    '请在 Qwen Live Host 中完成尚未授权的项目；全部权限就绪前 Live 不可使用。',
-  'settings.liveSetup.requirement.ready': '已就绪',
-  'settings.liveSetup.requirement.missing': '缺失',
-  'settings.liveSetup.requirement.denied': '未授权',
-  'settings.liveSetup.requirement.unavailable': '不可用',
-  'settings.liveSetup.requirement.checking': '检查中',
-  'settings.liveSetup.install.missing': '等待安装',
-  'settings.liveSetup.install.checking': '正在检查安装…',
-  'settings.liveSetup.install.downloading': '正在下载已签名 Host…',
-  'settings.liveSetup.install.verifying': '正在校验签名和校验和…',
-  'settings.liveSetup.install.installing': '正在安装…',
-  'settings.liveSetup.install.launching': '正在打开 Host…',
-  'settings.liveSetup.install.installed': '已安装',
-  'settings.liveSetup.install.error': '安装需要处理',
-  'settings.liveSetup.confirmTitle': '启用实验性 Qwen Live？',
-  'settings.liveSetup.confirmDescription':
-    'Qwen Code 将自动下载、校验、安装并打开已签名的 Qwen Live Host。之后 macOS 会要求授予麦克风、辅助功能和屏幕录制权限。',
-  'settings.liveSetup.cancel': '取消',
-  'settings.liveSetup.confirm': '启用并安装',
-  'live.refresh': '刷新状态',
-  'live.startOrResume': '开始或继续',
-  'live.newConversation': '新建对话',
-  'live.stop': '停止实时语音',
-  'live.muteInput': '麦克风静音',
-  'live.unmuteInput': '取消麦克风静音',
-  'live.muteOutput': '扬声器静音',
-  'live.unmuteOutput': '取消扬声器静音',
-  'live.state.unavailable': '实时语音不可用',
-  'live.state.idle': '可以开始语音对话',
-  'live.state.starting': '正在开始语音对话…',
-  'live.state.listening': '正在聆听',
-  'live.state.thinking': '思考中',
-  'live.state.speaking': '正在回答',
-  'live.state.stopping': '正在停止…',
-  'live.state.error': '语音对话已停止',
-  'live.requirement.host': 'Qwen Live Host',
-  'live.requirement.microphone': '麦克风',
-  'live.requirement.accessibility': '辅助功能',
-  'live.requirement.screenRecording': '屏幕录制',
-  'live.requirement.audioInput': '音频输入',
-  'live.requirement.audioOutput': '音频输出',
-  'live.requirement.globalShortcut': '全局快捷键',
-  'live.requirement.appshot': 'Appshot',
-  'live.requirement.provider': 'Realtime 模型服务',
-  'live.requirementState.ready': '已就绪',
-  'live.requirementState.missing': '未安装',
-  'live.requirementState.denied': '未授权',
-  'live.requirementState.unavailable': '不可用',
-  'live.requirementState.checking': '检查中',
-  'resume.failedToLoad': '加载会话失败',
-  'toast.dismiss': '关闭通知',
-  'toast.dismissShort': '关闭',
-  'insight.ready': 'Insight 报告已生成！',
-  'request.cancelled': '请求已取消。',
-  'visionBridge.model': '视觉模型',
-  'visionBridge.skipped': (v) =>
-    `视觉桥接已取消。${v?.egressOccurred === 1 ? `你的图片及提示词/上下文已发送至 ${v?.target ?? ''}。` : ''}`,
-  'visionBridge.failed': (v) =>
-    v?.egressOccurred === 1
-      ? `视觉桥接（${v?.modelName ?? ''}）失败：视觉模型请求失败。你的图片及提示词/上下文已发送至 ${v?.target ?? ''}。图片未被解析。`
-      : `视觉桥接（${v?.target ?? ''}）失败：视觉桥接无法运行。图片未被解析。`,
-  'visionBridge.ok': (v) =>
-    `已通过 ${v?.target ?? ''} 将 ${v?.convertedCount ?? 0} 张图片转换为文本${Number(v?.omittedCount ?? 0) > 0 ? `（已忽略 ${v?.omittedCount ?? 0} 张图片）` : ''}。${v?.egressOccurred === 1 ? '你的图片及提示词/上下文已发送至该模型。' : ''}`,
-  'approval.execQuestion': (v) => `允许执行：'${v?.tool ?? ''}'？`,
-  'approval.changeQuestion': '是否继续？',
-  'approval.launchAgentQuestion': '启动这个 agent？',
-  'approval.option.allowOnce': '是，允许一次',
-  'approval.option.allowOnceAndSwitchToDefault': '允许一次并切换到默认模式',
-  'approval.option.restorePrevious': '是，恢复之前的模式',
-  'approval.option.rejectOnce': '拒绝',
-  'approval.option.allowAllEdits': '允许所有编辑',
-  'approval.option.allowAlwaysProject': '项目内始终允许',
-  'approval.option.allowAlwaysUser': '对此用户始终允许',
-  'approval.option.allowAlwaysServer': '对此服务始终允许',
-  'approval.option.allowAlwaysTool': '对此工具始终允许',
-  'assistant.branch': '分叉',
-  'assistant.copy': '复制',
-  'at.category.extensions': '扩展',
-  'at.category.extensions.description': '引用已启用扩展',
-  'at.category.files': '文件',
-  'at.category.files.description': '引用工作区文件',
-  'at.files.upload': '上传文件',
-  'at.files.upload.description': '上传文件到此文件夹',
-  'composer.upload.pending': '等待中',
-  'composer.upload.uploading': '上传中',
-  'composer.upload.done': '已上传',
-  'composer.upload.error': '失败',
-  'composer.upload.error.noDaemon': '未连接 Daemon',
-  'composer.upload.error.tooLarge': (v) =>
-    `文件超过 ${v?.limit ?? ''} 上传上限`,
-  'composer.upload.error.tooManyFiles': (v) =>
-    `另有 ${v?.count ?? 0} 个文件未添加（单批数量上限）`,
-  'composer.upload.cancel': '取消上传',
-  'composer.upload.dismiss': '关闭',
-  'composer.upload.renamed': '已保存为',
-  'composer.upload.drop': '拖放文件',
-  'composer.dropChoice.title': (v) => `添加拖入的 ${v?.count ?? 0} 个文件`,
-  'composer.dropChoice.description':
-    '可作为当前消息的附件供 Agent 读取，或上传到工作区并插入 @ 引用。',
-  'composer.dropChoice.cancel': '取消',
-  'composer.dropChoice.upload': '上传到工作区',
-  'composer.dropChoice.reference': '添加为附件',
-  'composer.dropChoice.moreFiles': (v) => `另有 ${v?.count ?? 0} 个文件`,
-  'at.category.mcpResources': 'MCP 资源',
-  'at.category.mcpResources.description': '引用 MCP server 资源',
-  'at.menu': '引用菜单',
-  'common.back': '返回',
-  'common.all': '全部',
-  'common.add': '添加',
-  'common.cancel': '取消',
-  'common.close': '关闭',
-  'common.fullscreen': '全屏',
-  'common.exitFullscreen': '退出全屏',
-  'common.continue': '继续',
-  'common.current': '当前',
-  'common.disabled': '已禁用',
-  'common.enabled': '已启用',
-  'common.enterSelect': '回车选择',
-  'common.invalid': '无效',
-  'common.loading': '加载中...',
-  'common.retry': '重试',
-  'common.save': '保存',
-  'common.navigate': '↑↓ 导航',
-  'common.next': '下一步',
-  'common.noResults': '无结果',
-  'common.previous': '上一步',
-  'common.expand': '展开',
-  'common.collapse': '收起',
-  'common.refresh': '刷新',
-  'common.search': '搜索',
-  'common.valid': '有效',
-  'common.clients': (v) => `${v?.count ?? 0} 个客户端`,
-  'agent.count': (v) => `${v?.count ?? 0} 个智能体`,
-  'askUser.submit': '提交',
-  'askUser.submitting': '提交中...',
-  'askUser.submitFailed': '提交回答失败',
-  'askUser.submitOptionUnavailable': '提交选项不可用',
-  'askUser.ignore': '忽略',
-  'askUser.multiHint': '可多选',
-  'askUser.progress': (v) => `${v?.current ?? 0}/${v?.total ?? 0} 个问题`,
-  'askUser.selectAnswer': '选择一个答案',
-  'askUser.typePlaceholder': '输入内容...',
-  'askUser.shortcuts.previous': '← 上一步',
-  'askUser.shortcuts.optionsSingle': '↑↓ 选择 · Enter 提交',
-  'askUser.shortcuts.optionsNext': '↑↓ 选择 · Enter 下一步',
-  'askUser.shortcuts.optionsFinal': '↑↓ 选择 · Enter 提交',
-  'askUser.shortcuts.multiSingle':
-    '↑↓ 移动 · Space 选中/取消 · Enter 选中并提交',
-  'askUser.shortcuts.multiNext':
-    '↑↓ 移动 · Space 选中/取消 · Enter 选中并下一步',
-  'askUser.shortcuts.multiFinal':
-    '↑↓ 移动 · Space 选中/取消 · Enter 选中并提交',
-  'askUser.shortcuts.customTrigger': '↑↓ 选择 · Enter 编辑',
-  'askUser.shortcuts.customTriggerMulti': '↑↓ 移动 · Enter 编辑',
-  'askUser.shortcuts.inputEmpty': '输入答案 · Esc 退出编辑',
-  'askUser.shortcuts.inputSingle': 'Enter 提交 · Esc 退出编辑',
-  'askUser.shortcuts.inputNext': 'Enter 下一步 · Esc 退出编辑',
-  'askUser.shortcuts.inputFinal': 'Enter 提交 · Esc 退出编辑',
-  'copy.failedFallback': '复制到剪贴板失败',
-  'copy.inlineLatexMissing': '最后一条 AI 输出中没有匹配的行内 LaTeX 表达式。',
-  'copy.latexMissing': '最后一条 AI 输出中没有匹配的 LaTeX 块。',
-  'copy.noOutput': '历史记录中没有可复制的输出',
-  'copy.noText': '最后一条 AI 输出没有可复制的文本。',
-  'copy.codeMissing': '最后一条 AI 输出中没有匹配的代码块。',
-  'copy.outputCopied': '已复制最后一条输出到剪贴板',
-  'copy.toClipboard': (v) => `${v?.label ?? '内容'} 已复制到剪贴板`,
-  'code.copy': '复制',
-  'code.copied': '已复制！',
-  'echartsChart.noData': '暂无数据',
-  'echartsChart.tableNotice': (v) => {
-    const omittedRows = Number(v?.omittedRows ?? 0);
-    const omittedColumns = Number(v?.omittedColumns ?? 0);
-    if (omittedRows > 0 && omittedColumns > 0) {
-      return `显示 ${v?.visibleRows ?? 0}/${v?.totalRows ?? 0} 行，${v?.visibleColumns ?? 0}/${v?.totalColumns ?? 0} 列`;
-    }
-    if (omittedColumns > 0) {
-      return `显示 ${v?.visibleColumns ?? 0}/${v?.totalColumns ?? 0} 列`;
-    }
-    return `显示 ${v?.visibleRows ?? 0}/${v?.totalRows ?? 0} 行`;
-  },
-  'echartsChart.rendering': '正在渲染图表',
-  'echartsChart.renderFailed': '图表渲染失败。',
-  'echartsChart.viewMode': '视图模式',
-  'echartsChart.showChart': '显示图表',
-  'echartsChart.showData': '显示数据',
-  'echartsChart.chart': '图表',
-  'echartsChart.data': '数据',
-  'markdownTable.blank': '(空白)',
-  'markdownTable.column': (v) => `第 ${v?.index ?? ''} 列`,
-  'markdownTable.rows': (v) => `共${v?.count ?? 0}行`,
-  'markdownTable.rowsFiltered': (v) => `${v?.visible ?? 0}/${v?.total ?? 0} 行`,
-  'markdownTable.hint': '点击表头排序，点击 ▾ 打开筛选。',
-  'markdownTable.filtersActive': (v) => `${v?.count ?? 0} 个筛选`,
-  'markdownTable.selection.selected': '已选',
-  'markdownTable.selection.nonEmpty': '非空',
-  'markdownTable.selection.numeric': '数值',
-  'markdownTable.selection.sum': '求和',
-  'markdownTable.selection.average': '平均',
-  'markdownTable.selection.min': '最小',
-  'markdownTable.selection.max': '最大',
-  'markdownTable.copyTsv': '复制 TSV',
-  'markdownTable.copyTsvHint': '复制为 TSV，可粘贴到 Excel 等表格应用',
-  'markdownTable.copyVisible': '复制表格',
-  'markdownTable.customColumns': '自定义列',
-  'markdownTable.customColumns.tableSection': '显示在表格列的信息',
-  'markdownTable.customColumns.detailSection': '显示在折叠面板的信息',
-  'markdownTable.customColumns.toggleAllTable': '切换全部表格列',
-  'markdownTable.customColumns.toggleAllDetails': '切换全部折叠面板字段',
-  'markdownTable.customColumns.reset': '重置',
-  'markdownTable.customColumns.noDetails': '未选择折叠面板字段',
-  'markdownTable.freezeFirstColumn': '冻结首列',
-  'markdownTable.unfreezeFirstColumn': '取消冻结首列',
-  'markdownTable.densityLabel': '表格密度',
-  'markdownTable.densityCurrent': (v) => `${v?.density ?? ''}密度`,
-  'markdownTable.density': (v) => `密度：${v?.density ?? ''}`,
-  'markdownTable.density.standard': '标准',
-  'markdownTable.density.compact': '紧凑',
-  'markdownTable.density.comfortable': '舒适',
-  'markdownTable.expandLongText': '展开文本',
-  'markdownTable.collapseLongText': '收起文本',
-  'markdownTable.emptyValue': '(空白)',
-  'markdownTable.hideColumn': '隐藏列',
-  'markdownTable.showHiddenColumns': (v) => `显示 ${v?.count ?? 0} 个隐藏列`,
-  'markdownTable.moveColumn': (v) => `移动 ${v?.column ?? ''}`,
-  'markdownTable.resizeColumn': (v) => `调整 ${v?.column ?? ''} 列宽`,
-  'markdownTable.rowDetails': '详情',
-  'markdownTable.rowDetailsAria': (v) => `查看第 ${v?.index ?? ''} 行详情`,
-  'markdownTable.closeRowDetailsAria': (v) => `收起第 ${v?.index ?? ''} 行详情`,
-  'markdownTable.detailsHeader': '单行详情',
-  'markdownTable.cellDialogTitle': '当前字段值',
-  'markdownTable.copyCell': '复制',
-  'markdownTable.close': '关闭',
-  'markdownTable.actions': '操作',
-  'markdownTable.sortByColumn': (v) => `按 ${v?.column ?? ''} 排序`,
-  'markdownTable.sortByColumnAsc': (v) => `${v?.column ?? ''} 已升序排序`,
-  'markdownTable.sortByColumnDesc': (v) => `${v?.column ?? ''} 已降序排序`,
-  'markdownTable.filterColumn': (v) => `筛选 ${v?.column ?? ''}`,
-  'markdownTable.empty': '此表格没有数据。',
-  'markdownTable.emptyFiltered': '没有符合筛选条件的行。',
-  'markdownTable.sort.asc': '升序排序',
-  'markdownTable.sort.desc': '降序排序',
-  'markdownTable.sort.clear': '清除排序',
-  'markdownTable.filter.searchPlaceholder': '搜索筛选值',
-  'markdownTable.filter.searchAria': (v) => `搜索 ${v?.column ?? ''}`,
-  'markdownTable.filter.selectVisible': '全选当前结果',
-  'markdownTable.filter.optionLimit': (v) =>
-    `已显示前 ${v?.count ?? 0} 项，请搜索缩小范围`,
-  'markdownTable.filter.noOptions': '没有匹配项',
-  'markdownTable.filter.custom': '自定义筛选',
-  'markdownTable.filter.numberAria': (v) => `数字筛选 ${v?.column ?? ''}`,
-  'markdownTable.filter.textAria': (v) => `文本筛选 ${v?.column ?? ''}`,
-  'markdownTable.filter.numberPlaceholder': '数值',
-  'markdownTable.filter.toPlaceholder': '到',
-  'markdownTable.filter.textPlaceholder': '输入筛选条件',
-  'markdownTable.filter.reset': '重置',
-  'markdownTable.filter.cancel': '取消',
-  'markdownTable.filter.confirm': '确认',
-  'markdownTable.filter.text.contains': '包含',
-  'markdownTable.filter.text.equals': '等于',
-  'markdownTable.filter.text.notEquals': '不等于',
-  'markdownTable.filter.text.startsWith': '开头是',
-  'markdownTable.filter.text.endsWith': '结尾是',
-  'markdownTable.filter.number.gt': '大于',
-  'markdownTable.filter.number.gte': '大于等于',
-  'markdownTable.filter.number.lt': '小于',
-  'markdownTable.filter.number.lte': '小于等于',
-  'markdownTable.filter.number.between': '区间',
-  'mermaid.rendering': '正在渲染图表...',
-  'mermaid.viewCode': '</>',
-  'mermaid.viewDiagram': '⊞',
-  'mermaid.zoomIn': '+',
-  'mermaid.zoomOut': '−',
-  'mermaid.zoomReset': '↺',
-  'contextUsage.active': '已激活',
-  'contextUsage.autocompactBuffer': '自动压缩缓冲区',
-  'contextUsage.bodyLoaded': '已加载正文',
-  'contextUsage.builtinTools': '内置工具',
-  'contextUsage.contextWindow': '上下文窗口',
-  'contextUsage.detailHint': '运行 /context detail 查看逐项明细。',
-  'contextUsage.estimatedOverhead': '预估的对话前开销',
-  'contextUsage.estimatedUntilProviderUsage':
-    'Token 使用量为估算值，直到收到服务商返回的使用量。',
-  'contextUsage.free': '空闲',
-  'contextUsage.memoryFiles': 'Memory 文件',
-  'contextUsage.messages': '消息',
-  'contextUsage.mcpTools': 'MCP 工具',
-  'contextUsage.model': '模型',
-  'contextUsage.noSession':
-    '当前还没有会话。请先发送第一条消息，再查看上下文使用情况。',
-  'contextUsage.noApiResponse':
-    '尚无 API 响应。发送一条消息后可查看实际使用量。',
-  'contextUsage.overLimit':
-    '上下文已超过限制！请使用 /compress 或 /clear 减少占用。',
-  'contextUsage.skills': 'Skills',
-  'contextUsage.systemPrompt': '系统提示词',
-  'contextUsage.title': '上下文使用情况',
-  'contextUsage.tokens': 'tokens',
-  'contextUsage.usageByCategory': '按类别统计',
-  'contextUsage.used': '已用',
-  'daemon.title': 'Daemon 状态',
-  'daemon.details.loading': '正在加载诊断信息...',
-  'daemon.details.failed': '诊断信息加载失败。',
-  'daemon.refresh': '刷新',
-  'daemon.loading': '正在加载 Daemon 状态...',
-  'daemon.loadFailed': '加载 Daemon 状态失败',
-  'daemon.updatedAt': (v) => `更新于 ${v?.time ?? ''}`,
-  'daemon.none': '无',
-  'daemon.level.ok': '正常',
-  'daemon.level.warning': '警告',
-  'daemon.level.error': '错误',
-  'daemon.level.unavailable': '不可用',
-  'daemon.issues.title': '问题',
-  'daemon.overview.title': 'Daemon',
-  'daemon.overview.version': '版本',
-  'daemon.overview.pid': 'PID',
-  'daemon.overview.mode': '模式',
-  'daemon.overview.uptime': '运行时长',
-  'daemon.overview.workspace': '工作区',
-  'daemon.runtime.title': '运行时',
-  'daemon.runtime.activeSessions': '活跃会话',
-  'daemon.runtime.activePrompts': '执行中的 prompt',
-  'daemon.runtime.idle': '空闲时长',
-  'daemon.runtime.noActivity': '暂无活动',
-  'daemon.runtime.pendingPermissions': '待审批权限',
-  'daemon.runtime.permissionPolicy': '权限策略',
-  'daemon.runtime.channel': 'ACP 通道',
-  'daemon.runtime.channelLive': '在线',
-  'daemon.runtime.channelDown': '离线',
-  'daemon.runtime.startingUp': '运行时启动中...',
-  'daemon.runtime.startFailed': '运行时启动失败',
-  'daemon.runtime.channelWorker': '通道 Worker',
-  'daemon.runtime.channelWorkerRestarts': 'Worker 重启次数',
-  'daemon.runtime.memory': '内存 (RSS / 堆)',
-  'daemon.transport.title': '传输',
-  'daemon.transport.restSse': 'REST SSE 流',
-  'daemon.transport.acpDisabled': 'ACP 传输未启用',
-  'daemon.transport.acpConnections': 'ACP 连接',
-  'daemon.transport.acpStreams': 'ACP 流 (会话/SSE/WS)',
-  'daemon.transport.pendingRequests': '待处理客户端请求',
-  'daemon.transport.rateLimitRejected': '限流拒绝数',
-  'daemon.security.title': '安全',
-  'daemon.security.token': 'Bearer 令牌',
-  'daemon.security.requireAuth': '强制鉴权',
-  'daemon.security.loopback': '回环绑定',
-  'daemon.security.allowOrigin': '允许来源',
-  'daemon.security.shell': '会话 Shell 命令',
-  'daemon.security.configured': '已配置',
-  'daemon.security.notConfigured': '未配置',
-  'daemon.limits.title': '限制',
-  'daemon.limits.unlimited': '无限制',
-  'daemon.limits.maxSessions': '最大会话数',
-  'daemon.limits.maxPendingPrompts': '每会话最大待处理 prompt 数',
-  'daemon.limits.maxConnections': '最大监听连接数',
-  'daemon.limits.eventRing': '事件环大小',
-  'daemon.limits.promptDeadline': 'Prompt 截止时间',
-  'daemon.limits.sessionIdle': '会话空闲超时',
-  'daemon.capabilities.title': '能力',
-  'daemon.capabilities.titleCount': (v) => `能力 (${v?.count ?? 0})`,
-  'daemon.full.sessions.title': '会话',
-  'daemon.full.sessions.empty': '无活跃会话',
-  'daemon.full.session.pendingPrompts': (v) =>
-    `${v?.count ?? 0} 个待处理 prompt`,
-  'daemon.full.session.pendingPermissions': (v) =>
-    `${v?.count ?? 0} 个待审批权限`,
-  'daemon.full.session.prompting': '执行中',
-  'daemon.full.workspace.title': '工作区诊断',
-  'daemon.full.workspace.empty': '未上报工作区诊断',
-  'daemon.full.auth.title': '认证',
-  'daemon.full.auth.providers': '设备码登录提供方',
-  'daemon.full.auth.pending': '进行中的设备码登录',
-  'daemon.full.acp.title': 'ACP 连接',
-  'daemon.tab.overview': '概览',
-  'daemon.tab.usage': '用量',
-  'daemon.tab.metrics': '指标',
-  'daemon.tab.diagnostics': '诊断',
-  'daemon.charts.title': '指标图表',
-  'daemon.charts.empty': '正在采集指标…首次采样后显示图表。',
-  'daemon.charts.concurrency': '并发',
-  'daemon.charts.activePrompts': '执行中任务',
-  'daemon.charts.activeSessions': '会话',
-  'daemon.charts.requests': '请求数',
-  'daemon.charts.reqTotal': '总数',
-  'daemon.charts.reqErrors': '错误',
-  'daemon.charts.apiLatency': 'API 耗时',
-  'daemon.charts.promptLatency': 'Prompt 延迟',
-  'daemon.charts.queueWait': '排队等待',
-  'daemon.charts.promptDuration': '端到端',
-  'daemon.charts.eventLoop': '事件循环延迟',
-  'daemon.charts.eventLoopLag': '延迟 p99',
-  'daemon.charts.queuedPrompts': '排队中',
-  'daemon.charts.reqRejected': '限流拒绝',
-  'daemon.charts.llmLatency': 'LLM 耗时',
-  'daemon.charts.apiHealth': '模型 API 健康',
-  'daemon.charts.apiErrors': 'API 报错',
-  'daemon.charts.apiRetries': '重试',
-  'daemon.charts.cpu': 'CPU',
-  'daemon.charts.pipe': 'IPC 管道',
-  'daemon.charts.pipeIn': '接收',
-  'daemon.charts.pipeOut': '发送',
-  'daemon.charts.connections': '连接数',
-  'daemon.charts.cpuDaemon': 'Daemon',
-  'daemon.charts.cpuChild': '子进程',
-  'daemon.charts.rssDaemon': 'Daemon RSS',
-  'daemon.charts.rssChild': '子进程 RSS',
-  'daemon.charts.memory': '内存',
-  'daemon.charts.heap': '堆',
-  'daemon.charts.tokens': 'Token 消耗',
-  'daemon.charts.tokensIn': '输入',
-  'daemon.charts.tokensOut': '输出',
-  'daemon.charts.peak': '峰值',
-  'daemon.charts.concurrency.help':
-    '每次采样的实时负载:正在执行的 prompt、排队中(已接受未派发)、活跃会话数。排队数超过执行数即出现背压。',
-  'daemon.charts.requests.help':
-    '每个窗口内客户端↔守护进程的 HTTP 流量,并非模型调用。总请求数、返回 4xx/5xx 的数量、被限流拒绝的数量。',
-  'daemon.charts.apiLatency.help':
-    '客户端↔守护进程 HTTP 请求耗时(p50/p95)——反映守护进程本身快慢,而非模型。与「LLM 耗时」对比可区分是"我们慢"还是"模型慢"。',
-  'daemon.charts.llmLatency.help':
-    '每轮模型 API 往返耗时(守护进程→模型→守护进程),p50/p95。属模型侧延迟,区别于上面的 HTTP「API 耗时」。',
-  'daemon.charts.apiHealth.help':
-    '服务商侧 LLM 失败。每次失败尝试 = 1 次报错,每次自动退避 = 1 次重试。瞬时 429/5xx 通常被重试吸收(报错 ≈ 重试);报错高于重试说明调用彻底失败。',
-  'daemon.charts.promptLatency.help':
-    '每个 prompt(任务):派发前在会话队列中的等待 p95,以及端到端执行 p95。等待升高即背压信号。',
-  'daemon.charts.eventLoop.help':
-    '守护进程事件循环延迟 p99——CPU 饱和 / 阻塞信号。延迟高说明守护进程被拖住,一切都会变慢。',
-  'daemon.charts.cpu.help':
-    '每次采样的 CPU 占用(占全部核心百分比):守护进程,以及运行实际 LLM/工具的 ACP 子进程。子进程 0% 表示无子进程运行。',
-  'daemon.charts.memory.help':
-    '每次采样的常驻内存:守护进程 RSS、守护进程 V8 堆、ACP 子进程 RSS。若持续增长可能是内存泄漏。',
-  'daemon.charts.pipe.help':
-    '每个窗口内经 stdio 管道与 ACP 子进程收发的字节数。持续偏大说明守护进程与子进程间帧交互频繁。',
-  'daemon.charts.connections.help':
-    '每次采样的客户端传输连接:REST/SSE 流、ACP WebSocket 流、ACP 连接数。',
-  'daemon.charts.tokens.help':
-    '每个窗口内计入模型轮次的输入(prompt)与输出(completion)token——随时间的模型消耗。',
-  'daemon.usage.today': '今日',
-  'daemon.usage.period7d': '7天',
-  'daemon.usage.period30d': '30天',
-  'daemon.usage.rangeWeek': '近 7 天',
-  'daemon.usage.rangeMonth': '近 30 天',
-  'daemon.usage.rangeGroup': '统计周期',
-  'daemon.usage.tokensConsumed': 'tokens 消耗',
-  'daemon.usage.sessions': '会话',
-  'daemon.usage.requests': '请求',
-  'daemon.usage.tools': '工具',
-  'daemon.usage.changes': '改动',
-  'daemon.usage.breakdownTitle': 'Token 拆分',
-  'daemon.usage.inputTokens': '输入 tokens',
-  'daemon.usage.inputHint': '请求 + 缓存读取',
-  'daemon.usage.outputTokens': '输出 tokens',
-  'daemon.usage.outputHint': '响应 + 推理',
-  'daemon.usage.cacheRead': '缓存读取',
-  'daemon.usage.cacheHint': '缓存读取占比',
-  'daemon.usage.heatmapTitle': 'Token 热力图',
-  'daemon.usage.heatmapSub': (v) =>
-    `最近 ${v?.months ?? 12} 个月 · 每日 token 汇总`,
-  'daemon.usage.low': '少',
-  'daemon.usage.high': '多',
-  'daemon.usage.dowMon': '一',
-  'daemon.usage.dowWed': '三',
-  'daemon.usage.dowFri': '五',
-  'daemon.usage.empty': '暂无 token 使用记录。',
-  'daemon.usage.loading': '加载用量中…',
-  'daemon.usage.failed': '加载用量失败',
-  'daemon.usage.cellTokens': (v) =>
-    `${v?.date ?? ''} · Tokens: ${v?.tokens ?? '0'} · Cache: ${v?.cache ?? 0}%`,
-  'daemon.usage.rangeWordToday': '今日',
-  'daemon.usage.rangeWordWeek': '7 天',
-  'daemon.usage.rangeWordMonth': '30 天',
-  'daemon.usage.modelShareTitle': '模型份额',
-  'daemon.usage.modelShareSub': 'token 份额 · 浅绿表示缓存读取',
-  'daemon.usage.modelMeta': (v) =>
-    `${v?.tokens ?? '0'} tokens · 缓存 ${v?.cache ?? 0}%`,
-  'daemon.usage.skillTitle': '技能调用',
-  'daemon.usage.skillSub': '技能名 / 次数',
-  'daemon.usage.skillName': '技能名',
-  'daemon.usage.skillCount': '次数',
-  'daemon.usage.dailyTokensTitle': 'Tokens',
-  'daemon.usage.dailyTokensSub': '每日 token 总量',
-  'daemon.usage.dailySessionsTitle': '会话',
-  'daemon.usage.dailySessionsSub': '每日活跃会话数',
-  'delete.cannotCurrent': '无法删除当前活动会话。',
-  'delete.action': '删除',
-  'delete.deleted': '会话已删除。',
-  'delete.deletedCount': (v) => `已删除 ${v?.count ?? 0} 个会话。`,
-  'delete.deleting': '删除中...',
-  'delete.failed': (v) => `删除会话失败。${v?.reason ? ` ${v.reason}` : ''}`,
-  'delete.footer': '↑↓ 导航 · Space 选择 · Enter 删除 · Esc 取消',
-  'delete.noMatch': (v) => `没有匹配 "${v?.query ?? ''}" 的会话`,
-  'delete.none': '没有可删除的会话',
-  'delete.allFailed': (v) =>
-    `删除 ${v?.count ?? 0} 个会话失败: ${v?.reason ?? '未知错误'}`,
-  'delete.nonRemoved': '没有会话被删除。',
-  'delete.notFound': '会话未找到，可能已被删除。',
-  'delete.partialFail': (v) =>
-    `已删除 ${v?.removed ?? 0} 个，${v?.failed ?? 0} 个失败: ${v?.detail ?? '未知错误'}`,
-  'delete.matches': (v) => `${v?.count ?? 0} 个匹配`,
-  'delete.pressSearch': '按 / 搜索；Space 选择；Enter 删除',
-  'delete.selected': (v) => `已选 ${v?.count ?? 0} 个`,
-  'delete.title': '删除会话',
-  'time.justNow': '刚刚',
-  'time.minutesAgo': (v) => `${v?.count ?? 0} 分钟前`,
-  'time.hoursAgo': (v) => `${v?.count ?? 0} 小时前`,
-  'time.daysAgo': (v) => `${v?.count ?? 0} 天前`,
-  'dialog.footer.close': 'Esc 关闭',
-  'dialog.footer.confirmCancel': 'Enter 确认 · Esc 取消',
-  'release.cannotCurrent': '不能释放当前活动会话。',
-  'release.action': '释放',
-  'release.released': '会话已释放。',
-  'release.failed': (v) => `释放会话失败。${v?.reason ? ` ${v.reason}` : ''}`,
-  'release.footer': '↑↓ 导航 · Enter 释放 · Esc 取消',
-  'release.inactive': '只有活跃的 live session 才能释放。',
-  'release.inactiveBadge': '非活跃',
-  'release.noMatch': (v) => `没有匹配 "${v?.query ?? ''}" 的会话`,
-  'release.matches': (v) => `${v?.count ?? 0} 个匹配`,
-  'release.none': '没有可释放的 live session',
-  'release.pressSearch': '按 / 搜索；Enter 释放选中的 live session',
-  'release.releasing': '释放中...',
-  'release.title': '释放会话',
-  'dialog.footer.menu': 'Esc 返回菜单',
-  'dialog.footer.mcpServers': '↑↓ 导航 · Enter 查看详情 · r 刷新 · Esc 关闭',
-  'dialog.footer.mcpSelect': '↑↓ 导航 · Enter 选择 · Esc 返回',
-  'dialog.footer.modelFast':
-    '↑↓ 导航 · / 搜索 · c 自定义 · Enter 设置 fast model · Esc 取消',
-  'dialog.footer.navSelectCancel': '↑↓ 导航 · Enter 选择 · Esc 取消',
-  'dialog.footer.navSelectClose': '↑↓ 导航 · Enter 选择 · Esc 关闭',
-  'dialog.footer.navSelectMenu': '↑↓ 导航 · Enter 选择 · Esc 返回菜单',
-  'dialog.footer.navOpenClose': '↑↓ 导航 · Enter 打开 · Esc 关闭',
-  'dialog.footer.navOpenMenu': '↑↓ 导航 · Enter 打开 · Esc 返回菜单',
-  'dialog.footer.back': 'Esc 返回',
-  'dialog.footer.backClose': 'Esc 关闭',
-  'dialog.footer.saveClose': '↑↓ 切换输入框 · ⌘/Ctrl+Enter 保存 · Esc 关闭',
-  'dialog.footer.saveMenu': '↑↓ 切换输入框 · ⌘/Ctrl+Enter 保存 · Esc 返回菜单',
-  'dialog.footer.search': '输入搜索 · Enter 确认 · Esc 清空',
-  'dialog.footer.select': 'Enter 选择',
-  'editor.escClearHint': '再按一次 Esc 清空',
-  'editor.hintCommands': '命令',
-  'editor.hintFiles': '文件',
-  'editor.hintNext': '下一条',
-  'editor.hintPrev': '上一条',
-  'editor.hintSearch': '搜索',
-  'editor.noHistory': '没有匹配的历史记录',
-  'editor.placeholder': '输入消息或 @ 文件路径',
-  'history.loadingEarlier': '正在加载更早消息…',
-  'history.capacityReached': '已达到历史显示上限，更早消息仍保存在会话中。',
-  'history.paginationError': '无法加载更早的历史记录。',
-  'history.retry': '重试',
-  'editor.shellPlaceholder': '请输入终端命令',
-  'editor.send': '发送消息',
-  'editor.imagesSkipped': (v) => `已跳过 ${v?.count ?? 0} 个不可读取的文件。`,
-  'editor.imagesReadFailed': (v) => `${v?.count ?? 0} 个文件读取失败。`,
-  'editor.imagesTooLarge': (v) => `${v?.count ?? 0} 个文件超过附件大小限制。`,
-  'editor.connectionDisconnected': '连接已中断，请在恢复后重试。',
-  'editor.sessionLoading': '会话正在加载，请稍后再发送。',
-  'editor.processing': '处理中。新消息会进入队列。',
-  'editor.searchHint': 'ctrl+r 下一条 · tab 采纳 · enter 发送 · esc 取消',
-  'editor.searchLabel': '历史搜索：',
-  'editor.searchPlaceholder': '输入以搜索…',
-  'editor.newSessionSuggestionTitle': '这条消息看起来像新话题',
-  'editor.newSessionSuggestionStart': '在新会话发送',
-  'editor.btwSuggestionTitle': '这条消息看起来像顺带一问',
-  'editor.btwSuggestionSend': '用 BTW 提问',
-  'quickActions.open': '更多操作',
-  'quickActions.title': '更多操作',
-  'quickActions.mcp': 'MCP',
-  'quickActions.context': '上下文',
-  'quickActions.status': '运行状态',
-  'quickActions.stats': '会话统计',
-  'quickActions.memory': '记忆管理',
-  'quickActions.extensions': '扩展',
-  'quickActions.skills': '技能详情',
-  'quickActions.tools': '工具详情',
-  'quickActions.agents': '智能体',
-  'quickActions.help': '帮助',
-  'quickActions.theme': '设置主题',
-  'quickActions.auth': '认证',
-  'quickActions.settings': '设置',
-  'quickActions.new': '新建会话',
-  'quickActions.resume': '切换会话',
-  'quickActions.delete': '删除会话',
-  'quickActions.branch': '复制会话',
-  'quickActions.rewind': '回退会话',
-  'quickActions.historyQuestion': '历史提问',
-  'quickActions.recap': '生成摘要',
-  'quickActions.copy': '复制输出',
-  'quickActions.shellMode': 'Shell模式',
-  'quickActions.exitShellMode': '退出Shell',
-  'quickActions.setGoal': '设置目标',
-  'session.missing': '当前会话不存在',
-  'session.new': '新建会话',
-  'workspace.loadFailed': '工作区加载失败',
-  'workspace.notFound': '工作区不存在',
-  'workspace.notFoundDescription': '此工作区可能已被移除，或链接已经失效。',
-  'workspace.loadFailedDescription':
-    '无法连接工作区服务，请检查守护进程后重试。',
-  // 定时任务页面
-  'scheduledTasks.title': '定时任务',
-  'scheduledTasks.subtitle': '按计划自动执行任务，也可随时手动触发。',
-  'scheduledTasks.loading': '加载中…',
-  'scheduledTasks.count': (v) => `${v?.count ?? 0} 个任务`,
-  'scheduledTasks.refresh': '刷新',
-  'scheduledTasks.new': '新建定时任务',
-  'scheduledTasks.createViaChat': '通过聊天创建',
-  'scheduledTasks.chatStarter': '帮我创建一个长期保留的定时任务，我想：',
-  'scheduledTasks.name': '名称',
-  'scheduledTasks.workspace': '工作区',
-  'scheduledTasks.session.label': '会话',
-  'scheduledTasks.session.dedicated': '独立任务会话',
-  'scheduledTasks.session.current': '当前会话',
-  'scheduledTasks.session.dedicatedHint':
-    '任务运行记录保存在单独创建的会话中。',
-  'scheduledTasks.session.currentHint': '后续运行继续在当前打开的会话中。',
-  'scheduledTasks.session.currentUnsupported':
-    '当前 daemon 不支持绑定当前会话。',
-  'scheduledTasks.session.currentUnavailable': '请先打开一个已有会话。',
-  'scheduledTasks.session.currentBusy': '请等待当前执行或待处理交互结束。',
-  'scheduledTasks.session.currentIneligible': '此类会话不能绑定定时任务。',
-  'scheduledTasks.session.currentWorkspaceMismatch':
-    '当前会话属于另一个工作区。',
-  'scheduledTasks.session.currentAlreadyBound': '当前会话已绑定其他定时任务。',
-  'scheduledTasks.taskId': '任务 ID',
-  'scheduledTasks.schedule': '计划',
-  'scheduledTasks.type': '类型',
-  'scheduledTasks.status': '状态',
-  'scheduledTasks.namePlaceholder': '可选 —— 默认取提示词',
-  'scheduledTasks.prompt': '提示词',
-  'scheduledTasks.promptPlaceholder': '这个任务要做什么？',
-  'scheduledTasks.reference.extension': '扩展',
-  'scheduledTasks.reference.skill': '技能',
-  'scheduledTasks.reference.mcp': 'MCP',
-  'scheduledTasks.referencePicker': '引用选择器',
-  'scheduledTasks.reference.remove': '删除',
-  'scheduledTasks.reference.loading': '加载中…',
-  'scheduledTasks.reference.empty': '暂无可选项。',
-  'scheduledTasks.frequency': '频率',
-  'scheduledTasks.freq.daily': '每天',
-  'scheduledTasks.freq.weekdays': '工作日',
-  'scheduledTasks.freq.weekly': '每周',
-  'scheduledTasks.freq.hourly': '每小时',
-  'scheduledTasks.freq.minutes': '每 N 分钟',
-  'scheduledTasks.freq.custom': '自定义（cron）',
-  'scheduledTasks.time': '时间',
-  'scheduledTasks.weekday': '星期',
-  'scheduledTasks.interval': '分钟',
-  'scheduledTasks.cron': 'Cron 表达式',
-  'scheduledTasks.weekdayNames': '周日,周一,周二,周三,周四,周五,周六',
-  'scheduledTasks.human.daily': (v) => `每天 ${v?.time ?? ''}`,
-  'scheduledTasks.human.weekdays': (v) => `工作日 ${v?.time ?? ''}`,
-  'scheduledTasks.human.weekly': (v) => `每${v?.day ?? ''} ${v?.time ?? ''}`,
-  'scheduledTasks.human.hourly': (v) => `每小时 第 ${v?.min ?? '00'} 分`,
-  'scheduledTasks.human.everyMinutes': (v) => `每 ${v?.n ?? ''} 分钟`,
-  'scheduledTasks.never': '尚未运行',
-  'scheduledTasks.repeats': '重复',
-  'scheduledTasks.runsOnce': '仅一次',
-  'scheduledTasks.lastFired': (v) => `上次运行：${v?.when ?? ''}`,
-  'scheduledTasks.runNow': '立即运行',
-  'scheduledTasks.enable': '启用',
-  'scheduledTasks.disable': '停用',
-  'scheduledTasks.delete': '删除',
-  'scheduledTasks.deleteConfirmTitle': '删除定时任务',
-  'scheduledTasks.deleteConfirm': (v) =>
-    `确定删除定时任务「${v?.name ?? ''}」？`,
-  'scheduledTasks.deletedSnapshot':
-    '这个定时任务已被删除，下面显示的是创建时的快照。',
-  'scheduledTasks.sessionScopedSnapshot':
-    '这是一个会话内定时任务，下面显示的是创建时的快照。',
-  'scheduledTasks.empty': '还没有定时任务，创建一个开始吧。',
-  'scheduledTasks.create': '创建',
-  'scheduledTasks.creating': '创建中…',
-  'scheduledTasks.cancel': '取消',
-  'scheduledTasks.error.invalidSchedule': '计划无效',
-  'scheduledTasks.error.emptyPrompt': '提示词不能为空',
-  'scheduledTasks.error.promptTooLong': (v) =>
-    `提示词超过 ${v?.max ?? 100_000} 字符限制`,
-  'scheduledTasks.error.goalActive': '目标运行期间无法启动定时任务。',
-  'scheduledTasks.error.toggleFailed': '更新任务失败',
-  'scheduledTasks.error.deleteFailed': '删除任务失败',
-  'scheduledTasks.edit': '编辑',
-  'scheduledTasks.editTitle': '编辑定时任务',
-  'scheduledTasks.save': '保存',
-  'scheduledTasks.saving': '保存中…',
-  'scheduledTasks.runHistory': (v) => `运行记录（${v?.count ?? 0}）`,
-  'scheduledTasks.viewHistory': (v) => `查看对话（${v?.count ?? 0}）`,
-  'scheduledTasks.viewHistoryEmpty': '查看对话',
-  'scheduledTasks.viewHistoryHint': '打开该任务的会话查看运行详情',
-  'scheduledTasks.runKind.catchUp': '补跑',
-  'scheduledTasks.runKind.manual': '手动',
-  'scheduledTasks.runKind.withheld': '已跳过',
-  'scheduledTasks.error.runFailed': '记录运行失败',
-  'scheduledTasks.error.oneShotConsumedButFailed':
-    '任务已删除,但提示词未能送达——它没有运行。请重新创建后重试。',
-  'scheduledTasks.dueNow': '即将运行',
-  'scheduledTasks.nextRunTooltip': (v) => `下次运行：${v?.when ?? ''}`,
-  'scheduledTasks.dur.d': '天',
-  'scheduledTasks.dur.h': '小时',
-  'scheduledTasks.dur.m': '分',
-  'scheduledTasks.dur.s': '秒',
-  'scheduledTasks.runMode': '运行模式',
-  'scheduledTasks.runMode.shared': '共享会话',
-  'scheduledTasks.runMode.isolated': '隔离（每次运行新建会话）',
-  'scheduledTasks.runMode.shared.hint': '所有运行记录累积在同一个会话中。',
-  'scheduledTasks.runMode.isolated.hint': '每次运行获得独立的会话上下文。',
-  'scheduledTasks.condition': '前置条件（可选）',
-  'scheduledTasks.conditionPlaceholder':
-    '例如：检查昨天以来 main 分支有没有新提交。如果没有，则本次不应执行。',
-  'scheduledTasks.condition.hint':
-    '每次触发前，先在本任务自己的会话中检查该条件。只有判定为"是"，才会新建会话执行命令；否则跳过本次运行。',
-  'scheduledTasks.condition.cardPrefix': '若：',
-  'turnOutputs.filesEdited': (v) => `已编辑 ${v?.count ?? 0} 个文件`,
-  'turnOutputs.imagePreview': '图片预览',
-  'turnOutputs.viewChanges': '查看更改',
-  // 与英文键同理：键名保留历史 `review`，标签改为“文件更改”，
-  // 代码审查结果视图使用 `codeReview.*`，请勿“修正”此不一致。
-  'turnOutputs.review': '文件更改',
-  'turnOutputs.reviewLatest': '查看最近文件修改',
-  'codeReview.authoritativeVerdict': '权威裁决',
-  'codeReview.targetEffort': (v) =>
-    `目标：${v?.target ?? ''} · 强度：${v?.effort ?? ''}`,
-  'codeReview.openReport': '打开 Markdown 报告',
-  'codeReview.loadingReport': '正在加载 Markdown 报告…',
-  'codeReview.back': '返回审查结果',
-  'codeReview.reviewCounts': '审查计数',
-  'codeReview.total': '总计',
-  'codeReview.confidence': (v) => `${v?.value ?? ''} 置信度`,
-  'codeReview.held': '暂缓',
-  'codeReview.heldByMeasurement': '经基线测量暂缓，未保留 Critical',
-  'codeReview.caps': '裁决上限',
-  'codeReview.none': '无',
-  'codeReview.severity': '严重级别',
-  'codeReview.confidenceLabel': '置信度',
-  'codeReview.all': '全部',
-  'codeReview.noMatches': '没有符合当前筛选条件的发现。',
-  'codeReview.source': (v) => `来源：${v?.value ?? ''}`,
-  'codeReview.failureScenario': '失败场景',
-  'codeReview.witness': '实测证据',
-  'codeReview.suggestedFix': '建议修复',
-  'codeReview.outcome': '处理结果',
-  'codeReview.locations': '位置',
-  'codeReview.evidence': '证据',
-  'codeReview.notLinked': '未链接',
-  'codeReview.loadErrorTitle': '无法显示代码审查结果',
-  'codeReview.loading': '正在加载代码审查结果…',
-  'codeReview.artifactTruncated': '代码审查制品已截断，无法验证。',
-  'codeReview.reportTruncated': 'Markdown 报告已截断。',
-  'codeReview.unavailable': (v) =>
-    `此代码审查已不再具备权威性，制品状态为 ${v?.status ?? 'unknown'}。请重新生成审查结果。`,
-  'codeReview.workspaceRequired': '代码审查制品必须是可读取的工作区文件。',
-  'sideTask.title': '侧边任务',
-  'sideTask.description': '查看或新增侧边任务',
-  'sideTask.new': '新增',
-  'sideTask.create': '新建侧边任务',
-  'rightPanel.add': '添加页签',
-  'attachment.showPreview': '预览',
-  'attachment.showSource': '源码',
-  'attachment.previewUnsupported': '暂不支持预览此文件类型。',
-  'attachment.readFailed': '读取附件失败。',
-  'attachment.loadingFile': '正在加载文件...',
-  'attachment.loadingPreview': '正在加载预览...',
-  'sideTask.creating': '正在创建侧边任务…',
-  'sideTask.createFailed': '创建侧边任务失败',
-  'sideTask.promptFailed': '发送侧边任务问题失败',
-  'sideTask.renameFailed': '侧边任务命名失败',
-  'turnOutputs.preview': '预览',
-  'turnOutputs.collapseFiles': '收起文件',
-  'turnOutputs.showMoreFiles': (v) => `再展示 ${v?.count ?? 0} 个文件`,
-  'turnOutputs.collapseArtifacts': '收起产物',
-  'turnOutputs.showMoreArtifacts': (v) => `再展示 ${v?.count ?? 0} 个产物`,
-  'turnOutputs.previousTurn': '上轮对话',
-  'turnOutputs.fileCount': (v) => `${v?.count ?? 0} 个文件`,
-  'turnOutputs.openFileTree': '打开文件树',
-  'turnOutputs.closeFileTree': '关闭文件树',
-  'turnOutputs.artifactMissing': '工作区中未找到该文件',
-  'turnOutputs.artifactUnavailable': (v) =>
-    v?.path ? `工作区中未找到该文件 · ${v.path}` : '工作区中未找到该文件',
-  'sidebar.label': '工作区侧边栏',
-  'sidebar.toggleMenu': '切换菜单',
-  'sidebar.newChat': '新对话',
-  'sidebar.newTask': '新建任务',
-  'sidebar.newWorktreeTask': '新建 Worktree 任务',
-  'sidebar.plugins': '插件',
-  'sidebar.channels': '频道',
-  'sidebar.sessionSource': '会话来源',
-  'sidebar.sessionSource.tasks': '任务',
-  'sidebar.sessionSource.channels': '频道',
-  'sidebar.channelType.other': '其他频道',
-  'sidebar.live': 'Live',
-  'sidebar.project': '项目',
-  'sidebar.pinnedSessions': '置顶',
-  'sidebar.workspaceSelectLabel': '工作区',
-  'sidebar.copySessionId': '复制会话 ID',
-  'sidebar.copySessionIdFailed': '复制会话 ID 失败',
-  'sidebar.sessionIdCopied': '会话 ID 已复制',
-  'sidebar.workspaceUntrusted': '未信任',
-  'sidebar.workspaceReadOnly': '只读',
-  'sidebar.workspaceTrustToOpen': '信任此工作区后才能打开会话。',
-  'sidebar.addWorkspace': '添加工作区',
-  'sidebar.newWorkspace': '新建工作区',
-  'sidebar.startFromScratch': '从空目录开始',
-  'sidebar.useExistingFolder': '使用已有目录…',
-  'sidebar.scratchOutcomeUnknownTitle': '确认工作区创建结果',
-  'sidebar.scratchOutcomeUnknown':
-    '守护进程响应已中断。再次创建前，请检查刷新后的工作区列表。',
-  'sidebar.scratchOutcomeRefresh': '刷新工作区列表',
-  'sidebar.scratchOutcomeAcknowledge': '我已检查工作区列表',
-  'sidebar.addWorkspaceTitle': '添加工作区',
-  'sidebar.addWorkspacePath': '目录路径',
-  'sidebar.addWorkspaceBrowse': '浏览…',
-  'sidebar.addWorkspaceBrowseError':
-    '无法打开系统文件夹选择器，请改为输入绝对路径。',
-  'sidebar.addWorkspaceDisplayName': '展示名称（可选）',
-  'sidebar.addWorkspaceDisplayNameHint':
-    '用于 Web Shell 展示；目录路径仍是工作区身份。',
-  'sidebar.addWorkspaceRegister': '注册',
-  'sidebar.addWorkspaceCancel': '取消',
-  'sidebar.addWorkspaceError': '添加工作区失败',
-  'sidebar.addWorkspaceBusyError': '另一个工作区操作正在进行中',
-  'sidebar.addWorkspacePersistenceError': '守护进程未确认工作区已持久化注册',
-  'sidebar.addWorkspaceRefreshError': '工作区已添加，但无法刷新工作区列表',
-  'sidebar.addWorkspaceAbsError': '路径必须是绝对路径',
-  'sidebar.addWorkspaceHint': '请输入项目目录的绝对路径。',
-  'sidebar.addWorkspaceSuggestions': '目录建议',
-  'sidebar.addWorkspacePersist': '服务重启后保留',
-  'sidebar.addWorkspacePersistHint': '将此工作区注册持久化到守护进程配置中。',
-  'sidebar.addWorkspaceAdding': '添加中…',
-  'sidebar.removeWorkspace': '移除工作区',
-  'sidebar.workspaceActions': '工作区操作',
-  'sidebar.forceRemoveWorkspace': '强制移除',
-  'sidebar.removeWorkspaceTitle': '移除工作区',
-  'sidebar.removeWorkspaceConfirm': (v) =>
-    `确定移除“${v?.name ?? ''}”的运行时和持久化注册吗？文件、设置和会话历史不会被删除。`,
-  'sidebar.removeWorkspaceBusy': (v) =>
-    `“${v?.name ?? ''}”仍有活动运行时资源。强制移除会终止这些资源。`,
-  'sidebar.removeWorkspaceCurrentSession':
-    '请先切换到其他工作区或关闭当前会话，再执行强制移除。',
-  'sidebar.removeWorkspaceInProgress':
-    '另一个客户端正在移除此工作区，请在操作完成后刷新。',
-  'sidebar.removeWorkspaceError': '移除工作区失败',
-  'sidebar.removeWorkspaceSessions': (v) => `会话：${v?.count ?? 0}`,
-  'sidebar.removeWorkspacePrompts': (v) => `活动提示：${v?.count ?? 0}`,
-  'sidebar.removeWorkspaceStarts': (v) => `待启动会话：${v?.count ?? 0}`,
-  'sidebar.removeWorkspaceConnections': (v) => `ACP 连接：${v?.count ?? 0}`,
-  'sidebar.removeWorkspaceMemoryTasks': (v) => `Memory 任务：${v?.count ?? 0}`,
-  'sidebar.removeWorkspaceWorkers': (v) => `Channel worker：${v?.count ?? 0}`,
-  'sidebar.removeWorkspaceVoiceSessions': (v) => `语音会话：${v?.count ?? 0}`,
-  'sidebar.noSessions': '暂无会话',
-  'sidebar.projectFallback': '项目',
-  'sidebar.sessionsOverview': '会话总览',
-  'sidebar.splitView': '分屏',
-  'sidebar.settings': '设置',
-  'sidebar.daemonStatus': 'Daemon 状态',
-  'sidebar.scheduledTasks': '定时任务',
-  'sidebar.goals': '目标',
-  'sidebar.themeLight': '切换到浅色主题',
-  'sidebar.themeDark': '切换到深色主题',
-  'sidebar.collapse': '收起',
-  'sidebar.expand': '展开',
-  'sidebar.showAllSessions': '展开显示',
-  'sidebar.collapseProject': '收起项目',
-  'sidebar.expandProject': '展开项目',
-  'sidebar.search': '搜索会话',
-  'sidebar.searchPlaceholder': '搜索会话',
-  'sidebar.rename': '重命名',
-  'sidebar.export': '导出对话记录',
-  'sidebar.exportFailed': '导出会话失败',
-  'sidebar.delete': '删除',
-  'sidebar.archive': '归档',
-  'sidebar.unarchive': '恢复',
-  'sidebar.moreActions': '更多操作',
-  'sidebar.archiveCurrentDisabled': '不能归档当前会话',
-  'sidebar.archivedTitle': '已归档',
-  'sidebar.archivedEmpty': '没有已归档的会话。',
-  'sidebar.archiveFailed': '归档会话失败',
-  'sidebar.unarchiveFailed': '恢复会话失败',
-  'sidebar.loadingSessions': '正在加载会话...',
-  'sidebar.loadFailed': '会话加载失败，点击重试。',
-  'sidebar.renameFailed': '重命名会话失败',
-  'sidebar.deleteFailed': '删除会话失败',
-  'sidebar.newSessionFailed': '创建新对话失败',
-  'sidebar.switchFailed': '切换会话失败',
-  'sidebar.currentDeleteDisabled': '不能删除当前会话',
-  'sidebar.deleteConfirmDescription': (v) =>
-    `确定删除“${v?.name ?? ''}”吗？删除后不可恢复。`,
-  'sidebar.clients': (v) => `${v?.count ?? 0} 个客户端`,
-  'sidebar.running': '运行中',
-  'sidebar.waitingForApproval': '等待批准',
-  'sidebar.sessionPr': (v) => `合并请求 #${v?.number ?? ''}`,
-  'sidebar.sessionPrMultiple': (v) =>
-    `合并请求 #${v?.number ?? ''}（共 ${v?.count ?? 0} 个）`,
-  'sidebar.userInputNeeded': '需要用户输入',
-  'sidebar.completedUnread': '刚完成',
-  'sidebar.pin': '置顶',
-  'sidebar.unpin': '取消置顶',
-  'sidebar.sessionGroup': '分组',
-  'sidebar.groupFilter': '会话分组',
-  'sidebar.groupAll': '全部',
-  'sidebar.groupPinned': '已置顶',
-  'sidebar.groupUngrouped': '未分组',
-  'sidebar.groupRecent': '最近',
-  'sidebar.groupCreate': '新建分组',
-  'sidebar.groupRename': '重命名分组',
-  'sidebar.groupDelete': '删除分组',
-  'sidebar.groupColor': '分组颜色',
-  'sidebar.groupNamePrompt': '分组名称',
-  'sidebar.groupDeleteConfirm': (v) => `确定删除分组“${v?.name ?? ''}”吗？`,
-  'sidebar.groupsLoadFailed': '加载会话分组失败',
-  'sidebar.groupCreateFailed': '创建分组失败',
-  'sidebar.groupAssignFailedAfterCreate': '分组已创建，但移动会话失败',
-  'sidebar.groupUpdateFailed': '更新分组失败',
-  'sidebar.groupDeleteFailed': '删除分组失败',
-  'sidebar.organizationFailed': '更新会话组织失败',
-  'sidebar.groupColor.red': '红色',
-  'sidebar.groupColor.orange': '橙色',
-  'sidebar.groupColor.yellow': '黄色',
-  'sidebar.groupColor.green': '绿色',
-  'sidebar.groupColor.blue': '蓝色',
-  'sidebar.groupColor.purple': '紫色',
-  'sidebar.groupColor.custom': '自定义…',
-  'sidebar.groupColor.picker': '选择自定义分组颜色',
-  'sidebar.groupColor.hex': 'Hex 颜色',
-  'sidebar.groupColor.invalid': '请输入六位 Hex 颜色，例如 #416ef5。',
-  'quickKeys.cursor': '移动光标',
-  'quickKeys.escape': '取消运行',
-  'quickKeys.history': '切换历史',
-  'quickKeys.retry': '重试失败请求',
-  'quickKeys.searchHistory': '搜索历史',
-  'quickKeys.tab': '接受补全',
-  'error.unsupportedTheme':
-    '不支持该主题。请使用 /theme light 或 /theme dark。',
-  'queue.delete': '删除',
-  'queue.edit': '编辑',
-  'queue.insert': '插入',
-  'queue.cleared': '队列已清空。',
-  'queue.deleteTip': '移出队列',
-  'queue.editTip': '移出队列并将内容放回输入框',
-  'queue.submitting': '提交中...',
-  'queue.midTurnQueued': '排队中...',
-  'queue.serverQueued': '服务器排队中...',
-  'queue.editing': '编辑中...',
-  'queue.inserting': '插入中...',
-  'queue.removing': '处理中...',
-  'queue.submittingDisabled': '排队消息正在提交中...',
-  'queue.summaryEditDisabled': '恢复的队列摘要无法还原原始附件。',
-  'queue.admissionUnknown': '消息是否送达尚不确定，请先检查会话再重试。',
-  'queue.restoreUnknown': '恢复本地副本',
-  'queue.discardUnknown': '丢弃本地副本',
-  'queue.continueEditing': '继续编辑',
-  'queue.continueEditingConfirm':
-    '这条消息可能已经在执行。只有在接受重复发送风险时才继续编辑。',
-  'queue.commandBlocked': '当前回合运行时，Slash 命令不能进入排队。',
-  'queue.commandGoalBlocked':
-    'Goal 正在占用会话或状态仍在加载，暂时无法执行 Slash 命令。',
-  'queue.shellQueued': 'Shell 命令已排队，将在当前回合结束后执行。',
-  'queue.shellDropped': (v) =>
-    `${v?.count ?? 0} 条排队的 Shell 命令将不会执行。`,
-  'queue.queueFailed': '排队消息失败',
-  'queue.deleteFailed': '移出队列失败',
-  'queue.editFailed': '编辑排队消息失败',
-  'queue.insertFailed': '插入排队消息失败',
-  'queue.insertTip': '插入当前回合',
-  'queue.insertCommandDisabled': '命令不能插入当前回合',
-  'queue.footer': '按 ↑ 编辑最后一条排队消息 · Esc 清空队列',
-  'queue.imageCount': (v) => `（+${v?.count ?? 0} 张图片）`,
-  'queue.fileCount': (v) => `（+${v?.count ?? 0} 个文件）`,
-  'queue.more': (v) => `...（还有 ${v?.count ?? 0} 条）`,
-  'help.builtIn': '内置命令',
-  'help.commandCount': (v) => `${v?.count ?? 0} 个命令`,
-  'help.commandMeta.builtIn': '内置',
-  'help.commandMeta.custom': '自定义',
-  'help.commandMeta.subcommands': (v) => `${v?.count ?? 0} 个子命令`,
-  'help.commandsIntro': '浏览内置命令：',
-  'help.customGroup': '自定义、skills、plugins、MCP',
-  'help.customIntro': '浏览自定义、skill、plugin 和 MCP 命令：',
-  'help.empty': '当前没有可用命令。',
-  'help.emptyCustom': '当前没有可用的自定义命令。',
-  'help.footer': 'Tab/Shift+Tab 切换标签 · ↑/↓ 或 PgUp/PgDn 滚动 · Esc 关闭',
-  'help.intro':
-    'Qwen Code 可以理解代码库，在你的许可下修改文件，并直接执行命令。',
-  'help.section.shortcuts': '快捷键',
-  'help.search': '搜索命令',
-  'help.shortcut.addContext': '添加文件或目录作为上下文',
-  'help.shortcut.altWords': '按词跳转',
-  'help.shortcut.clear': '清屏',
-  'help.shortcut.commandMenu': '打开命令菜单',
-  'help.shortcut.completion': '接受补全或切换帮助标签',
-  'help.shortcut.history': '切换历史 prompt 或滚动列表',
-  'help.shortcut.searchHistory': '搜索历史 prompt',
-  'help.shortcut.newline': '插入换行',
-  'help.shortcut.pasteImages': '粘贴图片',
-  'help.shortcut.shell': '运行 shell 命令',
-  'help.shortcut.togglePanel': '切换此面板',
-  'help.shortcut.retry': '重试上次请求',
-  'retry.hint': '按 Ctrl+Y 重试或点击重试',
-  'retry.none': '没有可重试的失败请求。',
-  'system.taskNotification': '后台任务通知',
-  'system.taskCompleted': '后台任务执行完成',
-  'system.taskFailed': '后台任务执行失败',
-  'system.taskCancelled': '后台任务已取消',
-  'notification.shell.completed': (v) =>
-    `后台 Shell 已完成：${v?.command ?? ''}`,
-  'notification.shell.failed': (v) =>
-    `后台 Shell 执行失败：${v?.command ?? ''}`,
-  'notification.shell.cancelled': (v) =>
-    `后台 Shell 已取消：${v?.command ?? ''}`,
-  'notification.monitor.completed': (v) =>
-    `监控器已完成（${v?.events ?? 0} 个事件${
-      v?.droppedLines ? `，因限流丢弃 ${v.droppedLines} 行` : ''
-    }）：${v?.description ?? ''}`,
-  'notification.monitor.failed': (v) =>
-    `监控器执行失败（${v?.events ?? 0} 个事件${
-      v?.droppedLines ? `，因限流丢弃 ${v.droppedLines} 行` : ''
-    }）：${v?.description ?? ''}`,
-  'notification.monitor.cancelled': (v) =>
-    `监控器已取消（${v?.events ?? 0} 个事件${
-      v?.droppedLines ? `，因限流丢弃 ${v.droppedLines} 行` : ''
-    }）：${v?.description ?? ''}`,
-  'notification.agent.completed': (v) =>
-    `后台智能体已完成：${v?.description ?? ''}`,
-  'notification.agent.failed': (v) =>
-    `后台智能体执行失败：${v?.description ?? ''}`,
-  'notification.agent.cancelled': (v) =>
-    `后台智能体已取消：${v?.description ?? ''}`,
-  'branch.failed': '分支会话失败。',
-  'branch.stale': '这条回复已不在当前活跃历史路径中，会话记录已刷新。',
-  'branch.staleRefreshFailed':
-    '这条回复已不在当前活跃历史路径中，且会话记录刷新失败，请重试。',
-  'branch.staleUnsupported':
-    '这条回复已不在当前活跃历史路径中，当前会话不支持从此处分支。',
-  'branch.success': (v) =>
-    `已复制会话，新会话名称为： "${v?.name ?? ''}"，当前已切换到新的会话。`,
-  'fork.empty': '请提供任务指令。用法：/fork <指令>',
-  'fork.failed': (v) => `启动后台智能体失败：${v?.reason ?? ''}`,
-  'fork.notStarted': '后台智能体未启动。',
-  'fork.started': (v) =>
-    `已启动后台智能体："${v?.name ?? ''}"，可在后台任务中查看。`,
-  'command.hidden': '该命令不可用。',
-  'help.shortcut.approvals': '切换审批模式',
-  'help.shortcut.cancel': '关闭弹窗或取消操作',
-  'bug.failed': '加载系统信息失败，无法提交 Bug 报告。',
-  'bug.popupBlocked': '弹窗被拦截，请允许弹窗后重试。',
-  'bug.submitted': 'Bug 报告已在新标签页中打开。',
-  'clear.blocked': '流式输出中无法清屏 — 先按 Esc 取消。',
-  'error.unknown': '未知错误',
-  'error.modelStreamInterrupted': '模型响应流已中断，请重试。',
-  'error.loopDetected':
-    '模型在调用工具时反复尝试或达到了安全上限，因此系统停止了本轮操作。会话并未结束，你可以换一个更明确的指令继续。',
-  'shell.command': 'Shell 命令',
-  'help.subcommands': '子命令',
-  'help.tab.commands': '内置命令',
-  'help.tab.custom': '自定义命令',
-  'help.tab.general': '快捷键',
-  'help.title': '帮助',
-  'slash.category.custom': '自定义',
-  'slash.category.skill': 'Skill',
-  'slash.category.system': '系统',
-  'language.changed': (v) => `UI 语言已切换为 ${v?.language ?? ''}`,
-  'language.current': (v) => `当前 UI 语言：${v?.language ?? ''}`,
-  'language.invalid': '语言无效。可用值：en, zh-CN',
-  'language.options': '可用选项：',
-  'language.set': '设置 UI 语言',
-  'language.usage': '用法：/language ui [en|zh-CN]',
-  'localCommand.noSession':
-    '当前还没有会话。请先发送第一条消息，再使用这个命令。',
-  'localCommand.diffNoWorkspace': '当前还没有可用于查看变更的工作区。',
-  'localCommand.logNoWorkspace': '当前还没有可用于查看历史的工作区。',
-  'localCommand.prsNoWorkspace': '当前还没有可用于查看拉取请求的工作区。',
-  'localCommand.prsUnsupported': '当前 daemon 不支持查看拉取请求。',
-  'local.agents': '管理智能体',
-  'local.bug': '提交错误报告',
-  'local.compress': '将上下文压缩为摘要',
-  'local.compressFast': '无需 AI 的快速上下文压缩',
-  'local.config': '通过点分路径键获取或设置配置项',
-  'local.diff': '显示工作区相对 HEAD 的改动统计',
-  'local.log': '显示工作区的提交历史',
-  'local.prs': '显示工作区开放的 GitHub 拉取请求',
-  'local.directory': '管理工作区目录',
-  'local.docs': '打开完整的 Qwen Code 文档',
-  'local.doctor': '运行安装和环境诊断',
-  'local.dream': '整合托管的自动记忆主题文件',
-  'local.effort': '设置推理模型的思考强度',
-  'local.export': '将当前会话历史导出到文件',
-  'local.forget': '从托管的自动记忆中移除匹配的条目',
-  'local.hooks': '管理 Qwen Code 钩子',
-  'local.importConfig': '从 Claude 配置导入 MCP 服务器',
-  'local.init': '分析项目并创建 QWEN.md 文件',
-  'local.insight': '根据聊天历史生成编程洞察',
-  'local.lsp': '显示 LSP 服务器状态',
-  'local.remember': '将持久记忆保存到记忆系统',
-  'local.summary': '生成项目摘要文件',
-  'local.workflows': '列出工作流运行，或协作式暂停/恢复运行中的任务',
-  'skilldesc.batch': '并行批量处理多个文件',
-  'skilldesc.dataviz': '图表与数据可视化设计指南',
-  'skilldesc.extensionCreator': '创建、测试和定制 Qwen Code 扩展',
-  'skilldesc.goalDraft': '将模糊意图改写为可验证的 /goal 目标',
-  'skilldesc.loop': '按计划或自定节奏循环运行提示词',
-  'skilldesc.newApp': '从零构建新应用的工作流',
-  'skilldesc.qcHelper': '解答 Qwen Code 使用相关问题',
-  'skilldesc.review': '审查代码变更的正确性、安全、质量与性能',
-  'skilldesc.simplify': '清理近期代码变更（复用与精简）',
-  'skilldesc.stuck': '诊断卡死或缓慢的 Qwen Code 会话',
-  'skilldesc.agentReproduceAlign':
-    '将已移植的 Codex/Claude Code 功能与原版对齐',
-  'skilldesc.agentReproduceFeature': '复现 Codex/Claude Code 的现有功能',
-  'skilldesc.autofix': '审查并修复本地改动，或运行仓库 Autofix 工作流',
-  'skilldesc.bugfix': '按先复现流程修复 GitHub issue 中的 bug',
-  'skilldesc.codegraph': '通过图数据库和向量索引分析代码库',
-  'skilldesc.createIssue': '根据想法或 bug 描述起草并提交 GitHub issue',
-  'skilldesc.docsAuditAndRefresh': '对照代码库审计并刷新 docs/ 文档',
-  'skilldesc.docsUpdateFromDiff': '按本地 git diff 更新官方文档',
-  'skilldesc.e2eTesting': '运行 Qwen Code CLI 的端到端测试',
-  'skilldesc.featDev': '实现非平凡功能的端到端工作流',
-  'skilldesc.memoryLeakDebug': '用堆快照诊断 CLI 内存泄漏',
-  'skilldesc.preparePr': '从当前分支准备 GitHub PR 标题和正文',
-  'skilldesc.qwenCodeClaw': '将 Qwen Code 用作代码理解智能体',
-  'skilldesc.structuredDebugging': '假设驱动的疑难 bug 调试方法',
-  'skilldesc.terminalCapture': '自动化终端 UI 截图测试',
-  'skilldesc.tmuxRealUserTesting': '用 tmux 做真实用户测试并保存日志',
-  'skilldesc.triage': '把关和审查 Qwen Code 的 issue 与 PR',
-  'local.approvalMode': '切换审批模式',
-  'local.auth': '连接 LLM provider',
-  'auth.title': '连接 Provider',
-  'auth.step.group': '类型',
-  'auth.step.provider': '供应商',
-  'auth.step.protocol': '协议',
-  'auth.step.baseUrl': 'Base URL',
-  'auth.step.apiKey': 'API Key',
-  'auth.step.models': '模型 ID',
-  'auth.step.advanced': '高级配置',
-  'auth.protocol.openai': 'OpenAI 兼容',
-  'auth.protocol.openaiDesc': '标准 OpenAI API 格式（最常用）',
-  'auth.protocol.anthropic': 'Anthropic 兼容',
-  'auth.protocol.anthropicDesc': 'Anthropic Messages API 格式',
-  'auth.protocol.gemini': 'Gemini 兼容',
-  'auth.protocol.geminiDesc': 'Google Gemini API 格式',
-  'auth.apiKeyRequired': 'API key 不能为空。',
-  'auth.baseUrlInvalid': 'Base URL 必须以 http:// 或 https:// 开头。',
-  'auth.baseUrlPrompt': '输入此协议的 API endpoint。',
-  'auth.baseUrlRequired': 'Base URL 不能为空。',
-  'auth.documentation': '文档',
-  'auth.modelsRequired': '模型 ID 不能为空。',
-  'auth.review': '确认',
-  'auth.reviewText': '以下 JSON 将保存到 settings.json：',
-  'auth.save': '保存',
-  'auth.saving': '正在保存...',
-  'auth.termsTitle': '服务条款和隐私声明',
-  'auth.continue': '继续',
-  'auth.modelsPrompt': (v) =>
-    `输入以逗号分隔的模型 ID。例如：${v?.modelIds ?? ''}`,
-  'auth.advanced.prompt': '可选：配置高级生成设置。',
-  'auth.advanced.thinking': '启用 thinking',
-  'auth.advanced.thinkingDesc': '允许模型在回复前进行扩展推理。',
-  'auth.advanced.modality': '启用多模态',
-  'auth.advanced.modalityDesc': '启用图片、视频等多模态输入能力。',
-  'auth.advanced.modalityImage': '图片',
-  'auth.advanced.modalityVideo': '视频',
-  'auth.advanced.modalityAudio': '音频',
-  'auth.advanced.modalityPdf': 'PDF',
-  'auth.advanced.contextWindow': '上下文窗口',
-  'auth.advanced.contextDesc':
-    '最大输入 token 数（留空则根据模型名称自动检测）。',
-  'auth.advanced.contextPlaceholder': '上下文窗口（可选）',
-  'local.btw': '快速问一个不影响主对话的侧边问题。用法：/btw <your question>',
-  'btw.empty': '请提供一个问题。用法：/btw <你的问题>',
-  'btw.side.empty': '请提供一个问题。用法：/btw side <你的问题>',
-  'btw.emptyAnswer': '未收到回答。',
-  'btw.failed': '回答 btw 问题失败',
-  'btw.answering': '+ 正在回答...',
-  'btw.shortcuts.pending': '按 Escape、Ctrl+C 或 Ctrl+D 取消',
-  'btw.shortcuts.done': '按 Space、Enter 或 Escape 关闭',
-  'local.clear':
-    '以空上下文开始新会话；之前的会话会保留在磁盘上（可用 /resume 恢复）',
-  'local.context':
-    '显示上下文窗口使用情况明细。使用 "/context detail" 查看逐项明细',
-  'local.copy': '复制最后输出或代码片段',
-  'local.delete': '永久删除会话',
-  'local.release': '释放 live session',
-  'local.rewind': '回退当前会话',
-  'local.branch': '将当前对话分叉到新会话',
-  'local.fork': '基于当前对话启动后台智能体',
-  'local.help': '查看帮助和可用命令',
-  'local.language': '切换 UI 语言',
-  'local.mcp': '管理 MCP servers',
-  'local.memory': '管理 memory',
-  'local.model': '切换模型或设置 fast model',
-  'local.new': '开始新对话',
-  'local.plan': '进入 Plan 模式',
-  'local.goal': '设置目标并持续工作直到完成',
-  'local.recap': '生成会话摘要',
-  'recap.label': '回顾',
-  'recap.loading': '正在生成摘要...',
-  'recap.empty': '对话内容还不够，暂时无法生成摘要。',
-  'recap.failed': '生成摘要失败',
-  'rewind.action': '回退',
-  'rewind.confirm': '确认回退',
-  'rewind.empty': '当前会话没有可回退的快照。',
-  'rewind.failed': (v) => `回退会话失败：${v?.reason ?? ''}`,
-  'rewind.loading': '正在加载可回退的 prompt...',
-  'rewind.promptFallback': (v) => `Prompt ${v?.id ?? ''}`,
-  'rewind.rewinding': '回退中...',
-  'rewind.subtitle': '仅回退会话，不涉及文件。',
-  'rewind.title': '回退会话',
-  'rewind.turn': (v) => `第 ${v?.turn ?? 0} 个 prompt`,
-  'local.rename': '重命名当前会话',
-  'rename.empty':
-    '请输入会话名称，例如 /rename 项目调试，或使用 /rename --auto。',
-  'rename.success': (v) => `会话已重命名为 ${v?.name ?? ''}`,
-  'local.reset': '重置当前对话',
-  'local.resume': '恢复历史会话',
-  'local.skills': '查看可用 skills',
-  'local.stats': '查看会话统计',
-  'local.tasks': '查看后台任务',
-  'local.status': '查看版本信息',
-  'local.theme': '切换主题',
-  'local.settings': '查看和编辑设置',
-  'local.schedule': '管理定时任务',
-  'local.extensions': '管理扩展。用法: /extensions manage|install <source>',
-  'extensions.label': '扩展',
-  'extensions.action.failed': (v) =>
-    `扩展操作失败${v?.name ? `（${v.name}）` : v?.source ? `（${v.source}）` : ''}：${
-      v?.error ?? '未知错误'
-    }`,
-  'extensions.commands.refreshFailed': '刷新扩展命令失败。',
-  'extensions.install.failed': (v) =>
-    `安装扩展失败${v?.source ? `（${v.source}）` : ''}：${
-      v?.error ?? '未知错误'
-    }`,
-  'extensions.manage.agents': '智能体：',
-  'extensions.manage.actions': '扩展操作',
-  'extensions.manage.add': '添加',
-  'extensions.manage.checkingUpdates': '正在检查更新...',
-  'extensions.manage.checkUpdates': '检查更新',
-  'extensions.manage.commands': '命令：',
-  'extensions.manage.contextFiles': '上下文文件：',
-  'extensions.manage.count': (v) => `已安装 ${v?.count ?? 0} 个扩展`,
-  'extensions.manage.setting.disabled': '禁用',
-  'extensions.manage.setting.default': '默认',
-  'extensions.manage.setting.enabled': '启用',
-  'extensions.manage.setting.unknown': '状态不可用',
-  'extensions.manage.setting.unavailableDescription':
-    '当前服务未返回扩展的全局和工作区设置，请重启 qwen serve 后重试。',
-  'extensions.manage.userSetting': '全局设置',
-  'extensions.manage.userSettingDescription':
-    '适用于用户工作区，工作区设置可单独覆盖。',
-  'extensions.manage.workspaceSetting': '工作区设置',
-  'extensions.manage.workspaceSettingDescription': '仅适用于当前工作区。',
-  'extensions.manage.disable': '禁用扩展',
-  'extensions.manage.disabled': (v) => `扩展 "${v?.name ?? '扩展'}" 已禁用。`,
-  'extensions.manage.disabling': (v) => `正在禁用扩展 "${v?.name ?? '扩展'}"…`,
-  'extensions.manage.inherited': (v) =>
-    `扩展 "${v?.name ?? '扩展'}" 已恢复为全局设置。`,
-  'extensions.manage.inheriting': (v) =>
-    `正在将扩展 "${v?.name ?? '扩展'}" 恢复为全局设置…`,
-  'extensions.manage.empty': '未安装扩展。',
-  'extensions.manage.emptyAgents': '此扩展没有智能体。',
-  'extensions.manage.emptyCommands': '此扩展没有命令。',
-  'extensions.manage.emptyContextFiles': '此扩展没有上下文文件。',
-  'extensions.manage.emptyDescription':
-    '安装扩展以添加命令、Skills、智能体或 MCP servers。',
-  'extensions.manage.emptyMcpServers': '此扩展没有 MCP servers。',
-  'extensions.manage.emptySkills': '此扩展没有 Skills。',
-  'extensions.manage.enable': '启用扩展',
-  'extensions.manage.enabled': (v) => `扩展 "${v?.name ?? '扩展'}" 已启用。`,
-  'extensions.manage.enabling': (v) => `正在启用扩展 "${v?.name ?? '扩展'}"…`,
-  'extensions.manage.install': '安装',
-  'extensions.manage.installDescription':
-    '输入 GitHub、Git 或 npm 扩展来源，或上传 Extension 压缩包。',
-  'extensions.manage.sourceTab': '来源',
-  'extensions.manage.archiveTab': '压缩包',
-  'extensions.manage.archiveSelect': '选择 .zip 或 .tar.gz 压缩包。',
-  'extensions.manage.archiveSelected': (v) =>
-    `已选择压缩包：${v?.name ?? 'Extension 压缩包'}`,
-  'extensions.manage.archiveTooLarge': 'Extension 压缩包不能超过 10 MB。',
-  'extensions.manage.archiveEmpty': '所选 Extension 压缩包为空。',
-  'extensions.manage.archiveInvalid':
-    '请选择文件名有效且不超过 255 字节的 .zip 或 .tar.gz Extension 压缩包。',
-  'extensions.manage.installSelectPluginDescription': (v) =>
-    `从「${v?.marketplace ?? '此市场'}」中选择插件。`,
-  'extensions.manage.installTitle': '添加扩展',
-  'extensions.manage.installType': '安装类型：',
-  'extensions.manage.mcpServers': 'MCP servers：',
-  'extensions.manage.marketplaceRoot': '此市场根目录',
-  'extensions.manage.name': '名称：',
-  'extensions.manage.notUpdatable': '不可更新',
-  'extensions.manage.operationFailed': '扩展操作失败。',
-  'extensions.manage.noDescription': '暂无描述',
-  'extensions.manage.noMatches': '没有匹配的扩展。',
-  'extensions.manage.origin': '来源平台：',
-  'extensions.manage.overview': '基本信息',
-  'extensions.manage.path': '路径：',
-  'extensions.manage.queued': (v) =>
-    `扩展 "${v?.name ?? '扩展'}" 的操作已提交。`,
-  'extensions.manage.refreshFailed': (v) =>
-    `扩展操作已成功，但 session 刷新失败${v?.error ? `：${v.error}` : '。'}`,
-  'extensions.manage.restartRequired': '已更新，需要重启',
-  'extensions.manage.search': '搜索扩展…',
-  'extensions.manage.selectExtension': '请选择扩展',
-  'extensions.manage.settings': '设置：',
-  'extensions.manage.skills': 'Skills：',
-  'extensions.manage.source': '来源：',
-  'extensions.manage.sourcePlaceholder': 'https://github.com/owner/repository',
-  'extensions.manage.status': '状态：',
-  'extensions.manage.status.disabled': '已禁用',
-  'extensions.manage.status.enabled': '已启用',
-  'extensions.manage.title': '管理扩展',
-  'extensions.manage.unknownUpdate': '未知',
-  'extensions.manage.uninstalled': (v) =>
-    `扩展 "${v?.name ?? '扩展'}" 已卸载。`,
-  'extensions.manage.uninstalling': (v) =>
-    `正在卸载扩展 "${v?.name ?? '扩展'}"…`,
-  'extensions.manage.uninstallAction': '卸载扩展',
-  'extensions.manage.uninstallConfirm': (v) =>
-    `确定卸载扩展 "${v?.name ?? '扩展'}"？`,
-  'extensions.manage.upToDate': '已是最新',
-  'extensions.manage.update': '更新扩展',
-  'extensions.manage.updateAvailable': '有可用更新',
-  'extensions.manage.updateError': '检查更新失败',
-  'extensions.manage.updateComplete': '已更新',
-  'extensions.manage.updatedWithWarnings': '已更新，但有警告',
-  'extensions.manage.updateStatus': '更新状态：',
-  'extensions.manage.updating': '正在更新…',
-  'extensions.manage.updatingExtension': (v) =>
-    `正在更新扩展 "${v?.name ?? '扩展'}"…`,
-  'extensions.manage.updated': (v) => `扩展 "${v?.name ?? '扩展'}" 已更新。`,
-  'extensions.manage.updatedWithVersion': (v) =>
-    `扩展 "${v?.name ?? '扩展'}" 已更新到 v${v?.version ?? ''}。`,
-  'extensions.manage.version': '版本：',
-  'extensions.manage.viewDetails': '查看详情',
-  'extensions.install.installed': (v) => `扩展 "${v?.name ?? '扩展'}" 已安装。`,
-  'extensions.install.installedWithVersion': (v) =>
-    `扩展 "${v?.name ?? '扩展'}" v${v?.version ?? ''} 已安装。`,
-  'extensions.install.missingOptionValue': (v) =>
-    `${v?.option ?? '选项'} 缺少值`,
-  'extensions.install.requestFailed': '安装扩展失败',
-  'extensions.install.started': (v) =>
-    `正在从 "${v?.source ?? ''}" 安装扩展...`,
-  'extensions.install.unknownOption': (v) => `未知选项 ${v?.option ?? ''}`,
-  'extensions.install.usage': '用法: /extensions manage|install <source>',
-  'extensions.install.waitForSession': '等待会话连接后再安装扩展。',
-  'local.tools': '列出可用工具。用法: /tools [desc]',
-  'loadWarning.commands': '命令列表加载失败，斜杠命令可能不完整。',
-  'loadWarning.context': '会话上下文加载失败，当前模式可能不准确。',
-  'loadWarning.models': '模型列表加载失败，部分模型详情可能不可用。',
-  'mcp.action.auth': '认证',
-  'mcp.action.authHint': 'daemon 尚未暴露',
-  'mcp.action.authMessage': 'daemon serve 尚未暴露 MCP 认证能力。',
-  'mcp.action.clearAuth': '清空认证',
-  'mcp.action.disable': '禁用',
-  'mcp.action.done': (v) => `${v?.action ?? '操作'}完成。`,
-  'mcp.action.enable': '启用',
-  'mcp.action.enableMessage': 'daemon serve 尚未暴露 MCP 启用/禁用能力。',
-  'mcp.action.failed': (v) => `失败：${v?.error ?? ''}`,
-  'mcp.action.running': (v) => `${v?.action ?? '操作'}中...`,
-  'mcp.action.reauth': '重新认证',
-  'mcp.action.approve': '审批',
-  'mcp.actions': '服务器操作',
-  'mcp.annotation.destructive': '破坏性',
-  'mcp.annotation.idempotent': '幂等',
-  'mcp.annotation.openWorld': '开放世界',
-  'mcp.annotation.readOnly': '只读',
-  'mcp.annotations': '注解',
-  'mcp.oauth.server': '服务器',
-  'mcp.oauth.starting': (v) =>
-    `正在为 MCP server '${v?.name ?? ''}' 启动 OAuth 认证...`,
-  'mcp.oauth.title': 'OAuth 认证',
-  'mcp.oauth.timeout': '认证等待超时，请刷新后查看状态。',
-  'mcp.oauth.authenticationFailed': '认证失败。',
-  'mcp.oauth.statusFailed': '检查认证状态失败。',
-  'mcp.oauth.serverRemoved': 'MCP 服务器已在认证期间被移除。',
-  'mcp.clientBudget': (v) =>
-    `${v?.count ?? 0}/${v?.budget ?? 0} 个客户端 · ${v?.mode ?? 'off'}`,
-  'mcp.command': '命令',
-  'mcp.description': '描述：',
-  'mcp.descriptionTitle': '描述',
-  'mcp.basicInfo': '基本信息',
-  'mcp.action.reconnect': '重新连接',
-  'mcp.action.edit': '编辑',
-  'mcp.reconnect.skipped': (v) =>
-    `重新连接未完成：${v?.reason ?? '未知原因'}。`,
-  'mcp.reconnect.authenticationRequired': '请先完成认证，再重新连接。',
-  'mcp.action.restart': '重启',
-  'mcp.action.tools': '查看工具',
-  'mcp.action.toolsHint': 'Enter 查看',
-  'mcp.empty': '未配置 MCP 服务器。',
-  'mcp.emptyDescription': '添加 MCP 服务器后可在此管理。',
-  'mcp.emptyTools': '没有发现工具。',
-  'mcp.expand': '展开 MCP server',
-  'mcp.collapse': '收起 MCP server',
-  'mcp.inputSchema': '输入 schema',
-  'mcp.loadingStatus': '正在加载 MCP 状态...',
-  'mcp.loadingTools': '正在加载工具...',
-  'mcp.name': '名称',
-  'mcp.noDescription': '没有描述',
-  'mcp.noMatches': '没有匹配的 MCP 服务器。',
-  'mcp.add.button': '添加',
-  'mcp.add.adding': '正在添加 MCP 服务器…',
-  'mcp.add.title': '添加 MCP 服务器',
-  'mcp.add.description': '输入服务器名称和配置，并保存到当前工作区。',
-  'mcp.add.name': '名称',
-  'mcp.add.serverDescription': '描述',
-  'mcp.add.serverDescriptionPlaceholder': '描述这个 MCP 服务器',
-  'mcp.add.scope': '保存位置',
-  'mcp.add.scope.global': '全局',
-  'mcp.add.nameRequired': '请输入 MCP 服务器名称。',
-  'mcp.add.config': '配置（JSON）',
-  'mcp.add.configInvalid': '配置必须是 JSON 对象。',
-  'mcp.add.done': (v) => `已添加 ${v?.name ?? 'MCP 服务器'}。`,
-  'mcp.edit.title': '编辑 MCP 服务器',
-  'mcp.edit.description': '修改描述或配置。名称和保存位置不可修改。',
-  'mcp.edit.save': '保存修改',
-  'mcp.edit.saving': '正在保存修改…',
-  'mcp.edit.done': (v) => `已更新 ${v?.name ?? 'MCP 服务器'}。`,
-  'mcp.edit.notFound': '设置中已不存在该 MCP 服务器。',
-  'mcp.runtime.notUpdated': '配置已保存，但未同步当前会话。',
-  'mcp.runtime.removeNotUpdated': '配置已删除，但未同步当前会话。',
-  'mcp.discovery.empty': '尚未配置 MCP 服务器。',
-  'mcp.discovery.initializing': '正在初始化 MCP 服务器…',
-  'mcp.discovery.timeout': 'MCP 发现耗时较长，请刷新后查看状态。',
-  'mcp.add.settingsUnavailable': '无法读取工作区设置。',
-  'mcp.action.remove': '删除',
-  'mcp.remove.title': '删除 MCP 服务器',
-  'mcp.remove.description': (v) =>
-    `确定从当前工作区移除 MCP 服务器“${v?.name ?? ''}”吗？`,
-  'mcp.remove.description.global': (v) =>
-    `确定从全局设置中移除 MCP 服务器“${v?.name ?? ''}”吗？`,
-  'mcp.remove.done': (v) => `已删除 ${v?.name ?? 'MCP 服务器'}。`,
-  'mcp.remove.notWorkspace': '此 MCP 服务器不在工作区设置中。',
-  'mcp.source.all': '全部',
-  'mcp.noSchema': '没有输入 schema。',
-  'mcp.oauth.open': '打开认证页面',
-  'mcp.serverTool': '服务器工具',
-  'mcp.servers': (v) => `${v?.count ?? 0} 个服务器`,
-  'mcp.configuredServers': '已配置的 MCP 服务器：',
-  'mcp.fromExtension': (v) => `（来自 ${v?.name ?? ''}）`,
-  'mcp.extensionMcp': '扩展 MCP',
-  'mcp.invalidReason': (v) => `无效：${v?.reason ?? ''}`,
-  'mcp.invalidReasonLabel': '原因：',
-  'mcp.invalidToolHelp':
-    '工具必须同时包含 name 和 description 才能被 LLM 使用。',
-  'mcp.invalidToolWarning': '警告：这个工具不能被 LLM 调用',
-  'mcp.manageServers': '管理 MCP servers',
-  'mcp.viewDetails': '查看详情',
-  'mcp.parameters': '参数：',
-  'mcp.required': ' 必填',
-  'mcp.resources': '资源',
-  'mcp.resourcesUnavailable': '无法加载资源详情。',
-  'mcp.noResources': '没有资源。',
-  'mcp.resourceCount': (v) => `${v?.count ?? 0} 个资源`,
-  'mcp.promptCount': (v) => `${v?.count ?? 0} 个提示词`,
-  'mcp.resource.uriLabel': 'URI：',
-  'mcp.resource.nameLabel': '名称：',
-  'mcp.resource.mimeTypeLabel': 'MIME 类型：',
-  'mcp.resource.sizeLabel': '大小：',
-  'mcp.resource.bytes': (v) => `${v?.count ?? 0} 字节`,
-  'mcp.scrollPosition': (v) => `${v?.current ?? 0}/${v?.total ?? 0}`,
-  'mcp.shortcut.back': 'Esc 返回',
-  'mcp.shortcut.close': 'Esc 关闭',
-  'mcp.shortcut.selectBack': '↑↓ 导航 · Enter 选择 · Esc 返回',
-  'mcp.shortcut.selectClose': '↑↓ 导航 · Enter 选择 · Esc 关闭',
-  'mcp.settings': '设置',
-  'mcp.extension': (v) => `扩展：${v?.name ?? ''}`,
-  'mcp.starting': (v) =>
-    `⏳ MCP 服务器正在启动（${v?.count ?? 0} 个初始化中）...`,
-  'mcp.startingNote': '注意：首次启动可能需要更长时间。工具可用性会自动更新。',
-  'mcp.restartSkipped': (v) => `已跳过 ${v?.name ?? ''}：${v?.reason ?? ''}`,
-  'mcp.restarted': (v) => `已重启 ${v?.name ?? ''}，耗时 ${v?.duration ?? 0}ms`,
-  'mcp.restartEntries': (v) =>
-    `已重启 ${v?.name ?? ''} 的 ${v?.restarted ?? 0}/${v?.total ?? 0} 个条目${v?.failedReasons ? `（失败：${v.failedReasons}）` : ''}`,
-  'mcp.source': '来源',
-  'mcp.source.extension': '扩展',
-  'mcp.source.project': '项目 MCP（.mcp.json）',
-  'mcp.source.workspace': '工作区设置',
-  'mcp.source.user': '全局设置',
-  'mcp.status': '状态',
-  'mcp.status.blocked': '已阻止',
-  'mcp.status.authenticating': '认证中',
-  'mcp.status.needsApproval': '待审批',
-  'mcp.status.rejected': '已拒绝',
-  'mcp.status.connected': '已连接',
-  'mcp.status.connecting': '连接中',
-  'mcp.status.disconnected': '未连接',
-  'mcp.status.disconnectedTitle': '已断开',
-  'mcp.status.disabled': '已禁用',
-  'mcp.status.ready': '就绪',
-  'mcp.status.starting': '启动中...（首次启动可能需要更长时间）',
-  'mcp.status.unknown': '未知',
-  'mcp.tipDesc': '显示 server 和工具描述',
-  'mcp.tipNodesc': '隐藏描述',
-  'mcp.tipSchema': '显示工具参数 schema',
-  'mcp.tips': '💡 提示：',
-  'mcp.toolCount': (v) => `${v?.count ?? 0} 个工具`,
-  'mcp.toolsCount': (v) => `${v?.count ?? 0} 个工具`,
-  'mcp.toolsLabel': '工具：',
-  'mcp.title': 'MCP 服务器',
-  'mcp.toolDetail': '工具详情',
-  'mcp.tools': '工具',
-  'mcp.toolsForServer': (v) => `${v?.name ?? 'Server'} 的工具`,
-  'mcp.transport': '传输协议',
-  'mcp.use': '使用',
-  'mcp.userMcp': '全局 MCP',
-  'mcp.workingDirectory': '工作目录',
-  'goal.aborted': '目标已中止',
-  'goal.paused': '目标已暂停',
-  'goal.achieved': '目标已达成',
-  'goal.check': '目标检查',
-  'goal.cleared': '目标已清除',
-  'goal.failed': '目标未能达成',
-  'goal.judge': '判断',
-  'goal.label': '目标',
-  'goal.lastCheck': '上次检查',
-  'goal.notYetMet': '尚未满足',
-  'goal.set': '目标已设置',
-  'goal.statusActive': '/goal 运行中',
-  'goal.status.active': '进行中',
-  'goal.status.paused': '已暂停',
-  'goal.status.blocked': '已阻塞',
-  'goal.status.usage_limited': '用量受限',
-  'goal.status.complete': '已完成',
-  'goal.activity.idle': '等待中',
-  'goal.activity.running': '执行中',
-  'goal.activity.verifying': '验证中',
-  'goal.edit': '编辑目标',
-  'goal.pause': '暂停目标',
-  'goal.resume': '继续目标',
-  'goal.turn': (v) => `${v?.count ?? 0} 轮`,
-  'goal.turnLabel': (v) => `第 ${v?.count ?? 0} 轮`,
-  'goal.turns': (v) => `${v?.count ?? 0} 轮`,
-  'goals.title': '目标',
-  'goals.subtitle':
-    '目标会让所在会话持续工作，直到条件满足。这里只列出当前已加载的会话——目标只在会话运行时才会推进。',
-  'goals.loading': '正在加载目标…',
-  'goals.count': (v) => `${v?.count ?? 0} 个进行中的目标`,
-  'goals.empty': '没有进行中的目标。用 /goal <条件> 设置一个。',
-  'goals.refresh': '刷新',
-  'goals.new': '新建目标',
-  'goals.newHint': '目标会在一个新会话中启动，并持续运行直到条件满足。',
-  'goals.condition': '条件',
-  'goals.conditionPlaceholder':
-    '例如：`npm test` 退出码为 0 且 `npm run lint` 无告警（贴出输出）；不得修改测试文件；20 轮内未达成则以 blocked 结束',
-  'goals.cancel': '取消',
-  'goals.create': '设置目标',
-  'goals.creating': '正在启动…',
-  'goals.saving': '正在保存…',
-  'goals.save': '保存',
-  'goals.edit': '编辑目标',
-  'goals.objective': '目标',
-  'goals.clear': '清除目标',
-  'goals.clearConfirm': (v) => `确定清除目标“${v?.condition ?? ''}”？`,
-  'goals.running': '工作中',
-  'goals.idle': '等待中',
-  'goals.dropped': (v) =>
-    `有 ${v?.count ?? 0} 个会话无法访问——它们正在运行的目标未显示在此列表中。`,
-  'goals.notYetEvaluated': '尚未判定',
-  'goals.openSessionHint': '打开该目标所在的会话',
-  'goals.error.emptyCondition': '请输入目标条件。',
-  'goals.error.clearKeyword': (v) =>
-    `“${v?.word ?? ''}”是清除目标的指令，不是一个条件。请描述要达成的条件。`,
-  'goals.error.createFailed': '启动目标失败',
-  'goals.error.saveFailed': '保存目标失败',
-  'goals.error.goalUnavailable': '该目标已不可用。',
-  'goals.error.requiresObjective': (v) =>
-    `/goal ${v?.keyword ?? 'set'} 需要提供目标内容。`,
-  'goals.error.invalidCommand': '无效的 /goal 命令',
-  'goals.error.goalsUnavailable': '当前界面不支持打开目标视图。',
-  'goals.error.attachmentsUnsupported': '使用 /goal 前请先移除附件。',
-  'goals.error.editFailed': '编辑目标失败',
-  'goals.error.pauseFailed': '暂停目标失败',
-  'goals.error.resumeFailed': '继续目标失败',
-  'goals.error.clearFailed': '清除目标失败',
-  'goals.error.controlBusy': '还有一个目标操作正在进行，请等它完成后再试。',
-  'memory.add': '添加',
-  'memory.add.desc': '写入一条持久 memory',
-  'memory.autoDream': (v) =>
-    `自动整理：${v?.status ?? '未知'} · ${v?.lastDream ?? '从未'} · /dream 立即运行`,
-  'memory.autoDreamUnsupported': 'web-shell 暂不支持修改自动整理设置。',
-  'memory.autoFolder': '打开自动记忆文件夹',
-  'memory.autoMemory': (v) => `自动记忆：${v?.status ?? '未知'}`,
-  'memory.autoMemoryUnsupported': 'web-shell 暂不支持修改自动记忆设置。',
-  'memory.autoSkill': (v) => `自动技能：${v?.status ?? '未知'}`,
-  'memory.autoSkillUnsupported': 'web-shell 暂不支持修改自动技能设置。',
-  'memory.chooseScope': '选择 memory 的保存位置',
-  'memory.closed': 'Memory 面板已关闭。',
-  'memory.contentEmpty': 'Memory 内容为空。',
-  'memory.file': 'Memory 文件',
-  'memory.fileOpen': 'Memory 文件已打开。',
-  'memory.fileTruncated': 'Memory 文件已打开，内容已截断。',
-  'memory.files': 'Memory 文件',
-  'memory.footer': 'Enter 确认 · Esc 取消',
-  'memory.footer.back': 'Esc 返回',
-  'memory.global': '用户级',
-  'memory.global.desc': '保存到全局用户 memory 文件',
-  'memory.globalReadUnsupported':
-    '全局 memory 位于当前 workspace 之外，当前 daemon 文件读取接口不能打开它的内容。',
-  'memory.loading': '正在加载 memory...',
-  'memory.loadingFile': '正在加载 memory 文件...',
-  'memory.lastDream': '5 hours ago',
-  'memory.menu': 'Memory',
-  'memory.never': '从未',
-  'memory.noFiles': '未找到 memory 文件。',
-  'memory.on': '开',
-  'memory.openFolderUnsupported': 'web-shell 暂不支持打开自动记忆文件夹。',
-  'memory.placeholder': (v) => `写入${v?.scope ?? 'memory'}内容...`,
-  'memory.project': '项目级',
-  'memory.project.desc': '保存到当前 workspace memory 文件',
-  'memory.refresh': '刷新',
-  'memory.refresh.desc': '重新加载 memory 文件信息',
-  'memory.refreshed': 'Memory 已刷新。',
-  'memory.save': '保存 Memory',
-  'memory.savedIn': (v) => `Saved in ${v?.path ?? ''}`,
-  'memory.saved': (v) =>
-    `${v?.scope ?? 'Memory'} 已保存：${v?.bytes ?? 0} 字节 -> ${v?.path ?? ''}`,
-  'memory.saving': '保存中...',
-  'memory.show': '查看',
-  'memory.show.desc': '查看已配置的 memory 文件',
-  'memory.status': 'Workspace 和用户 memory 文件',
-  'memory.unknown': '未知',
-  'memory.write': '写入 memory 内容',
-  'mode.auto': '智能审批',
-  'mode.auto.desc':
-    '使用分类器评估工具调用，安全操作自动批准，风险操作阻止或请求确认',
-  'mode.auto.notice':
-    'Auto 模式已启用。LLM 分类器会评估每个工具调用，自动批准安全操作，拦截危险操作。退出方式：Shift+Tab 或 /approval-mode default。',
-  'mode.footer': '(Enter 选择，Esc 取消)',
-  'mode.name.plan': 'plan',
-  'mode.name.default': 'default',
-  'mode.name.auto-edit': 'auto-edit',
-  'mode.name.auto': 'auto',
-  'mode.name.yolo': 'yolo',
-  'mode.label.plan': '计划',
-  'mode.label.planReview': '计划并审阅',
-  'mode.label.default': '请求批准',
-  'mode.label.auto-edit': '自动编辑',
-  'mode.label.auto': '智能审批',
-  'mode.label.yolo': '完全访问权限',
-  'mode.listLabel.plan': '计划（plan）',
-  'mode.listLabel.planReview': '计划并审阅（plan）',
-  'mode.listLabel.default': '请求批准（default）',
-  'mode.listLabel.auto-edit': '自动编辑（auto-edit）',
-  'mode.listLabel.auto': '智能审批（auto）',
-  'mode.listLabel.yolo': '完全访问权限（yolo）',
-  'mode.desc.plan': '仅分析，不修改文件或执行命令',
-  'mode.desc.planReview': '使用 Plan 模式，并在 Workflow 可用时进行审阅',
-  'mode.desc.default': '执行命令、编辑文件或访问外部资源前请求确认',
-  'mode.desc.auto-edit': '自动批准文件编辑，命令执行等敏感操作仍会询问',
-  'mode.desc.auto': '自动评估工具风险，安全操作直接执行，风险操作再确认',
-  'mode.desc.yolo': '自动批准所有工具调用，适合可信任务环境',
-  'mode.select': '审批模式',
-  'mode.autoApproved': ((v) =>
-    v?.tool
-      ? `已自动批准：${v.tool}`
-      : '切换模式后自动批准了待处理的工具调用。') as MessageValue,
-  'mode.auto-edit': '自动编辑',
-  'mode.auto-edit.desc': '自动批准文件读写操作',
-  'mode.default': '默认模式',
-  'mode.default.desc': '每次工具调用都需要确认',
-  'mode.plan': 'Plan 模式',
-  'mode.plan.desc': '仅分析和规划，不执行工具',
-  'mode.unknown': '未知模式',
-  'mode.yolo': 'YOLO 模式',
-  'mode.yolo.desc': '自动批准所有操作',
-  'plan.title': '计划',
-  'model.contextWindow': '上下文窗口',
-  'model.contextWindow.unknown': '（未知）',
-  'model.current': (v) => `当前：${v?.model ?? '未知'}`,
-  'model.modality': '模态',
-  'model.modality.text': '文本',
-  'model.modality.textOnly': '仅文本',
-  'model.modality.image': '图片',
-  'model.modality.pdf': 'PDF',
-  'model.modality.audio': '音频',
-  'model.modality.video': '视频',
-  'model.baseUrl': 'Base URL',
-  'model.apiKey': 'API Key',
-  'model.default': '（默认）',
-  'model.notSet': '（未设置）',
-  'model.footer': 'Enter 选择，↑↓ 导航，Esc 关闭',
-  'model.searchHint': '按 / 搜索',
-  'model.fastHint': '用于建议和旁路任务',
-  'model.noMatch': (v) => `没有匹配 "${v?.query ?? ''}" 的模型`,
-  'model.none': '没有可用模型',
-  'model.select': '选择模型',
-  'model.section': '模型',
-  'reasoning.options': '选项',
-  'reasoning.thinking': '思考',
-  'reasoning.thinkingOff': '思考已关闭',
-  'reasoning.effort': '思考强度',
-  'reasoning.effort.low': '低',
-  'reasoning.effort.medium': '中',
-  'reasoning.effort.xhigh': '极高',
-  'reasoning.updateFailed': '更新思考选项失败',
-  'model.setFast': '设置 Fast Model',
-  'model.setVoice': '设置语音模型',
-  'model.setVision': '设置视觉模型',
-  'model.switch': '切换模型',
-  'model.unknown': '未知',
-  'resume.current': '当前',
-  'resume.activePrompt': '正在运行',
-  'resume.filter': '筛选',
-  'resume.noMatch': (v) => `没有匹配 "${v?.query ?? ''}" 的会话`,
-  'resume.none': '没有可恢复的会话',
-  'resume.pressSearch': '按 / 搜索',
-  'resume.search': '搜索',
-  'resume.title': '恢复会话',
-  'parallelAgents.title': '并行智能体',
-  'parallelAgents.done': (v) => `${v?.done ?? 0}/${v?.total ?? 0} 完成`,
-  'parallelAgents.failed': (v) => `失败 ${v?.count ?? 0} 个`,
-  'skills.actions': 'Skill 操作',
-  'skills.disable': '禁用',
-  'skills.disabled': 'Skill 已禁用。',
-  'skills.enable': '启用',
-  'skills.enabled': 'Skill 已启用。',
-  'skills.install.action': '上传',
-  'skills.install.description': '从 GitHub、本地文件夹或 ZIP 压缩包安装技能。',
-  'skills.install.error.authentication': '上传技能需要身份认证。',
-  'skills.install.error.folderRequired': '请输入文件夹路径。',
-  'skills.install.error.githubRequired': '请输入 GitHub SKILL.md 地址。',
-  'skills.install.error.invalidName': '技能名称缺失或包含不支持的字符。',
-  'skills.install.error.manifestMissing':
-    '技能包根目录中必须包含 SKILL.md 文件。',
-  'skills.install.error.invalidPackage':
-    '技能包无效，请检查目录结构和 SKILL.md 内容。',
-  'skills.install.error.zipTooLarge': 'ZIP 文件不能超过 6 MB。',
-  'skills.install.error.invalidFolder': '请输入有效的本地技能文件夹路径。',
-  'skills.install.error.githubFailed':
-    '无法从 GitHub 下载技能，请检查地址或认证信息后重试。',
-  'skills.install.error.invalidScope': '请选择工作区或全局安装位置。',
-  'skills.install.error.invalidSource':
-    '当前 daemon 无法识别这种上传来源，请重启已更新的 daemon 后重试。',
-  'skills.install.error.notFound': '未找到指定的技能。',
-  'skills.install.error.nameRequired': '请输入技能名称。',
-  'skills.install.error.untrusted': '请先信任当前工作区，再上传技能。',
-  'skills.install.failed': '上传技能失败。',
-  'skills.install.folder': '本地文件夹',
-  'skills.install.folderPath': '文件夹路径',
-  'skills.install.githubUrl': 'SKILL.md 地址',
-  'skills.install.name': '技能名称',
-  'skills.install.scope': '安装位置',
-  'skills.install.scope.global': '全局',
-  'skills.install.scope.workspace': '工作区',
-  'skills.install.selectZip': '请选择 ZIP 压缩包。',
-  'skills.install.title': '上传技能',
-  'skills.install.succeeded': (v) => `技能“${v?.name ?? ''}”上传成功。`,
-  'skills.install.zipSelected': (v) => `已选择：${v?.name ?? ''}`,
-  'skills.delete.action': '删除技能',
-  'skills.delete.description': (v) =>
-    `确定从磁盘删除“${v?.name ?? ''}”吗？此操作无法撤销。`,
-  'skills.delete.failed': '删除技能失败。',
-  'skills.delete.succeeded': (v) => `技能“${v?.name ?? ''}”删除成功。`,
-  'skills.delete.title': '删除技能？',
-  'skills.empty': '没有可用 skill。',
-  'skills.count': (v) =>
-    [
-      `${v?.count ?? 0} 个技能`,
-      ...(v?.enabled ? [`已启用 ${v.enabled} 个`] : []),
-      ...(v?.disabled ? [`已禁用 ${v.disabled} 个`] : []),
-    ].join('，'),
-  'skills.details': 'Skill 详情',
-  'skills.extension': '所属扩展',
-  'skills.filter.all': '全部',
-  'skills.filter.bundled': '内置',
-  'skills.filter.extension': '扩展',
-  'skills.filter.label': '按来源筛选 Skills',
-  'skills.filter.project': '工作区设置',
-  'skills.filter.status.all': '全部',
-  'skills.filter.status.disabled': '已禁用',
-  'skills.filter.status.enabled': '已启用',
-  'skills.filter.status.label': '按状态筛选技能',
-  'skills.filter.user': '全局设置',
-  'skills.hint': '提示',
-  'skills.invocation': '调用方式',
-  'skills.level': '作用域',
-  'skills.level.bundled': '内置',
-  'skills.level.extension': '扩展',
-  'skills.level.project': '项目',
-  'skills.level.user': '全局',
-  'skills.loading': '正在加载 skills...',
-  'skills.manualReference': '手动引用',
-  'skills.manualReferenceHint': '模型无法自动识别，需手动引用 skill',
-  'skills.model': '模型',
-  'skills.modelAccess': '模型调用',
-  'skills.modelAccess.disabled': '不可由模型调用',
-  'skills.modelAccess.enabled': '可由模型调用',
-  'skills.modelInvocable': '模型可用',
-  'skills.noDescription': '暂无描述',
-  'skills.noMatches': '没有匹配的 Skill。',
-  'skills.notToggleable': '此 Skill 不支持启用或禁用。',
-  'skills.run': '引用 skill',
-  'skills.search': '搜索 Skills…',
-  'skills.status': '状态',
-  'skills.status.disabled': '已禁用',
-  'skills.status.enabled': '已启用',
-  'skills.toggleFailed': '更新 Skill 失败。',
-  'skills.error.inactiveExtension':
-    '该技能所属扩展当前未启用，请先启用对应扩展。',
-  'skills.toggleUnsupported': '当前连接的 daemon 不支持启用或禁用 Skill。',
-  'skills.title': 'Skills',
-  'plugins.extensions': '扩展',
-  'plugins.agents': '智能体',
-  'plugins.mcp': 'MCP',
-  'plugins.mcpLoadFailed': 'MCP 状态加载失败',
-  'plugins.sections': '插件分类',
-  'plugins.skills': '技能',
-  'plugins.title': '插件',
-  'plugins.tools': '工具',
-  'stats.accepted': '已接受：',
-  'stats.agreementRate': '总体同意率：',
-  'stats.api': 'API',
-  'stats.apiTime': 'API 耗时',
-  'stats.avgDuration': '平均耗时',
-  'stats.avgLatency': '平均延迟',
-  'stats.cached': '缓存',
-  'stats.cacheDesc': '的输入 Token 来自缓存，降低了成本。',
-  'stats.calls': '调用次数',
-  'stats.codeChanges': '代码变更',
-  'stats.decisionSummary': '用户决策摘要',
-  'stats.duration': '时长',
-  'stats.errors': '错误数',
-  'stats.inputTokens': '输入 Token',
-  'stats.metric': '指标',
-  'stats.modelStats': '模型统计（技术细节）',
-  'stats.modelTip': '提示：运行 /stats model 查看完整 Token 明细。',
-  'stats.modelUsage': '模型使用',
-  'stats.modified': '已修改：',
-  'stats.noApiCalls': '本次会话暂无 API 调用。',
-  'stats.noToolCalls': '本次会话暂无工具调用。',
-  'stats.outputTokens': '输出 Token',
-  'stats.overview': '会话概览',
-  'stats.performance': '性能',
-  'stats.prompts': '对话轮次',
-  'stats.rejected': '已拒绝：',
-  'stats.reqs': '请求',
-  'stats.requests': '请求数',
-  'stats.savingsHighlight': '节省亮点：',
-  'stats.successRate': '成功率',
-  'stats.thoughts': '思考',
-  'stats.title': '会话统计',
-  'stats.tokens': 'Token',
-  'stats.toolCalls': '工具调用',
-  'stats.toolName': '工具名称',
-  'stats.toolStats': '工具统计（技术细节）',
-  'stats.toolTime': '工具耗时',
-  'stats.total': '总计',
-  'stats.totalReviewed': '已审核建议总数：',
-  'tokenUsage.avgLatency': '平均延迟',
-  'tokenUsage.cached': '缓存输入',
-  'tokenUsage.input': '输入',
-  'tokenUsage.loadError': 'Token 消耗加载失败。',
-  'tokenUsage.models': '按模型',
-  'tokenUsage.noData': '本会话还没有 API 调用。',
-  'tokenUsage.noSubagents': '本会话还没有子 agent 调用。',
-  'tokenUsage.noTools': '本会话还没有工具调用。',
-  'tokenUsage.open': '会话 Token 消耗',
-  'tokenUsage.output': '总输出',
-  'tokenUsage.refresh': '刷新',
-  'tokenUsage.requests': '请求',
-  'tokenUsage.retry': '重试',
-  'tokenUsage.subagents': '子agent',
-  'tokenUsage.thoughts': '思考（包含在总输出中）',
-  'tokenUsage.title': 'Token 消耗',
-  'tokenUsage.toolRow': (v) =>
-    `${v?.count ?? 0} 次 · 成功率 ${v?.rate ?? 0}% · ${v?.duration ?? ''}`,
-  'tokenUsage.tools': '工具',
-  'tokenUsage.updatedAt': (v) => `更新于 ${v?.time ?? ''}`,
-  'tokenUsage.unavailable': '当前会话无法读取 Token 消耗。',
-  'status.contextUsed': (v) => `上下文已用 ${v?.pct ?? '0.0'}%`,
-  'status.disconnected': '断开连接',
-  'status.modeHint': '(shift + tab 或点击切换)',
-  'status.shortcuts': '? 查看快捷键',
-  'stream.cancel': 'esc 取消',
-  'stream.cancelArmed': '再按一次 Esc 停止',
-  'stream.tokens': (v) => `${v?.count ?? 0} tokens`,
-  'theme.current': (v) => `当前：${v?.theme ?? ''}`,
-  'theme.auto': '自动',
-  'theme.dark': '暗色',
-  'theme.dark.desc': '仿终端暗色皮肤。',
-  'theme.light': '亮色',
-  'theme.light.desc': '仿终端亮色皮肤。',
-  'theme.title': '主题',
-  'todo.allDone': '任务已全部完成',
-  'todo.collapse': '折叠任务列表',
-  'todo.completedAbove': (v) => `✓ 已完成 ${v?.count ?? 0} 项`,
-  'todo.detail.api': 'API',
-  'todo.detail.cached': '缓存',
-  'todo.detail.end': '结束',
-  'todo.detail.hide': '收起任务明细',
-  'todo.detail.input': '输入',
-  'todo.detail.noResources': '未采集到该任务的 Token 与耗时明细。',
-  'todo.detail.output': '输出',
-  'todo.detail.sectionSpent': '耗时',
-  'todo.detail.sectionTime': '时间',
-  'todo.detail.sectionTokens': 'Token',
-  'todo.detail.show': '查看任务明细',
-  'todo.detail.start': '开始',
-  'todo.detail.tool': '工具',
-  'todo.expand': '展开任务列表',
-  'todo.more': (v) => `... 还有 ${v?.count ?? 0} 项`,
-  'todo.moreAbove': (v) => `... 前面还有 ${v?.count ?? 0} 项`,
-  'todo.showLess': '收起',
-  'todo.stepProgress': (v) => `第 ${v?.current ?? 0} / ${v?.total ?? 0} 步`,
-  'todo.stepFraction': (v) => `${v?.current ?? 0} / ${v?.total ?? 0}`,
-  'todo.title': '当前任务',
-  'planExecution.dialogTitle': '计划与任务',
-  'planExecution.title': '计划执行',
-  'planExecution.stepDetails': '步骤详情',
-  'planExecution.subagents': '子智能体',
-  'planExecution.openDetails': '打开子智能体详情',
-  'planExecution.view': '查看计划执行',
-  'planExecution.dependsOn': '依赖：',
-  'planExecution.unassigned': '未关联的执行',
-  'planExecution.attention': '需要关注',
-  'planExecution.status.running': '运行中',
-  'planExecution.status.paused': '已暂停',
-  'planExecution.status.completed': '已完成',
-  'planExecution.status.blocked': '被阻塞',
-  'planExecution.status.in_progress': '进行中',
-  'planExecution.status.ready': '就绪',
-  'chat.scrollToBottom': '回到底部',
-  'chatHeader.toggleEnvironment': '切换环境信息',
-  'chatHeader.toggleRightPanel': '切换右侧扩展区',
-  'environment.title': '环境信息',
-  'environment.changes': '变更',
-  'environment.changeCount': (v) => `${v?.count ?? 0} 项变更`,
-  'environment.clean': '无变更',
-  'environment.workspace': '工作区',
-  'environment.branch': '分支',
-  'environment.history': '提交历史',
-  'environment.agents': '子智能体',
-  'environment.unnamedAgent': (v) => `智能体（${v?.index ?? 0}）`,
-  'environment.unavailable': '不可用',
-  'userMessage.showMore': '显示更多',
-  'userMessage.showLess': '收起',
-  'userMessage.sendFailed': '发送失败',
-  'userMessage.retrySend': '重新发送消息',
-  'turn.processed': '已处理',
-  'turn.processing': '处理中',
-  'turn.collapse': '折叠步骤',
-  'turn.expand': '展开步骤',
-  'turn.cached': '缓存',
-  'turn.executionSteps': (v) => `${v?.count ?? 0} 步`,
-  'turn.toolCalls': (v) => `工具 ${v?.count ?? 0} 次`,
-  'turn.thinkingCount': (v) => `思考 ${v?.count ?? 0} 次`,
-  'turn.stopped': '你已取消请求',
-  'message.renderError': '此消息无法显示。',
-  'tasks.title': '后台任务',
-  'tasks.empty': '当前没有运行中的任务',
-  'tasks.refreshStale': '任务状态可能已过期，正在重连...',
-  'tasks.cancelFailed': '取消任务失败',
-  'tasks.alreadyStopped': '任务已停止',
-  'tasks.moreAbove': (v) => `^ 上方还有 ${v?.count ?? 0} 个`,
-  'tasks.moreBelow': (v) => `v 下方还有 ${v?.count ?? 0} 个`,
-  'tasks.running': '运行中',
-  'tasks.completed': '已完成',
-  'tasks.failed': '失败',
-  'tasks.cancelled': '已停止',
-  'tasks.paused': '已暂停',
-  'tasks.kind.shell': 'Shell',
-  'tasks.kind.monitor': '监控',
-  'tasks.action.stop': '停止',
-  'tasks.action.abandon': '放弃',
-  'tasks.action.confirmStop': '确认停止',
-  'tasks.action.confirmAbandon': '确认放弃',
-  'tasks.action.confirmHint': '这会终结当前阻塞轮次。',
-  'tasks.pill.agent': (v) => `${v?.count ?? 0} 个本地智能体`,
-  'tasks.pill.agents': (v) => `${v?.count ?? 0} 个本地智能体`,
-  'tasks.pill.agentPaused': (v) => `${v?.count ?? 0} 个本地智能体已暂停`,
-  'tasks.pill.agentsPaused': (v) => `${v?.count ?? 0} 个本地智能体已暂停`,
-  'tasks.pill.done': (v) => `${v?.count ?? 0} 个任务完成`,
-  'tasks.pill.doneMany': (v) => `${v?.count ?? 0} 个任务完成`,
-  'tasks.pill.monitor': (v) => `${v?.count ?? 0} 个监控`,
-  'tasks.pill.monitors': (v) => `${v?.count ?? 0} 个监控`,
-  'tasks.pill.shell': (v) => `${v?.count ?? 0} 个 shell`,
-  'tasks.pill.shells': (v) => `${v?.count ?? 0} 个 shell`,
-  'tasks.confirmStop': '再按 x 确认停止 · 会终结当前阻塞轮次',
-  'tasks.shortcut.select': '↑/↓ 选择',
-  'tasks.shortcut.view': 'Enter 查看',
-  'tasks.shortcut.stop': 'x 停止',
-  'tasks.shortcut.abandon': 'x 放弃',
-  'tasks.shortcut.listClose': '←/Esc 关闭',
-  'tasks.shortcut.detailBack': '← 返回',
-  'tasks.shortcut.detailClose': 'Esc/Enter/Space 关闭',
-  'tasks.shortcut.close': 'Esc 关闭',
-  'tasks.shortcut.cancelConfirm': 'Esc 取消',
-  'tasks.detail.workingDir': '工作目录',
-  'tasks.detail.outputFile': '输出文件',
-  'tasks.detail.command': '命令',
-  'tasks.detail.events': (v) => `${v?.count ?? 0} 个事件`,
-  'tasks.detail.exit': (v) => `退出码 ${v?.exitCode ?? ''}`,
-  'tasks.detail.dropped': (v) => `${v?.count ?? 0} 个已丢弃`,
-  'tasks.detail.error': '错误',
-  'tasks.detail.stoppedBecause': '停止原因',
-  'tasks.detail.resumeBlocked': '恢复被阻止',
-  'tasks.detail.progress': '执行进度',
-  'tasks.detail.prompt': '提示词',
-  'tasks.detail.type': '类型',
-  'tasks.detail.runtime': '时间',
-  'tasks.detail.eventCount': '事件数',
-  'tasks.detail.pid': 'PID',
-  'tasks.detail.lastEvent': '最近事件',
-  'tasks.detail.droppedCount': '丢弃行数',
-  'tasks.detail.exitCode': '退出码',
-  'tasks.detail.tokenCount': 'Tokens',
-  'tasks.detail.toolCallCount': '工具数量',
-  'tasks.detail.tokens': (v) => `${v?.count ?? 0} tokens`,
-  'tasks.detail.toolCalls': (v) => `${v?.count ?? 0} 次工具调用`,
-  'tasks.detail.nesting': '嵌套',
-  'tasks.detail.nestingValue': (v) =>
-    `第 ${v?.level ?? '?'} 层 · 来自 ${v?.parent ?? '?'}`,
-  'tasks.detail.nestingLevel': (v) => `第 ${v?.level ?? '?'} 层`,
-  'tasks.row.from': (v) => `来自 ${v?.parent ?? '?'}`,
-  'tasks.row.nested': '嵌套',
-  'tips.items':
-    '输入 / 查看所有可用命令。|使用 @ 引用文件路径。|按 Esc 取消正在进行的请求。|使用 Shift+Enter 换行。|按 ↑↓ 浏览历史消息。',
-  'tools.available': '可用工具:',
-  'tools.none': '没有可用工具。',
-  'tools.empty': '没有可用的内置工具。请先打开一个会话。',
-  'tools.footer': (v) =>
-    v?.name
-      ? `${v?.details ? 'Enter/Space 查看详情 · ' : ''}t 切换 ${v.name} · r 刷新 · Esc 关闭`
-      : 'r 刷新 · Esc 关闭',
-  'tools.details.hide': '收起详情',
-  'tools.details.show': '展开详情',
-  'tools.description': '描述',
-  'tools.details': '工具详情',
-  'tools.loading': '正在加载工具...',
-  'tools.name': '工具名称',
-  'tools.noDescription': '暂无描述',
-  'tools.noMatches': '没有匹配的工具。',
-  'tools.search': '搜索工具…',
-  'tools.status': '状态',
-  'tools.status.disabled': '已禁用',
-  'tools.status.enabled': '已启用',
-  'tools.summary': (v) => `${v?.enabled ?? 0}/${v?.total ?? 0} 已启用`,
-  'tools.title': '工具',
-  'tools.update.disable': '禁用',
-  'tools.update.enable': '启用',
-  'tools.updating': '更新中...',
-  'tool.collapse': '▲ 收起',
-  'tool.expand': '展开',
-  'tool.collapseHint': '收起',
-  'tool.status.failed': '执行失败',
-  'toolGroup.moreKinds': (v) => ` +${v?.count ?? 0}`,
-  'toolGroup.summary': (v) => `调用了 ${v?.count ?? 0} 个工具`,
-  'toolGroup.summary.ranAgents': (v) => `已运行 ${v?.count ?? 0} 个智能体`,
-  'toolGroup.summary.editedFiles': (v) => `已编辑 ${v?.count ?? 0} 个文件`,
-  'toolGroup.summary.ranCommands': (v) => `已运行 ${v?.count ?? 0} 条命令`,
-  'toolGroup.summary.readFiles': (v) => `已读取 ${v?.count ?? 0} 个文件`,
-  'toolGroup.summary.searched': (v) => `已搜索 ${v?.count ?? 0} 次`,
-  'toolGroup.summary.updatedTodos': (v) =>
-    Number(v?.count ?? 0) > 1
-      ? `已更新任务清单 ${v?.count ?? 0} 次`
-      : '已更新任务清单',
-  'toolGroup.summary.provideInformation': '补充信息',
-  'toolGroup.summary.askedQuestions': (v) => `已询问 ${v?.count ?? 0} 个问题`,
-  'toolGroup.summary.otherTools': (v) => `调用了 ${v?.count ?? 0} 个工具`,
-  'toolGroup.running': (v) =>
-    Number(v?.count ?? 0) > 1
-      ? `正在执行 ${v?.count ?? 0} 个工具：${v?.name ?? '工具'}`
-      : `正在执行 ${v?.name ?? '工具'}`,
-  'toolGroup.runningPrefix': '正在执行',
-  'thinking.expand': '展开思考',
-  'thinking.collapse': '收起思考',
-  'thinking.running': (v) => `正在思考${v?.duration ? ` ${v.duration}` : ''}`,
-  'thinking.doneBriefly': '思考片刻',
-  'thinking.done': (v) => (v?.duration ? `已思考 ${v.duration}` : '思考完成'),
-  'thinking.translate': '翻译',
-  'thinking.translation': '思考翻译',
-  'thinking.translating': '正在翻译…',
-  'thinking.translationThinking': '思考中…',
-  'thinking.translationFailed': '翻译失败',
-  'thinking.retranslate': '重新翻译',
-  'thinking.cancelTranslation': '取消',
-  'thinking.closeTranslation': '关闭',
-  'thinking.inputTokens': (v) => `发送 Token：${v?.count ?? '--'}`,
-  'thinking.outputTokens': (v) => `生成 Token：${v?.count ?? '--'}`,
-  'welcome.changeModel': '(/model 切换)',
-  'welcome.defaultModel': '未知模型',
-  'sessionsOverview.count': (v) => `${v?.count ?? 0} 个会话`,
-  'sessionsOverview.current': '当前',
-  'sessionsOverview.empty': '暂无会话',
-  'sessionsOverview.loadFailed': '加载会话失败',
-  'sessionsOverview.loading': '正在加载会话…',
-  'sessionsOverview.openElsewhere': '已在其他窗口打开',
-  'sessionsOverview.openInSplit': '打开到分屏',
-  'sessionsOverview.openInSplitHint': '在本窗口内并排显示选中的会话',
-  'sessionsOverview.openInTab': '在新标签页打开',
-  'sessionsOverview.openInTabHint': '在新标签页中以分屏并排打开选中的会话',
-  'sessionsOverview.popupBlocked':
-    '弹出窗口被拦截。请允许本站弹窗，以便在新标签页中打开会话。',
-  'sessionsOverview.refresh': '刷新',
-  'sessionsOverview.selectAll': '全选',
-  'sessionsOverview.splitCap': (v) =>
-    `只有前 ${v?.max ?? 6} 个选中的会话会进入分屏。`,
-  'sessionsOverview.selectSession': (v) => `选择 ${v?.name ?? ''}`,
-  'sessionsOverview.status.idle': '空闲',
-  'sessionsOverview.status.needsApproval': '待审批',
-  'sessionsOverview.status.running': '运行中',
-  'sessionsOverview.title': '会话总览',
-  'splitView.title': '分屏',
-  'splitView.count': (v) => `${v?.count ?? 0} 个窗格`,
-  'splitView.addPane': '添加会话',
-  'splitView.closePane': '关闭窗格',
-  'splitView.maximizePane': '最大化窗格',
-  'splitView.restorePane': '还原窗格',
-  'splitView.morePaneActions': '更多窗格操作',
-  'splitView.defaultActionLabel': '操作',
-  'splitView.paneError': '此会话窗格出错',
-  'splitView.paneConnectionError': '连接已断开',
-  'splitView.outerApprovalPending': '主会话正在等待审批。',
-  'splitView.goToApproval': '前往处理',
-  'splitView.empty': '分屏中还没有会话，添加一个开始。',
-  'splitView.composerPlaceholder': '给这个会话发消息…',
-  'settings.title': '设置',
-  'channels.title': '频道',
-  'channels.description': '让 Qwen Code 在团队日常使用的平台中收发消息。',
-  'channels.summary': (v) =>
-    `${v?.workspace ?? ''} · 已配置 ${v?.count ?? 0} 个`,
-  'channels.workspace.current': '当前工作区',
-  'channels.workspace.label': '工作区',
-  'channels.workspace.primary': '主工作区',
-  'channels.loading': '正在加载频道',
-  'channels.configured': '已配置频道',
-  'channels.configured.description': '管理当前工作区中负责收发消息的机器人。',
-  'channels.availablePlatforms': '可连接平台',
-  'channels.availablePlatforms.description':
-    '选择一个平台，为当前工作区添加新的连接。',
-  'channels.platform.available': '已开放',
-  'channels.platform.configure': '配置',
-  'channels.platform.add': '添加连接',
-  'channels.platform.configureNamed': (v) => `配置${v?.platform ?? '频道'}`,
-  'channels.status.stopped': '已停止',
-  'channels.status.starting': '启动中',
-  'channels.status.connected': '已连接',
-  'channels.status.partial': '部分连接',
-  'channels.status.error': '错误',
-  'channels.statusDescription.stopped': '当前离线，不会接收新消息。',
-  'channels.statusDescription.starting': '正在连接平台。',
-  'channels.statusDescription.connected': '在线，可以正常接收消息。',
-  'channels.statusDescription.partial': '已经连接，但部分能力暂不可用。',
-  'channels.statusDescription.error': '需要处理问题后才能重新连接。',
-  'channels.startsWithServe': 'Qwen Code 启动时自动连接',
-  'channels.startsWithServe.description': 'Qwen Code 启动后自动让该频道上线。',
-  'channels.unsupported.title': '当前版本不支持频道管理',
-  'channels.unsupported.description': '请升级 Qwen Code 到支持频道管理的版本。',
-  'channels.readOnly.title': '频道管理为只读模式',
-  'channels.readOnly.description':
-    '请使用 bearer token 重启 Qwen Code，以控制频道。',
-  'channels.loadError.title': '无法加载频道',
-  'channels.empty.title': '尚未配置支持的频道',
-  'channels.empty.description':
-    '配置钉钉、企业微信、飞书、GitHub 或 GitLab，让当前工作区接收消息。',
-  'channels.runtimeError': '频道运行时错误',
-  'channels.action.back': '返回',
-  'channels.action.refresh': '刷新',
-  'channels.action.start': '启动',
-  'channels.action.stop': '停止',
-  'channels.action.restart': '重启',
-  'channels.action.retry': '重试',
-  'channels.action.edit': '编辑',
-  'channels.action.editNamed': (v) => `编辑${v?.name ?? '频道'}`,
-  'channels.action.moreNamed': (v) => `${v?.name ?? '频道'}的更多操作`,
-  'channels.action.delete': '删除',
-  'channels.action.deleteNamed': (v) => `删除${v?.name ?? '频道'}`,
-  'channels.action.startWithServeNamed': (v) =>
-    `让 ${v?.name ?? ''} 随服务启动`,
-  'channels.delete.title': (v) => `删除${v?.name ?? '频道'}？`,
-  'channels.delete.description':
-    '该频道将停止运行，并从当前工作区移除。此操作无法撤销。',
-  'channels.delete.error': '未能删除频道',
-  'channels.editor.addTitle': (v) => `配置${v?.platform ?? '频道'}`,
-  'channels.editor.editTitle': (v) => `编辑${v?.platform ?? '频道'}`,
-  'channels.editor.addDescription': '将已注册的工作区连接到已有的平台应用。',
-  'channels.editor.editDescription': '更新公开配置，或明确更改已保存的凭据。',
-  'channels.editor.section.identity': '频道标识',
-  'channels.editor.section.credentials': '应用凭据',
-  'channels.editor.section.session': '会话管理',
-  'channels.editor.section.access': '访问控制',
-  'channels.editor.section.access.description':
-    '分别设置谁可以私聊，以及哪些群聊可以使用此频道。',
-  'channels.editor.session.isolation': '会话隔离方式',
-  'channels.editor.instanceName': '实例名称',
-  'channels.editor.instanceNamePlaceholder': '例如 release-bot',
-  'channels.editor.workspace': '工作区',
-  'channels.editor.workspace.description':
-    '机器人消息、会话和频道配置都归属此工作区；默认选择主工作区。',
-  'channels.editor.workspace.lockedDescription':
-    '已配置的频道会固定归属当前工作区；如需更换，请新建一个频道实例。',
-  'channels.editor.environmentReference': '支持 $ENV_VAR',
-  'channels.editor.field.sessionScope': '会话作用域',
-  'channels.editor.field.sessionScope.description':
-    '控制哪些来源的消息共享同一个 Agent 会话。',
-  'channels.editor.field.sessionScope.option.user': '按用户和对话',
-  'channels.editor.field.sessionScope.option.thread': '按话题',
-  'channels.editor.field.sessionScope.option.chat_thread': '按对话和话题',
-  'channels.editor.field.sessionScope.option.single': '整个频道共享',
-  'channels.editor.field.dingtalk.clientId': 'Client ID（原 AppKey）',
-  'channels.editor.field.dingtalk.clientSecret':
-    'Client Secret（原 AppSecret）',
-  'channels.editor.field.wecom.botId': 'Bot ID',
-  'channels.editor.field.wecom.secret': 'Bot Secret',
-  'channels.editor.field.wecom.wsUrl': 'WebSocket URL',
-  'channels.editor.field.feishu.clientId': 'App ID',
-  'channels.editor.field.feishu.clientSecret': 'App Secret',
-  'channels.editor.field.github.token': '个人访问令牌',
-  'channels.editor.field.github.token.description':
-    '可选。填写具有 "notifications" 权限的经典 PAT；优先于本地 gh 认证',
-  'channels.editor.field.github.useLocalGh': '使用本地 GitHub CLI 认证',
-  'channels.editor.field.github.useLocalGh.description':
-    '未配置令牌时，显式复用 daemon 主机上账户级的 gh 登录',
-  'channels.editor.field.github.baseUrl': 'API 基础 URL',
-  'channels.editor.field.github.baseUrl.description':
-    'GitHub Enterprise API 根地址（如 https://ghe.example.com/api/v3），github.com 留空',
-  'channels.editor.field.github.groupPolicy': '群组策略',
-  'channels.editor.field.github.groupPolicy.description':
-    '必须设为 "Open"、"Allowlist" 或 "Pairing" 才能接收通知',
-  'channels.editor.field.github.senderPolicy': '发送者策略',
-  'channels.editor.field.github.senderPolicy.description':
-    '公开仓库建议使用 "Allowlist" 并指定允许的用户',
-  'channels.editor.field.github.allowedUsers': '允许的用户（逗号分隔）',
-  'channels.editor.field.github.allowedUsers.description':
-    'GitHub 用户名，用于 Allowlist 和 Pairing 策略',
-  'channels.editor.field.github.reasonFilter': '通知原因过滤',
-  'channels.editor.field.github.reasonFilter.description':
-    '可选。逗号分隔的通知原因。有效值：mention、review_requested、assign、author、comment、ci_activity、manual、state_change、subscribed、team_mention、security_alert、approval_requested、invitation、member_feature_requested、security_advisory_credit。留空则处理全部。',
-  'channels.editor.field.gitlab.token': '个人访问令牌',
-  'channels.editor.field.gitlab.token.description':
-    '需要 "read_api" + "api" 权限的 PAT',
-  'channels.editor.field.gitlab.baseUrl': '实例 URL',
-  'channels.editor.field.gitlab.baseUrl.description':
-    '自托管实例地址（如 https://gitlab.example.com），gitlab.com 留空',
-  'channels.editor.field.gitlab.groupPolicy': '群组策略',
-  'channels.editor.field.gitlab.groupPolicy.description':
-    '必须设为 "Open"、"Allowlist" 或 "Pairing" 才能处理 Todo',
-  'channels.editor.field.gitlab.senderPolicy': '发送者策略',
-  'channels.editor.field.gitlab.senderPolicy.description':
-    '公开项目建议使用 "Allowlist" 并指定允许的用户',
-  'channels.editor.field.gitlab.allowedUsers': '允许的用户（逗号分隔）',
-  'channels.editor.field.gitlab.allowedUsers.description':
-    'GitLab 用户名，用于 Allowlist 和 Pairing 策略',
-  'channels.editor.field.gitlab.action_prompt_template': '动作模板',
-  'channels.editor.field.gitlab.action_prompt_template.description':
-    '仅配置了模板的动作会被处理，其余跳过。模板变量：%project%、%project_url%、%author%、%target_type%、%iid%、%title%、%description%、%todo_id%。用 %% 表示字面 %。示例（mentioned）：Project: %project% | Author: %author% | Title: %title%',
-  'channels.editor.field.gitlab.action_prompt_template.option.mentioned':
-    '被提及 — 评论或描述中 @bot',
-  'channels.editor.field.gitlab.action_prompt_template.option.directly_addressed':
-    '直接对话 — 评论以 @bot 开头',
-  'channels.editor.field.gitlab.action_prompt_template.option.assigned':
-    '被指派 — bot 被指派到 issue 或 MR',
-  'channels.editor.field.gitlab.action_prompt_template.option.review_requested':
-    '请求审查 — bot 被请求为 MR 审查者',
-  'channels.editor.field.gitlab.action_prompt_template.option.approval_required':
-    '需要批准 — MR 需要 bot 批准',
-  'channels.editor.field.gitlab.action_prompt_template.option.marked':
-    '被标记 — 有人星标 bot 的评论/issue/MR',
-  'channels.editor.field.gitlab.action_prompt_template.option.build_failed':
-    '构建失败 — CI/CD 流水线在 bot 分支/MR 上失败',
-  'channels.editor.field.gitlab.action_prompt_template.option.unmergeable':
-    '不可合并 — MR 变为不可合并（冲突）',
-  'channels.editor.field.gitlab.action_prompt_template.option.merge_train_removed':
-    '合并队列移除 — MR 从合并队列中移除',
-  'channels.editor.secret.environment': '已保存在环境变量中',
-  'channels.editor.secret.stored': '已安全保存',
-  'channels.editor.secret.preserve': '保留',
-  'channels.editor.secret.replace': '替换',
-  'channels.editor.secret.clear': '清除',
-  'channels.editor.secret.placeholder': (v) => `请输入${v?.label ?? '密钥'}`,
-  'channels.editor.secret.clearHint': '保存后将移除此凭据。',
-  'channels.editor.field.shared.senderPolicy': '私聊策略',
-  'channels.editor.field.shared.senderPolicy.description':
-    '选择哪些用户可以通过私聊使用此频道。',
-  'channels.editor.field.shared.senderPolicy.option.pairing': '配对',
-  'channels.editor.field.shared.senderPolicy.option.allowlist': '白名单',
-  'channels.editor.field.shared.senderPolicy.option.open': '开放',
-  'channels.editor.field.shared.allowedUsers': '允许的用户 ID',
-  'channels.editor.field.shared.allowedUsers.description':
-    '用英文逗号分隔稳定用户 ID；这些用户无需配对即可访问频道。',
-  'channels.editor.field.shared.groupPolicy': '群聊策略',
-  'channels.editor.field.shared.groupPolicy.description':
-    '选择哪些群聊可以使用此频道。',
-  'channels.editor.field.shared.groupPolicy.option.disabled': '禁用',
-  'channels.editor.field.shared.groupPolicy.option.pairing': '配对',
-  'channels.editor.field.shared.groupPolicy.option.allowlist': '白名单',
-  'channels.editor.field.shared.groupPolicy.option.open': '开放',
-  'channels.editor.field.shared.allowedGroupIds': '允许的群聊 ID',
-  'channels.editor.field.shared.allowedGroupIds.description':
-    '用英文逗号分隔允许使用此频道的稳定群聊或代码仓库 ID。',
-  'channels.editor.field.shared.allowedGroupIds.placeholder':
-    'group-a, group-b',
-  'channels.editor.field.shared.sessionScope': '会话隔离方式',
-  'channels.editor.field.shared.sessionScope.description':
-    '选择不同对话如何共享持久化的智能体上下文。',
-  'channels.editor.field.shared.sessionScope.option.user': '按用户隔离',
-  'channels.editor.field.shared.sessionScope.option.thread':
-    '按话题隔离（旧版）',
-  'channels.editor.field.shared.sessionScope.option.chat_thread':
-    '按群/话题隔离',
-  'channels.editor.field.shared.sessionScope.option.single': '全部共享',
-  'channels.editor.field.shared.sessionScope.detail.user':
-    '同一用户的消息进入同一个对话，不同用户互不影响。',
-  'channels.editor.field.shared.sessionScope.detail.thread':
-    '保留已有频道会话使用的旧版话题路由。',
-  'channels.editor.field.shared.sessionScope.detail.chat_thread':
-    '同一群聊或话题进入同一个对话，适合群内协作。',
-  'channels.editor.field.shared.sessionScope.detail.single':
-    '所有消息共用一个对话，适合单一机器人值守场景。',
-  'channels.editor.policy.pairing.title': '配对模式',
-  'channels.editor.policy.pairing.description':
-    '用户会收到配对码，经您批准后才能开始对话。',
-  'channels.editor.pairing.title': '待处理的配对请求',
-  'channels.editor.pairing.description':
-    '批准前，请核对收到的配对码是否一致。批准会立即生效，保存或取消都不会撤销已批准的访问。',
-  'channels.editor.pairing.subject.group': (v) =>
-    `群聊：${v?.name ?? '未知群聊'}`,
-  'channels.editor.pairing.requestedBy': (v) =>
-    `由 ${v?.sender ?? '未知用户'} 发起`,
-  'channels.editor.pairing.refresh': '刷新配对请求',
-  'channels.editor.pairing.approve': '批准',
-  'channels.editor.pairing.approveFor': (v) =>
-    `批准${v?.sender ?? '该请求'}，配对码 ${v?.code ?? ''}`,
-  'channels.editor.pairing.approved': (v) =>
-    `${v?.sender ?? '该用户'}现在可以使用此频道。`,
-  'channels.editor.pairing.error': '未能更新配对请求',
-  'channels.editor.pairing.unavailable': '暂时无法获取配对请求，请重试。',
-  'channels.editor.pairing.retry': '重试',
-  'channels.editor.pairing.empty.title': '暂无待处理请求',
-  'channels.editor.pairing.empty.description':
-    '用户向机器人发送消息后，新的配对请求会显示在这里。',
-  'channels.editor.pairing.saveFirst.title': '请先保存配对模式',
-  'channels.editor.pairing.saveFirst.description':
-    '频道以配对模式保存后，待处理请求会显示在这里。',
-  'channels.editor.pairing.approvals.title': '已配对对象',
-  'channels.editor.pairing.approvals.description':
-    '通过配对获得此频道访问权限的用户和群聊 ID。',
-  'channels.editor.pairing.approvals.refresh': '刷新已配对对象',
-  'channels.editor.pairing.approvals.revoke': '撤销',
-  'channels.editor.pairing.approvals.revokeFor': (v) =>
-    `撤销 ${v?.senderId ?? '该用户'} 的配对授权`,
-  'channels.editor.pairing.approvals.revoked': (v) =>
-    `已撤销 ${v?.senderId ?? '该用户'} 的配对授权。`,
-  'channels.editor.pairing.approvals.error': '未能更新已配对对象',
-  'channels.editor.pairing.approvals.unavailable':
-    '暂时无法获取已配对对象，请重试。',
-  'channels.editor.pairing.approvals.empty.title': '暂无已配对对象',
-  'channels.editor.pairing.approvals.empty.description':
-    '批准配对请求后，用户或群聊 ID 会显示在这里。',
-  'channels.editor.pairing.approvals.confirm.title': (v) =>
-    `撤销 ${v?.senderId || '该用户'} 的配对授权？`,
-  'channels.editor.pairing.approvals.confirm.description':
-    '只会移除通过配对获得的授权，不会更改频道配置中的白名单访问权限。',
-  'channels.editor.pairing.approvals.confirm.action': '撤销授权',
-  'channels.editor.pairing.allowlist.title': '配置白名单',
-  'channels.editor.pairing.allowlist.description':
-    '撤销配对授权后，配置白名单中的用户仍然可以访问此频道。',
-  'channels.editor.policy.open.title': '开放模式',
-  'channels.editor.policy.open.description':
-    '所有能够访问机器人的用户均可直接开始对话。',
-  'channels.editor.validation.required': (v) =>
-    `${v?.label ?? '此字段'}为必填项。`,
-  'channels.editor.validation.credential':
-    '请输入令牌，或开启本地 GitHub CLI 认证。',
-  'channels.editor.validation.duplicate': '已存在同名频道。',
-  'channels.editor.validation.invalidName': '请使用其他实例名称。',
-  'channels.editor.validation.invalidGroupId':
-    '群聊 ID 不能是 __proto__、constructor 或 prototype。',
-  'channels.editor.validation.invalidOption': '请移除不在允许列表中的值。',
-  'channels.editor.validation.number': '请输入有效数字。',
-  'channels.editor.validation.outOfRange': (v) =>
-    `请输入大于 ${v?.min ?? 0} 的数字。`,
-  'channels.editor.validation.policy': '请选择准入策略。',
-  'channels.editor.saveError': '未能保存更改',
-  'channels.editor.reloadLatest': '加载最新配置',
-  'channels.editor.cancel': '取消',
-  'channels.editor.save': '保存',
-  'settings.loading': '正在加载设置...',
-  'settings.empty': '暂无可用设置。',
-  'settings.footer': '↑↓ 导航  Enter 切换  Tab 切换作用域  r 刷新  ESC 关闭',
-  'settings.footer.edit': 'Enter 保存  ESC 取消',
-  'settings.footer.theme': '↑↓ 导航  Enter 选择  ESC 返回',
-  'settings.scope.user': '用户',
-  'settings.scope.workspace': '工作区',
-  'settings.value.on': '开',
-  'settings.value.off': '关',
-  'settings.action.edit': '编辑',
-  'settings.action.select': '选择',
-  'settings.action.save': '保存',
-  'settings.modifiedIn': (v) => `（已在${v?.scope ?? ''}中修改）`,
-  'settings.alsoModifiedIn': (v) => `（同时在${v?.scope ?? ''}中修改）`,
-  'settings.invalidNumber': '无效数字',
-  'settings.requiresRestart': '此更改需要重启后才能生效。',
-  'settings.localControl.title': '本地控制',
-  'settings.localControl.description':
-    '通过同一受信任网络中的手机继续当前 Qwen Code 会话。',
-  'settings.localControl.on': '已开启',
-  'settings.localControl.off': '关闭',
-  'settings.localControl.network': '本地网络',
-  'settings.localControl.selectNetwork': '选择网络',
-  'settings.localControl.qr': '本地控制二维码',
-  'settings.localControl.enable': '开启本地控制',
-  'settings.localControl.disable': '断开手机访问',
-  'settings.localControl.encrypted': '已加密',
-  'settings.localControl.unencrypted':
-    '未加密，仅限受信任网络；网络变化后请重新启用',
-  'settings.localControl.awake': '这台 Mac 将保持唤醒',
-  'settings.localControl.maySleep': '这台 Mac 可能进入睡眠',
-  'settings.localControl.urlRedacted':
-    '由于该守护进程未配置 bearer token，配对 URL 不在此显示。它已打印到运行守护进程的终端，请到该终端获取配对 URL 完成配对。',
-  'settings.models.title': '模型',
-  'settings.models.add': '+ 增加模型',
-  'settings.models.setCurrent': '设为当前',
-  'settings.models.current': '当前',
-  'settings.models.runtime': '运行时',
-  'settings.models.delete': '删除',
-  'settings.models.confirmDelete': '确认删除',
-  'settings.models.cancel': '取消',
-  'settings.models.empty': '暂无配置的模型。',
-  'settings.models.loading': '正在加载模型…',
-  'settings.models.deleteFailed': '删除模型失败',
-  'settings.models.fallbacks.title': '模型回退',
-  'settings.models.fallbacks.hint': (v) =>
-    `最多选择 ${v?.max ?? 3} 个；主模型容量不足时按顺序回退。`,
-  'settings.models.fallbacks.confirm': '确认',
-  'settings.models.fallbacks.empty': '暂无可选模型。',
-  'settings.models.fallbacks.saveFailed': '保存回退模型失败',
-  'settings.models.fallbacks.limitReached': (v) =>
-    `最多可选 ${v?.max ?? 3} 个回退模型；请先取消一个再选择其他。`,
-  'settings.corrupted': (v) =>
-    `设置文件已损坏${v?.recovered === 'true' ? '（已从备份恢复）' : ''}`,
-  'settings.label.ui.chatWidth': '屏宽',
-  'settings.description.ui.chatWidth':
-    '纯前端的聊天内容宽度设置，保存在当前浏览器中。',
-  'settings.option.ui.chatWidth.1000': '常规',
-  'settings.option.ui.chatWidth.wide': '超宽',
-  'settings.category.General': '通用',
-  'settings.category.UI': '界面',
-  'settings.category.Privacy': '隐私',
-  'settings.category.Model': '模型',
-  'settings.category.Context': '上下文',
-  'settings.category.Tools': '工具',
-  'settings.category.Daemon': '守护进程',
-  'settings.category.Experimental': '实验性',
-  'settings.category.Advanced': '高级',
-  'settings.label.general.enableAutoUpdate': '启用自动更新',
-  'settings.description.general.enableAutoUpdate': '启动时自动检查并安装更新。',
-  'settings.label.general.showSessionRecap': '显示会话回顾',
-  'settings.description.general.showSessionRecap':
-    '离开终端一段时间后返回时，自动显示一行“上次停在这里”的回顾。默认关闭。也可以随时使用 /recap 手动触发。',
-  'settings.label.general.sessionRecapAwayThresholdMinutes':
-    '会话回顾离开阈值（分钟）',
-  'settings.description.general.sessionRecapAwayThresholdMinutes':
-    '终端失焦多少分钟后，下一次重新聚焦时触发自动回顾。默认与 Claude Code 一致为 5 分钟；如果只是短暂切换窗口，可以调高。',
-  'settings.label.general.cleanupPeriodDays': '清理周期（天）',
-  'settings.description.general.cleanupPeriodDays':
-    '~/.qwen/file-history/ 中用于 /rewind 的会话备份保留天数。后台清理最多每天运行一次。设为 0 表示最小保留（约 1 小时），仍会保护最近一小时触碰过的会话和当前活动会话。',
-  'settings.label.general.gitCoAuthor.commit': '归因：commit',
-  'settings.description.general.gitCoAuthor.commit':
-    '通过 Qwen Code 创建 commit 时，添加 Co-authored-by trailer，并写入逐文件 AI 归因 git note。关闭后两者都会跳过。',
-  'settings.label.general.gitCoAuthor.pr': '归因：PR',
-  'settings.description.general.gitCoAuthor.pr':
-    '运行 gh pr create 时，在 PR 描述中追加 Qwen Code 归因行。',
-  'settings.label.general.language': '语言：界面',
-  'settings.description.general.language':
-    '用户界面的语言。使用 auto 可根据系统设置自动检测；也可以在 ~/.qwen/locales/ 中放置 JS 语言文件来使用自定义语言代码。',
-  'settings.label.general.dynamicCommandTranslation': '语言：动态命令翻译',
-  'settings.description.general.dynamicCommandTranslation':
-    '为动态 slash command 描述启用 AI 翻译。关闭后动态命令使用原始描述，也不会触发翻译模型调用。',
-  'settings.label.general.preventSystemSleep': '运行时防止系统睡眠',
-  'settings.description.general.preventSystemSleep':
-    '当 Qwen Code 正在流式生成模型回复或执行工具时防止系统睡眠。空闲输入状态和权限确认状态不会阻止睡眠。',
-  'settings.label.ui.theme': '主题',
-  'settings.description.ui.theme': '界面的颜色主题。',
-  'settings.label.ui.hideTips': '隐藏提示',
-  'settings.description.ui.hideTips': '隐藏界面中的帮助提示。',
-  'settings.label.ui.enableWelcomeBack': '显示欢迎回来对话框',
-  'settings.description.ui.enableWelcomeBack':
-    '回到有历史会话的项目时显示欢迎回来对话框。选择“开始新的聊天会话”后，在项目摘要变化前不会再次显示。',
-  'settings.label.ui.enableUserFeedback': '启用用户反馈',
-  'settings.description.ui.enableUserFeedback':
-    '对话结束后显示可选反馈对话框，帮助改进 Qwen 表现。',
-  'settings.label.ui.enableFollowupSuggestions': '启用后续建议',
-  'settings.description.ui.enableFollowupSuggestions':
-    '任务完成后显示上下文相关的后续建议。按 Tab 或右方向键接受，按 Enter 接受并提交。',
-  'settings.label.ui.shellOutputMaxLines': 'Shell 输出最大行数',
-  'settings.description.ui.shellOutputMaxLines':
-    '内联显示的 shell 输出最大行数。设为 0 可取消限制并显示完整输出；隐藏行数仍会通过 +N lines 指示器展示。',
-  'settings.label.privacy.usageStatisticsEnabled': '启用使用统计',
-  'settings.description.privacy.usageStatisticsEnabled': '启用使用统计收集。',
-  'settings.label.fastModel': '快速模型',
-  'settings.description.fastModel':
-    '用于生成提示建议和推测执行的模型。留空则使用主模型。较小/更快的模型（例如 qwen3-coder-flash）可以降低延迟和成本。',
-  'settings.label.visionModel': '视觉模型',
-  'settings.description.visionModel':
-    '用于视觉桥接的图像能力模型。留空则自动选择。',
-  'settings.label.context.fileFiltering.respectGitIgnore': '遵守 .gitignore',
-  'settings.description.context.fileFiltering.respectGitIgnore':
-    '搜索时遵守 .gitignore 文件。',
-  'settings.label.context.fileFiltering.respectQwenIgnore': '遵守 .qwenignore',
-  'settings.description.context.fileFiltering.respectQwenIgnore':
-    '搜索时遵守 .qwenignore 文件。',
-  'settings.label.context.fileFiltering.enableFuzzySearch': '启用模糊搜索',
-  'settings.description.context.fileFiltering.enableFuzzySearch':
-    '搜索文件时启用模糊搜索。',
-  'settings.label.tools.toolSearch.enabled': '启用 ToolSearch',
-  'settings.description.tools.toolSearch.enabled':
-    '启用后，MCP 工具会通过 ToolSearch 按需加载，以减少提示词大小。对于依赖前缀 KV 缓存的模型（如 DeepSeek），可关闭此项来保持提示词前缀稳定并提高缓存命中率。',
-  'settings.label.tools.shell.enableInteractiveShell': '交互式 Shell（PTY）',
-  'settings.description.tools.shell.enableInteractiveShell':
-    '使用 node-pty 提供交互式 shell 体验。PTY 不可用时回退到 child_process。',
-  'settings.label.policy.permissionStrategy': '权限协调策略',
-  'settings.description.policy.permissionStrategy':
-    '多个客户端连接时权限请求的决策方式。first-responder 表示任意客户端先响应者生效；designated 表示仅提示发起方决策；consensus 表示需要 N-of-M 投票同意；local-only 表示只有 loopback 客户端可决策。需要重启 daemon 后生效。',
-  'settings.option.policy.permissionStrategy.first-responder': '先响应者',
-  'settings.option.policy.permissionStrategy.designated': '指定发起方',
-  'settings.option.policy.permissionStrategy.consensus': '共识法定人数',
-  'settings.option.policy.permissionStrategy.local-only': '仅本机',
-  'settings.label.experimental.enableCronTools': '启用 Cron/Loop 工具',
-  'settings.description.experimental.enableCronTools':
-    '启用会话内 cron/loop 工具（实验性）。启用后，模型可以用 cron_create、cron_list 和 cron_delete 创建周期性提示。也可通过 QWEN_CODE_ENABLE_CRON=1 环境变量启用。',
-  'settings.label.experimental.sessionWorkflow': 'Session Workflow 计划并审阅',
-  'settings.description.experimental.sessionWorkflow':
-    '显示 Session Workflow DAG，并将 Plan 模式展示为计划并审阅。',
-  'settings.label.experimental.emitToolUseSummaries': '工具使用摘要',
-  'settings.description.experimental.emitToolUseSummaries':
-    '每个工具批次完成后生成一个简短的 LLM 标签。已完成工具组的标签会替代通用的 Tool × N 标题；强制展开的工具组下方显示弱化的 ● <label> 行。需要配置快速模型。',
-  'settings.label.agents.arena.preserveArtifacts': '保留 Arena 产物',
-  'settings.description.agents.arena.preserveArtifacts':
-    '启用后，Arena worktree 和会话状态文件会在会话结束或主智能体退出后保留。',
-  'welcome.modeHint': 'Shift+Tab 或 /approval-mode',
-  'welcome.prompt': '你想构建什么？',
-  'welcome.titlePrefix': '欢迎使用',
-  'welcome.tipLabel': '提示：',
-};
+/**
+ * Every local-files message key, derived from the EN catalog so the
+ * locale-parity test covers new keys automatically instead of drifting
+ * behind a hardcoded subset.
+ */
+export const LOCAL_FILES_MESSAGE_KEYS = Object.keys(EN).filter((key) =>
+  key.startsWith('localFiles.'),
+);
 
-const MESSAGES: Record<WebShellLanguage, Messages> = {
-  en: EN,
-  'zh-CN': ZH,
-};
+export const RESTART_RECOVERY_MESSAGE_KEYS = Object.keys(EN).filter((key) =>
+  key.startsWith('restartRecovery.'),
+);
+
+export const CHAT_MESSAGE_KEYS = Object.keys(EN).filter((key) =>
+  key.startsWith('chat.'),
+);
+
+const catalogs = new Map(eagerCatalogs);
+catalogs.set('en', EN);
+const pendingCatalogs = new Map<WebShellLanguage, Promise<void>>();
+const catalogListeners = new Set<() => void>();
+
+function subscribeToCatalogs(listener: () => void) {
+  catalogListeners.add(listener);
+  return () => {
+    catalogListeners.delete(listener);
+  };
+}
+
+export function loadLanguage(
+  language: WebShellLanguage,
+): Promise<void> | undefined {
+  if (catalogs.has(language)) return;
+  const pending = pendingCatalogs.get(language);
+  if (pending) return pending;
+  const load = lazyCatalogs.get(language);
+  if (!load) return;
+  const request = load()
+    .then(
+      (messages) => {
+        catalogs.set(language, messages);
+        for (const listener of catalogListeners) listener();
+      },
+      (error: unknown) => {
+        console.warn(`[web-shell] Could not load locale ${language}`, error);
+      },
+    )
+    .finally(() => pendingCatalogs.delete(language));
+  pendingCatalogs.set(language, request);
+  return request;
+}
 
 const LANGUAGE_LABELS: Record<WebShellLanguage, string> = {
   en: 'English [en]',
   'zh-CN': '中文 [zh-CN]',
+  'zh-TW': '繁體中文 [zh-TW]',
+  ru: 'Русский [ru]',
+  ar: 'العربية [ar]',
 };
 
 const Context = createContext<{
   language: WebShellLanguage;
+  isRtl: boolean;
   t: (key: string, vars?: Record<string, string | number>) => string;
 }>({
   language: 'en',
+  isRtl: false,
   t: (key) => key,
 });
+
+function isTraditionalChineseTag(normalized: string): boolean {
+  return (
+    normalized === 'zh-tw' ||
+    normalized.startsWith('zh-tw-') ||
+    normalized === 'zh-hant' ||
+    normalized.startsWith('zh-hant-') ||
+    normalized === 'zh-hk' ||
+    normalized.startsWith('zh-hk-') ||
+    normalized === 'zh-mo' ||
+    normalized.startsWith('zh-mo-')
+  );
+}
+
+function isSimplifiedChineseTag(normalized: string): boolean {
+  return (
+    normalized === 'zh' ||
+    normalized === 'zh-cn' ||
+    normalized.startsWith('zh-cn-') ||
+    normalized === 'zh-hans' ||
+    normalized.startsWith('zh-hans-') ||
+    normalized === 'zh-sg' ||
+    normalized.startsWith('zh-sg-')
+  );
+}
+
+function isArabicTag(normalized: string): boolean {
+  return (
+    isRtlLanguage(normalized) ||
+    normalized === 'arabic' ||
+    normalized === 'العربية' ||
+    normalized === 'عربي'
+  );
+}
 
 export function normalizeLanguage(
   value: string | undefined | null,
 ): WebShellLanguage {
-  const normalized = value?.trim().toLowerCase();
+  const normalized = value?.trim().toLowerCase().replace(/_/g, '-');
   if (!normalized) return 'en';
-  if (normalized === 'zh' || normalized === 'zh-cn' || normalized === 'zh_cn') {
-    return 'zh-CN';
+  // zh-TW is a full catalog. Do not fold it into zh-CN or English.
+  if (isTraditionalChineseTag(normalized)) return 'zh-TW';
+  if (isSimplifiedChineseTag(normalized)) return 'zh-CN';
+  // Prefix match: ru, region-qualified ru (ru-RU, ru-UA, ru-KZ, …) and the
+  // underscore form all resolve to ru — region-qualified Russian speakers
+  // must not fall through to en.
+  if (normalized.startsWith('ru') || normalized === 'русский') {
+    return 'ru';
+  }
+  if (isArabicTag(normalized)) {
+    return 'ar';
   }
   return 'en';
 }
@@ -6134,12 +6302,26 @@ export function languageSettingToWebShellLanguage(
     );
   }
   if (
-    normalized === 'zh' ||
-    normalized === 'zh-cn' ||
+    isTraditionalChineseTag(normalized) ||
+    normalized === '繁體中文' ||
+    normalized === '繁体中文'
+  ) {
+    return 'zh-TW';
+  }
+  if (
+    isSimplifiedChineseTag(normalized) ||
     normalized === 'chinese' ||
     normalized === '中文'
   ) {
     return 'zh-CN';
+  }
+  // Same prefix match as normalizeLanguage: region-qualified settings
+  // (ru-UA, …) map to ru instead of an unknown setting.
+  if (normalized.startsWith('ru') || normalized === 'русский') {
+    return 'ru';
+  }
+  if (isArabicTag(normalized)) {
+    return 'ar';
   }
   if (
     normalized === 'en' ||
@@ -6155,26 +6337,52 @@ export function languageLabel(language: WebShellLanguage): string {
   return LANGUAGE_LABELS[language];
 }
 
-export function getTranslator(language: WebShellLanguage) {
-  const messages = MESSAGES[language];
+function createTranslator(messages: Messages) {
   return (key: string, vars?: Record<string, string | number>) => {
     const message = messages[key] ?? EN[key] ?? key;
     return typeof message === 'function' ? message(vars) : message;
   };
 }
 
+function getCatalog(language: WebShellLanguage) {
+  return catalogs.get(language) ?? EN;
+}
+
+export function getTranslator(language: WebShellLanguage) {
+  return createTranslator(getCatalog(language));
+}
+
+export function useTranslator(language: WebShellLanguage) {
+  const getSnapshot = () => getCatalog(language);
+  const messages = useSyncExternalStore(
+    subscribeToCatalogs,
+    getSnapshot,
+    getSnapshot,
+  );
+  useEffect(() => {
+    void loadLanguage(language);
+  }, [language]);
+  return useMemo(() => createTranslator(messages), [messages]);
+}
+
 export function I18nProvider({
   language,
   children,
 }: PropsWithChildren<{ language: WebShellLanguage }>) {
-  const value = useMemo(() => {
-    return {
-      language,
-      t: getTranslator(language),
-    };
-  }, [language]);
+  const dir = languageDirection(language);
+  const t = useTranslator(language);
+  const value = useMemo(
+    () => ({ language, isRtl: dir === 'rtl', t }),
+    [dir, language, t],
+  );
 
-  return <Context.Provider value={value}>{children}</Context.Provider>;
+  return (
+    <Context.Provider value={value}>
+      <Direction.DirectionProvider dir={dir}>
+        {children}
+      </Direction.DirectionProvider>
+    </Context.Provider>
+  );
 }
 
 export function useI18n() {

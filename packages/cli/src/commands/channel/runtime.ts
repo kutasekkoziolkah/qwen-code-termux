@@ -1,21 +1,22 @@
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { hashDaemonWorkspace, Storage } from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { hashDaemonWorkspace } from '@qwen-code/qwen-code-core/telemetry/daemon-tracing.js';
 import type {
   SessionRouter,
   ChannelAgentBridge,
   ChannelBase,
   ChannelBaseOptions,
   ChannelPlugin,
+  BackgroundResponseContext,
   PermissionRequestEvent,
   PermissionResolvedEvent,
   ToolCallEvent,
 } from '@qwen-code/channel-base';
-import { sanitizeLogText } from '@qwen-code/channel-base';
+import { sanitizeLogText } from '@qwen-code/channel-base/sanitize';
 import { loadSettings, type LoadedSettings } from '../../config/settings.js';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
-import { getExtensionManager } from '../extensions/utils.js';
 import { getPlugin, registerPlugin } from './channel-registry.js';
 import { parseChannelConfig } from './config-utils.js';
 
@@ -26,7 +27,16 @@ export type ParsedChannelConfig = Awaited<
 export interface ParsedChannel {
   name: string;
   config: ParsedChannelConfig;
+  /**
+   * The pre-parse channel entry. parseChannelConfig injects policy defaults
+   * (privatePolicy/senderPolicy/groupPolicy) into `config`, so a provider that
+   * must tell an operator's explicit choice from an injected default reads the
+   * raw entry here.
+   */
+  rawConfig?: Record<string, unknown>;
 }
+
+export { resolveChannelLocale } from '../../utils/channel-locale.js';
 
 export function sessionsPath(): string {
   return path.join(Storage.getGlobalQwenDir(), 'channels', 'sessions.json');
@@ -99,6 +109,10 @@ export function resolveExtensionChannelEntrySpecifier(
  * Extensions declare channels in their qwen-extension.json manifest.
  */
 export async function loadChannelsFromExtensions(): Promise<number> {
+  // A failed module load is a broken build, not a missing extension. Kept out
+  // of the catch below so it propagates to the caller and fails startup loudly
+  // instead of reporting a successful start with zero extension channels.
+  const { getExtensionManager } = await import('../extensions/utils.js');
   let loaded = 0;
   try {
     const extensionManager = await getExtensionManager();
@@ -213,29 +227,32 @@ export function registerBackgroundResponseRelay(
   router: SessionRouter,
   channels: Map<string, ChannelBase>,
 ): void {
-  bridge.on('backgroundResponse', (sessionId: string, text: string) => {
-    const target = router.getTarget(sessionId);
-    if (!target) {
-      writeStderrLine(
-        `[Channel] No route for background response from session ${sanitizeLogText(sessionId, 128)}`,
-      );
-      return;
-    }
-    const channel = channels.get(target.channelName);
-    if (!channel) {
-      writeStderrLine(
-        `[Channel] No channel "${sanitizeLogText(target.channelName, 64)}" for background response from session ${sanitizeLogText(sessionId, 128)}`,
-      );
-      return;
-    }
-    void channel
-      .dispatchBackgroundResponse(sessionId, text)
-      .catch((err: unknown) => {
+  bridge.on(
+    'backgroundResponse',
+    (sessionId: string, text: string, context?: BackgroundResponseContext) => {
+      const target = router.getTarget(sessionId);
+      if (!target) {
         writeStderrLine(
-          `[Channel] Background response relay failed for session ${sanitizeLogText(sessionId, 128)}: ${err instanceof Error ? sanitizeLogText(err.message, 512) : sanitizeLogText(String(err), 512)}`,
+          `[Channel] No route for background response from session ${sanitizeLogText(sessionId, 128)}`,
         );
-      });
-  });
+        return;
+      }
+      const channel = channels.get(target.channelName);
+      if (!channel) {
+        writeStderrLine(
+          `[Channel] No channel "${sanitizeLogText(target.channelName, 64)}" for background response from session ${sanitizeLogText(sessionId, 128)}`,
+        );
+        return;
+      }
+      void channel
+        .dispatchBackgroundResponse(sessionId, text, context)
+        .catch((err: unknown) => {
+          writeStderrLine(
+            `[Channel] Background response relay failed for session ${sanitizeLogText(sessionId, 128)}: ${err instanceof Error ? sanitizeLogText(err.message, 512) : sanitizeLogText(String(err), 512)}`,
+          );
+        });
+    },
+  );
 }
 
 function cancelPermissionRequest(
@@ -334,6 +351,7 @@ export async function parseConfiguredChannels(
           opts.defaultCwd,
           { resolveEnvVars: 'available' },
         ),
+        rawConfig: rawConfig as Record<string, unknown>,
       });
     } catch (err) {
       throw new Error(

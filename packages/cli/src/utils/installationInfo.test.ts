@@ -13,19 +13,15 @@ import {
   PackageManager,
   resolveUpdateCommand,
 } from './installationInfo.js';
+import { setLanguageAsync, t } from '../i18n/index.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as childProcess from 'node:child_process';
-import { isGitRepository } from '@qwen-code/qwen-code-core';
+import { isGitRepository } from '@qwen-code/qwen-code-core/utils/gitUtils.js';
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    isGitRepository: vi.fn(),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/gitUtils.js', () => ({
+  isGitRepository: vi.fn(),
+}));
 
 vi.mock('fs', async (importOriginal) => {
   const actualFs = await importOriginal<typeof fs>();
@@ -211,6 +207,24 @@ describe('getInstallationInfo', () => {
     expect(info.updateCommand).toBeUndefined();
     expect(info.updateMessage).toContain('Standalone install detected');
     expect(info.updateMessage).not.toContain('npm install');
+    expect(info.updateMessage).not.toContain(
+      'Please rerun the standalone installer to update',
+    );
+
+    const disabledInfo = getInstallationInfo(projectRoot, false);
+
+    expect(disabledInfo.updateMessage).toBe(
+      'Standalone install detected. Please rerun the standalone installer to update: ' +
+        'curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
+    );
+
+    // Compose the real detector output with the real formatter: the guidance
+    // must survive as a standalone translatable line, not just as fixtures
+    // transcribed by hand.
+    expect(formatUpdateInstructions(disabledInfo, '1.2.3')).toEqual([
+      'Standalone install detected. Please rerun the standalone installer to update:',
+      ' curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
+    ]);
   });
 
   it('should detect Windows standalone installs and avoid npm auto-update', () => {
@@ -256,6 +270,16 @@ describe('getInstallationInfo', () => {
     expect(info.updateCommand).toBeUndefined();
     expect(info.updateMessage).toContain('Standalone install detected');
     expect(info.updateMessage).not.toContain('npm install');
+
+    const winDisabled = getInstallationInfo(projectRoot, false);
+
+    expect(winDisabled.updateMessage).toContain(
+      'Please rerun the standalone installer to update',
+    );
+    expect(winDisabled.updateMessage).toContain('install-qwen-standalone.ps1');
+    expect(winDisabled.updateMessage).not.toContain(
+      'Attempting to automatically update now',
+    );
   });
 
   it('should detect macOS standalone installs and avoid npm auto-update', () => {
@@ -321,7 +345,7 @@ describe('getInstallationInfo', () => {
 
     expect(info.packageManager).toBe(PackageManager.NPM);
     expect(info.updateCommand).toBe(
-      'npm install -g @mmmbuto/qwen-code-termux@latest',
+      'npm install -g @kutasekkoziolkah/qwen-code-termux@latest',
     );
   });
 
@@ -350,7 +374,7 @@ describe('getInstallationInfo', () => {
 
     expect(info.packageManager).toBe(PackageManager.NPM);
     expect(info.updateCommand).toBe(
-      'npm install -g @mmmbuto/qwen-code-termux@latest',
+      'npm install -g @kutasekkoziolkah/qwen-code-termux@latest',
     );
   });
 
@@ -467,7 +491,7 @@ describe('getInstallationInfo', () => {
     expect(info.packageManager).toBe(PackageManager.PNPM);
     expect(info.isGlobal).toBe(true);
     expect(info.updateCommand).toBe(
-      'pnpm add -g @mmmbuto/qwen-code-termux@latest',
+      'pnpm add -g @kutasekkoziolkah/qwen-code-termux@latest',
     );
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
@@ -489,7 +513,7 @@ describe('getInstallationInfo', () => {
     expect(info.packageManager).toBe(PackageManager.YARN);
     expect(info.isGlobal).toBe(true);
     expect(info.updateCommand).toBe(
-      'yarn global add @mmmbuto/qwen-code-termux@latest',
+      'yarn global add @kutasekkoziolkah/qwen-code-termux@latest',
     );
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
@@ -511,7 +535,7 @@ describe('getInstallationInfo', () => {
     expect(info.packageManager).toBe(PackageManager.BUN);
     expect(info.isGlobal).toBe(true);
     expect(info.updateCommand).toBe(
-      'bun add -g @mmmbuto/qwen-code-termux@latest',
+      'bun add -g @kutasekkoziolkah/qwen-code-termux@latest',
     );
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
@@ -645,7 +669,7 @@ describe('getInstallationInfo', () => {
     expect(info.packageManager).toBe(PackageManager.NPM);
     expect(info.isGlobal).toBe(true);
     expect(info.updateCommand).toBe(
-      'npm install -g @mmmbuto/qwen-code-termux@latest',
+      'npm install -g @kutasekkoziolkah/qwen-code-termux@latest',
     );
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
@@ -700,6 +724,16 @@ describe('resolveUpdateCommand', () => {
 });
 
 describe('formatUpdateInstructions', () => {
+  const standaloneDisabledInfo = {
+    packageManager: PackageManager.STANDALONE,
+    isGlobal: true,
+    isStandalone: true,
+    standaloneDir: '/Users/test/.local/lib/qwen-code',
+    updateMessage:
+      'Standalone install detected. Please rerun the standalone installer to update: ' +
+      'curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
+  };
+
   it('formats package-manager update commands', () => {
     expect(
       formatUpdateInstructions(
@@ -744,6 +778,21 @@ describe('formatUpdateInstructions', () => {
         '1.2.3',
       ),
     ).toEqual(['Running via npx, update not applicable.']);
+  });
+
+  it('splits standalone guidance into a translatable prefix line and the installer command', () => {
+    expect(formatUpdateInstructions(standaloneDisabledInfo, '1.2.3')).toEqual([
+      'Standalone install detected. Please rerun the standalone installer to update:',
+      ' curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
+    ]);
+  });
+
+  it('translates the standalone prefix line in zh', async () => {
+    const lines = formatUpdateInstructions(standaloneDisabledInfo, '1.2.3');
+
+    await setLanguageAsync('zh');
+    expect(t(lines[0]!)).toBe('检测到独立安装。请重新运行独立安装程序以更新：');
+    await setLanguageAsync('en');
   });
 });
 

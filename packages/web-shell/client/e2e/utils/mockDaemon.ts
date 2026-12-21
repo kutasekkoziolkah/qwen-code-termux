@@ -15,14 +15,22 @@ import {
   type DaemonSessionGroup,
   type DaemonSessionGroupCatalog,
   type DaemonSessionCatalogVersion,
+  type DaemonSessionPrInfo,
   type DaemonSessionState,
   type DaemonSessionSummary,
+  type DaemonRestoredStandaloneSession,
+  type DaemonStandaloneSession,
+  type DaemonStandaloneSessionSummary,
   type DaemonWorkspaceExtensionsStatus,
   type DaemonWorkspaceFile,
   type DaemonGitHubPullRequestList,
+  type DaemonGitRemoteInfo,
   type DaemonWorkspaceGitStatus,
   type DaemonWorkspaceMcpResourcesStatus,
   type DaemonWorkspaceMcpStatus,
+  type WorkspaceExtensionProjection,
+  type DaemonWorkspaceHooksStatus,
+  type DaemonWorkspaceMemoryStatus,
   type DaemonWorkspaceMcpToolsStatus,
   type DaemonWorkspaceProvidersStatus,
   type DaemonWorkspaceSettingsStatus,
@@ -36,7 +44,26 @@ import {
   type PermissionResponse,
   type PromptRequest,
 } from '@qwen-code/sdk/daemon';
+import { installBootRetry } from './bootRetry';
 import { installSseTransport, type SseTransport } from './sseTransport';
+
+/** One transcript page as the mock daemon serves it. */
+export interface MockTranscriptPage {
+  events: DaemonEvent[];
+  hasMore?: boolean;
+  nextCursor?: string;
+}
+
+/** PR binding roles supported by the session metadata route. */
+export type SessionPrRole = 'review' | 'verify' | 'fix';
+
+/** Session PR entry widened with the route's closed-vocabulary `role` field. */
+export type SessionPrWithRole = DaemonSessionPrInfo & {
+  role?: SessionPrRole;
+};
+
+/** Cursors whose one-off failure has already been served, per scenario. */
+const failedTranscriptReads = new WeakMap<object, Set<string>>();
 
 export interface DaemonRequestRecord {
   method: string;
@@ -53,6 +80,12 @@ export interface WebShellDaemonScenario {
   currentModel: string;
   currentMode: string;
   capabilities: DaemonCapabilities;
+  /** Extra fields merged into `GET /session/:id/supported-commands`. */
+  supportedCommands?: Record<string, unknown>;
+  /** Tasks returned by `GET /session/:id/tasks` (workflow snapshots included). */
+  workflowTasks?: unknown[];
+  /** Definitions served by `GET /session/:id/saved-workflows/:name`, keyed by name. */
+  savedWorkflowDetails?: Record<string, Record<string, unknown>>;
   providers: DaemonWorkspaceProvidersStatus;
   skills: DaemonWorkspaceSkillsStatus;
   settings: DaemonWorkspaceSettingsStatus;
@@ -60,21 +93,59 @@ export interface WebShellDaemonScenario {
   extensions: DaemonWorkspaceExtensionsStatus;
   extensionOperations: ExtensionActiveOperations;
   extensionUpdateCheck: ExtensionUpdateCheckResponse;
+  mcp: DaemonWorkspaceMcpStatus;
+  /**
+   * Per-workspace overrides for the sidebar overview facets, keyed by the
+   * workspace cwd the qualified route names. Unlisted workspaces answer the
+   * scenario-level `mcp` / `skills` and empty daemon-side facets, so a spec
+   * can give a secondary workspace counts that differ from the primary's.
+   */
+  workspaceOverviews: Record<string, WorkspaceOverviewOverrides>;
   channelTypes: DaemonChannelTypeCatalog;
   channels: DaemonChannelsSnapshot;
   pairingRequests: Record<string, DaemonChannelPairingRequest[]>;
   pairingApprovals: Record<string, string[]>;
   pairingGroupApprovals: Record<string, string[]>;
   sessions: DaemonSessionSummary[];
+  workspaceOrder: string[];
+  workspaceOrderSaveError?: boolean;
+  standaloneSessions: DaemonStandaloneSessionSummary[];
+  standaloneCreateError?: {
+    status: number;
+    code: string;
+    message: string;
+  };
   sessionGroups: DaemonSessionGroup[];
   sessionCatalogVersion: DaemonSessionCatalogVersion;
   events: DaemonEvent[];
   state: DaemonSessionState;
+  savedReasoningDefault?: string;
   contextDelayMs?: number;
+  providersDelayMs?: number;
   /** Artifact list returned by `GET /session/:id/artifacts`. */
   artifacts: DaemonSessionArtifact[];
+  /**
+   * Pages served by `GET /session/:id/transcript`. Unset answers an empty page,
+   * which is what a session with no persisted records reads as. `older` is
+   * keyed by the `cursor` the previous page handed back, so a spec can walk
+   * backwards. A `{ status }` entry answers that read with a failure instead
+   * of a page; with `then`, only the first read fails and later ones get the
+   * page, which is how a retry is exercised.
+   */
+  transcriptPage?: MockTranscriptPage & {
+    older?: Record<
+      string,
+      MockTranscriptPage | { status: number; then?: MockTranscriptPage }
+    >;
+  };
   /** File contents served by `GET /file?path=...`, keyed by requested path. */
   workspaceFiles: Record<string, string>;
+  /**
+   * Directory names `GET /workspace-path-suggestions` lists for a requested
+   * prefix, keyed by that prefix with or without its trailing separator. An
+   * unlisted prefix answers an empty list.
+   */
+  pathSuggestions?: Record<string, string[]>;
   /**
    * Response for `GET /workspaces/:cwd/git`. Defaults to a null-branch status
    * (non-git workspace), matching the real daemon's graceful degradation.
@@ -87,13 +158,57 @@ export interface WebShellDaemonScenario {
   gitHubPrs?: DaemonGitHubPullRequestList;
   /** Response for `GET /workspaces/:cwd/git/branches`. */
   gitBranches?: unknown;
+  /**
+   * When true, a plain `POST .../git/checkout` (no stash/force in the body)
+   * answers 409 dirty_working_tree; the stash resolution answers 200 with a
+   * kept stash entry, the force resolution answers 200. Exercises the
+   * branch picker's checkout resolution panel.
+   */
+  gitCheckoutDirty?: boolean;
+  /**
+   * Remotes served by `GET /workspaces/:cwd/git/remotes`. The add/remove
+   * routes mutate this array in place so later reads see earlier writes.
+   */
+  gitRemotes?: DaemonGitRemoteInfo[];
   /** Response for `GET /workspaces/:cwd/git/diff`. */
   gitDiff?: unknown;
   /** Response for `GET /workspaces/:cwd/git/log`. */
   gitLog?: unknown;
   /** Response for `POST /session/:id/btw`. */
   btwAnswer?: string;
+  /** Text streamed back by `POST /session/:id/generate`. */
+  generationAnswer?: string;
   goalSnapshot: GoalSnapshotV2;
+  /**
+   * Per-workspace goal listings for `GET /workspaces/:id/goals`, keyed by
+   * workspace id. Each entry projects exactly like the primary `/goals`
+   * branch. The route gates on `capabilities.workspaces` registration (400
+   * `workspace_mismatch`) and trust (403 `untrusted_workspace`), not on map
+   * membership: an advertised workspace absent from the map lists empty.
+   * An entry keyed by the PRIMARY workspace id is ignored — the primary
+   * always derives from `goalSnapshot` on both surfaces.
+   */
+  goalsByWorkspace?: Record<
+    string,
+    {
+      sessionId: string;
+      displayName?: string | null;
+      snapshot: GoalSnapshotV2;
+    }
+  >;
+  /**
+   * Sessions allocated by `POST /session` with a non-primary cwd. The real
+   * daemon creates a fresh session in the requested workspace; the mock
+   * mirrors that so picker-targeted creation and stranded-retry flows can
+   * prove WHERE a goal landed (a fixed primary session id would reduce every
+   * goal into the primary snapshot). Each entry owns its goal snapshot.
+   */
+  allocatedSessions: Array<{
+    sessionId: string;
+    workspaceCwd: string;
+    displayName: string | null;
+    snapshot: GoalSnapshotV2;
+  }>;
   midTurnMessages: Array<{ messageId: string; text: string }>;
   /** Stateful response and replay used by historical branch E2E flows. */
   branch?: {
@@ -117,6 +232,14 @@ export interface MockDaemonController {
   configOptionRequests(): DaemonRequestRecord[];
 }
 
+export interface WorkspaceOverviewOverrides {
+  mcp?: Partial<DaemonWorkspaceMcpStatus>;
+  skills?: Partial<DaemonWorkspaceSkillsStatus>;
+  extensions?: Partial<WorkspaceExtensionProjection>;
+  memory?: Partial<DaemonWorkspaceMemoryStatus>;
+  hooks?: Partial<DaemonWorkspaceHooksStatus>;
+}
+
 type ScenarioOverrides = Partial<
   Omit<
     WebShellDaemonScenario,
@@ -128,6 +251,8 @@ type ScenarioOverrides = Partial<
     | 'extensions'
     | 'extensionOperations'
     | 'extensionUpdateCheck'
+    | 'mcp'
+    | 'workspaceOverviews'
     | 'channelTypes'
     | 'channels'
     | 'pairingRequests'
@@ -147,6 +272,8 @@ type ScenarioOverrides = Partial<
   extensions?: Partial<DaemonWorkspaceExtensionsStatus>;
   extensionOperations?: Partial<ExtensionActiveOperations>;
   extensionUpdateCheck?: Partial<ExtensionUpdateCheckResponse>;
+  mcp?: Partial<DaemonWorkspaceMcpStatus>;
+  workspaceOverviews?: Record<string, WorkspaceOverviewOverrides>;
   channelTypes?: DaemonChannelTypeCatalog;
   channels?: DaemonChannelsSnapshot;
   pairingRequests?: Record<string, DaemonChannelPairingRequest[]>;
@@ -190,6 +317,17 @@ export function applyScenarioCurrentModel(
   };
 }
 
+export const DEFAULT_DAEMON_CAPABILITIES_FEATURES = [
+  'session_events',
+  'permission_vote',
+  'session_permission_vote',
+  'session_scope_override',
+  'session_source_metadata',
+  'session_btw_stream',
+  'workspace_settings',
+  'workspace_voice',
+] as const;
+
 export function createWebShellDaemonScenario(
   overrides: ScenarioOverrides = {},
 ): WebShellDaemonScenario {
@@ -227,19 +365,12 @@ export function createWebShellDaemonScenario(
   const capabilities: DaemonCapabilities = {
     v: 1,
     mode: 'http-bridge',
-    features: [
-      'session_events',
-      'permission_vote',
-      'session_permission_vote',
-      'session_scope_override',
-      'session_source_metadata',
-      'workspace_settings',
-      'workspace_voice',
-    ],
+    features: [...DEFAULT_DAEMON_CAPABILITIES_FEATURES],
     modelServices: ['qwen-test'],
     transports: ['rest-sse'],
     workspaceCwd,
     qwenCodeVersion: '0.0.0-e2e',
+    shell: 'bash',
     ...(overrides.capabilities ?? {}),
   };
 
@@ -328,26 +459,52 @@ export function createWebShellDaemonScenario(
     ...(overrides.extensionUpdateCheck ?? {}),
   };
 
-  const sessions = overrides.sessions ?? [
-    {
-      sessionId,
-      workspaceCwd,
-      createdAt: now,
-      updatedAt: now,
-      displayName,
-      clientCount: 1,
-      hasActivePrompt: false,
-    },
-    {
-      sessionId: 'previous-session',
-      workspaceCwd,
-      createdAt: now,
-      updatedAt: now,
-      displayName: 'Previous Session',
-      clientCount: 0,
-      hasActivePrompt: false,
-    },
-  ];
+  const mcp: DaemonWorkspaceMcpStatus = {
+    v: 1,
+    workspaceCwd,
+    initialized: true,
+    discoveryState: 'completed',
+    servers: [],
+    errors: [],
+    clientCount: 0,
+    budgetMode: 'off',
+    budgets: [],
+    ...(overrides.mcp ?? {}),
+  };
+
+  // Clone the caller-supplied collections that routes mutate in place:
+  // sessions here, standaloneSessions, midTurnMessages and gitRemotes below,
+  // and goalsByWorkspace. gitRemotes counts because materializeRemotes hands
+  // the array itself to the add/remove routes, which splice and push it.
+  // Notification-path cases mutate these after install, and without the clone
+  // that mutation would reach the caller's fixture and leak into every later
+  // case sharing it. installMockDaemon still holds the scenario itself by
+  // reference, so those mutations stay visible to routes. allocatedSessions is
+  // factory-owned, and whole-field reassignments (capabilities, channels,
+  // providers, pairing*, workspaceOrder, goalSnapshot) replace the reference
+  // rather than writing into the caller's value, so neither needs a clone.
+  const sessions = structuredClone(
+    overrides.sessions ?? [
+      {
+        sessionId,
+        workspaceCwd,
+        createdAt: now,
+        updatedAt: now,
+        displayName,
+        clientCount: 1,
+        hasActivePrompt: false,
+      },
+      {
+        sessionId: 'previous-session',
+        workspaceCwd,
+        createdAt: now,
+        updatedAt: now,
+        displayName: 'Previous Session',
+        clientCount: 0,
+        hasActivePrompt: false,
+      },
+    ],
+  );
 
   return {
     workspaceCwd,
@@ -364,12 +521,18 @@ export function createWebShellDaemonScenario(
     extensions,
     extensionOperations,
     extensionUpdateCheck,
+    mcp,
+    workspaceOverviews: overrides.workspaceOverviews ?? {},
     channelTypes: overrides.channelTypes ?? [],
     channels: overrides.channels ?? { revision: '1', instances: {} },
     pairingRequests: overrides.pairingRequests ?? {},
     pairingApprovals: overrides.pairingApprovals ?? {},
     pairingGroupApprovals: overrides.pairingGroupApprovals ?? {},
     sessions,
+    workspaceOrder: overrides.workspaceOrder ?? [],
+    workspaceOrderSaveError: overrides.workspaceOrderSaveError,
+    standaloneSessions: structuredClone(overrides.standaloneSessions ?? []),
+    standaloneCreateError: overrides.standaloneCreateError,
     sessionGroups: overrides.sessionGroups ?? [],
     sessionCatalogVersion: overrides.sessionCatalogVersion ?? {
       generation: 'web-shell-e2e',
@@ -378,23 +541,59 @@ export function createWebShellDaemonScenario(
     events: overrides.events ?? [],
     state,
     contextDelayMs: overrides.contextDelayMs,
+    supportedCommands: overrides.supportedCommands,
+    workflowTasks: overrides.workflowTasks,
+    savedWorkflowDetails: overrides.savedWorkflowDetails,
+    providersDelayMs: overrides.providersDelayMs,
     artifacts: overrides.artifacts ?? [],
+    transcriptPage: overrides.transcriptPage,
     workspaceFiles: overrides.workspaceFiles ?? {},
+    pathSuggestions: overrides.pathSuggestions,
     gitStatus: overrides.gitStatus,
     gitHubPrs: overrides.gitHubPrs,
     gitBranches: overrides.gitBranches,
+    gitCheckoutDirty: overrides.gitCheckoutDirty,
+    gitRemotes: overrides.gitRemotes
+      ? structuredClone(overrides.gitRemotes)
+      : undefined,
     gitDiff: overrides.gitDiff,
     gitLog: overrides.gitLog,
     btwAnswer: overrides.btwAnswer,
+    generationAnswer: overrides.generationAnswer,
     goalSnapshot: overrides.goalSnapshot ?? {
       v: 2,
       goal: null,
       activity: 'idle',
     },
-    midTurnMessages: overrides.midTurnMessages ?? [],
+    goalsByWorkspace: overrides.goalsByWorkspace
+      ? structuredClone(overrides.goalsByWorkspace)
+      : undefined,
+    allocatedSessions: [],
+    midTurnMessages: structuredClone(overrides.midTurnMessages ?? []),
     branch: overrides.branch,
   };
 }
+
+/**
+ * One daemon installed on a page, addressable by the proxy routes the shell
+ * uses to reach a second computer without navigating away from the first.
+ */
+interface DaemonPeer {
+  scenario: WebShellDaemonScenario;
+  requests: DaemonRequestRecord[];
+  routePattern?: RegExp;
+  routeHandler?: (route: Route) => Promise<void>;
+}
+
+/**
+ * Daemons installed on one page, keyed by origin. A real daemon answers
+ * `/remote-workspace-path-suggestions` and `/remote-workspaces` by fetching the
+ * target daemon server-side; the mock has no server side, so the route handler
+ * for the page origin dispatches to the mock installed for the target origin
+ * and records the forwarded request there, exactly as the upstream daemon would
+ * see it. Keyed by page so scenarios never leak between tests.
+ */
+const installedDaemons = new WeakMap<Page, Map<string, DaemonPeer>>();
 
 export async function installMockDaemon(
   page: Page,
@@ -404,9 +603,21 @@ export async function installMockDaemon(
   const baseURL = options.baseURL ?? getPlaywrightBaseURL();
   const baseOrigin = new URL(baseURL).origin;
   const requests: DaemonRequestRecord[] = [];
+  const peers = installedDaemons.get(page) ?? new Map<string, DaemonPeer>();
+  installedDaemons.set(page, peers);
+  const previousPeer = peers.get(baseOrigin);
+  const resolvePeer = (origin: string): DaemonPeer | undefined =>
+    origin ? peers.get(origin) : undefined;
+  // Most app specs install their daemon before navigating, so hooking the
+  // boot retry here covers them without a page-setup line in each spec.
+  await installBootRetry(page);
   const sse = await installSseTransport<DaemonEvent>(page, { baseURL });
 
-  await page.route(`${baseOrigin}/**`, async (route) => {
+  // Match only daemon endpoints via a server-side RegExp so Playwright
+  // continues Vite dev-server module requests in-process without a per-module
+  // RPC round-trip to the test worker.
+  const routePattern = daemonUrlPattern(baseOrigin);
+  const routeHandler = async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
@@ -442,8 +653,15 @@ export async function installMockDaemon(
       scenario,
       body,
       url.searchParams,
+      resolvePeer,
     );
-  });
+  };
+
+  peers.set(baseOrigin, { scenario, requests, routePattern, routeHandler });
+  await page.route(routePattern, routeHandler);
+  if (previousPeer?.routePattern && previousPeer.routeHandler) {
+    await page.unroute(previousPeer.routePattern, previousPeer.routeHandler);
+  }
 
   return {
     scenario,
@@ -474,13 +692,16 @@ export async function installMockDaemon(
 
 export function userTextEvent(
   text: string,
-  options: { id?: number; sessionId?: string } = {},
+  options: { id?: number; sessionId?: string; promptId?: string } = {},
 ): DaemonEvent {
   return sessionUpdateEvent(
     {
       sessionUpdate: 'user_message_chunk',
       content: { type: 'text', text },
       ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      // Mirrors the production replay stamp: the user record's
+      // daemonPromptId lands in the chunk's `_meta.promptId`.
+      ...(options.promptId ? { _meta: { promptId: options.promptId } } : {}),
     },
     options.id,
   );
@@ -577,7 +798,7 @@ export function replayCompleteEvent(
 
 export function permissionRequestEvent(
   requestId: string,
-  options: { id?: number; sessionId?: string } = {},
+  options: { id?: number; sessionId?: string; toolCall?: unknown } = {},
 ): DaemonEvent {
   return {
     ...(options.id !== undefined ? { id: options.id } : {}),
@@ -586,21 +807,21 @@ export function permissionRequestEvent(
     data: {
       requestId,
       sessionId: options.sessionId,
-      toolCall: {
+      toolCall: options.toolCall ?? {
         name: 'Bash',
         input: {
           command: 'printf web-shell-e2e',
         },
       },
       options: [
-        { optionId: 'allow_once', label: 'Allow once' },
-        { optionId: 'reject_once', label: 'Reject' },
+        { optionId: 'allow_once', label: 'Allow', kind: 'allow_once' },
+        { optionId: 'cancel', label: 'Reject', kind: 'reject_once' },
       ],
     },
   };
 }
 
-function sessionUpdateEvent(
+export function sessionUpdateEvent(
   update: Record<string, unknown>,
   id?: number,
 ): DaemonEvent {
@@ -628,86 +849,150 @@ function readRequestBody(raw: string | null): unknown {
 
 // Mirror production query modes: `group=pinned` is the pinned bucket;
 // `group=all` (and missing group) returns the full active list. The UI
-// excludes pinned rows from organized sections via `excludePinned`.
+// renders pinned rows in the Pinned section and keeps them inside their
+// named groups; unassigned pinned rows stay out of Ungrouped.
 function filterScenarioSessions(
   scenario: WebShellDaemonScenario,
   searchParams: URLSearchParams,
+  workspaceCwd: string,
 ): DaemonSessionSummary[] {
   const group = searchParams.get('group');
   const sourceType = searchParams.get('sourceType');
+  const workspaceSessions = scenario.sessions.filter(
+    (session) => session.workspaceCwd === workspaceCwd,
+  );
   const sourceSessions = sourceType
-    ? scenario.sessions.filter(
+    ? workspaceSessions.filter(
         (session) =>
           session.sourceType === sourceType ||
-          (sourceType === 'default' && session.sourceType === undefined),
+          (sourceType === 'default' &&
+            (session.sourceType === undefined ||
+              session.sourceType === 'qwen-live')),
       )
-    : scenario.sessions;
+    : workspaceSessions;
   return group === 'pinned'
     ? sourceSessions.filter((session) => Boolean(session.isPinned))
     : sourceSessions;
 }
 
-function isDaemonPath(path: string): boolean {
-  return (
-    path === '/health' ||
-    path === '/capabilities' ||
-    path === '/workspace/settings' ||
-    path === '/workspace/providers' ||
-    path === '/workspace/skills' ||
-    path === '/workspace/tools' ||
-    path === '/workspace/extensions' ||
-    path === '/workspace/extensions/operations' ||
-    path === '/workspace/extensions/check-updates' ||
-    path === '/workspace/mcp' ||
-    path === '/workspace/voice' ||
-    /^\/workspaces\/[^/]+\/(voice|providers|settings)\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/skills\/?$/.test(path) ||
-    /^\/workspace\/mcp\/[^/]+\/tools\/?$/.test(path) ||
-    /^\/workspace\/mcp\/[^/]+\/resources\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/channel-types\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/channels\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/channels\/[^/]+\/pairing-requests(?:\/approve)?\/?$/.test(
-      path,
-    ) ||
-    /^\/workspaces\/[^/]+\/channels\/[^/]+\/pairing-approvals\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/channels\/[^/]+\/?$/.test(path) ||
-    /^\/workspace\/.+\/sessions\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/sessions\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/sessions\/live-state\/?$/.test(path) ||
-    /^\/workspace\/.+\/session-groups\/?$/.test(path) ||
-    /^\/workspaces\/[^/]+\/session-groups\/?$/.test(path) ||
-    /^\/workspaces\/.+\/git\/?$/.test(path) ||
-    /^\/workspaces\/.+\/git\/(branches|checkout|branch|push|pull|commit|diff|log)\/?$/.test(
-      path,
-    ) ||
-    /^\/workspace\/git\/(branches|checkout|branch|push|pull|commit|diff|log)\/?$/.test(
-      path,
-    ) ||
-    /^\/workspaces\/.+\/github\/prs\/?$/.test(path) ||
-    /^\/workspaces\/.+\/github\/(prs\/create|default-branch)\/?$/.test(path) ||
-    /^\/workspace\/github\/(prs\/create|default-branch)\/?$/.test(path) ||
-    path === '/session' ||
-    path === '/goals' ||
-    /^\/file\/?$/.test(path) ||
-    /^\/session\/[^/]+\/artifacts\/?$/.test(path) ||
-    /^\/permission\/[^/]+\/?$/.test(path) ||
-    /^\/session\/[^/]+\/pending-prompts(?:\/[^/]+)?\/?$/.test(path) ||
-    /^\/session\/[^/]+\/goal\/?$/.test(path) ||
-    /^\/session\/[^/]+\/status\/?$/.test(path) ||
-    /^\/session\/[^/]+\/mid-turn-message\/?$/.test(path) ||
-    /^\/session\/[^/]+\/mid-turn-messages(?:\/[^/]+)?\/?$/.test(path) ||
-    /^\/session\/[^/]+\/(load|resume|branch|prompt|permission\/[^/]+|context|supported-commands|events|model|config-option|approval-mode|heartbeat|cancel|detach|btw)\/?$/.test(
-      path,
-    )
+type WorkspaceSessionsRouteMatch = {
+  workspaceCwd: string;
+  liveState: boolean;
+};
+
+function decodeRouteSegment(segment: string): string | undefined {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+}
+
+function matchWorkspaceSessionsRoute(
+  path: string,
+): WorkspaceSessionsRouteMatch | undefined {
+  const liveStateMatch = path.match(
+    /^\/workspaces\/([^/]+)\/sessions\/live-state\/?$/,
+  );
+  if (liveStateMatch) {
+    const workspaceCwd = decodeRouteSegment(liveStateMatch[1]);
+    if (workspaceCwd === undefined) return undefined;
+    return {
+      workspaceCwd,
+      liveState: true,
+    };
+  }
+
+  const sessionsMatch =
+    path.match(/^\/workspaces\/([^/]+)\/sessions\/?$/) ??
+    path.match(/^\/workspace\/([^/]+)\/sessions\/?$/);
+  if (!sessionsMatch) {
+    return undefined;
+  }
+  const workspaceCwd = decodeRouteSegment(sessionsMatch[1]);
+  if (workspaceCwd === undefined) return undefined;
+
+  return {
+    workspaceCwd,
+    liveState: false,
+  };
+}
+
+const DAEMON_PATH_SEGMENTS: readonly string[] = [
+  '/(?:health|daemon/status|capabilities|workspace-order|brand|auth/subscription|workspace-path-suggestions|remote-workspace-path-suggestions|remote-workspaces|workspaces|session|goals)',
+  '/file/?',
+  '/permission/[^/?#]+/?',
+  '/standalone/sessions(?:/[^/?#]+(?:/(?:load|resume|repair-directory|metadata|export))?/?)?',
+  '/workspace/(?:models(?:/test)?|settings|hooks|providers|skills|tools|extensions(?:/(?:operations|check-updates))?|mcp(?:/[^/?#]+/(?:tools|resources)/?)?|voice)',
+  // Remotes are scoped-only in the real daemon; the legacy git table
+  // intentionally omits them.
+  '/workspace/git/(?:branches|checkout|branch|push|pull|commit|diff|log)/?',
+  '/workspace/github/(?:prs/create|default-branch)/?',
+  '/autofix-pr/watch-diagnostics/?',
+  '/workspace/[^/?#]+/sessions/?',
+  '/workspace/[^?#]+/(?:sessions/search|session-groups)/?',
+  '/workspaces/[^/?#]+/(?:voice|providers|settings(?:/vision-bridge)?|skills|mcp|extensions|memory|hooks|open|channel-types|channels(?:/[^/?#]+(?:/(?:pairing-requests(?:/approve)?|pairing-approvals))?)?|sessions(?:/(?:live-state|search))?|session-groups|goals|session/[^/?#]+/metadata|models(?:/test)?)/?',
+  '/workspaces/[^?#]+/git(?:/(?:branches|checkout|branch|push|pull|commit|diff|log|remotes|remote(?:/remove)?))?/?',
+  '/workspaces/[^?#]+/github/(?:prs(?:/(?:resolve|create))?|default-branch)/?',
+  '/session/[^/?#]+/(?:metadata|artifacts|transcript|pending-prompts(?:/[^/?#]+)?|goal|status|stats|tasks|saved-workflows/[^/?#]+|mid-turn-message|mid-turn-messages(?:/[^/?#]+)?|btw/stream(?:/[^/?#]+)?|load|resume|branch|prompt|permission/[^/?#]+|context|supported-commands|events|model|config-option|approval-mode|heartbeat|cancel|detach|btw|generate)/?',
+];
+
+const DAEMON_PATH_BODY = DAEMON_PATH_SEGMENTS.join('|');
+const DAEMON_PATH_REGEX = new RegExp(`^(?:${DAEMON_PATH_BODY})$`);
+const WORKSPACE_SESSIONS_ROUTE_PATTERN =
+  /^\/workspaces?\/[^/]+\/sessions(?:\/live-state)?\/?$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function daemonUrlPattern(baseOrigin: string): RegExp {
+  return new RegExp(
+    `^${escapeRegExp(baseOrigin)}(?:${DAEMON_PATH_BODY})(?:[?#].*)?$`,
   );
 }
 
+export function isDaemonPath(path: string): boolean {
+  if (!DAEMON_PATH_REGEX.test(path)) {
+    return false;
+  }
+  if (WORKSPACE_SESSIONS_ROUTE_PATTERN.test(path)) {
+    return Boolean(matchWorkspaceSessionsRoute(path));
+  }
+  return true;
+}
+
 function isDaemonRoute(method: string, path: string): boolean {
-  if (method === 'GET' && (path === '/health' || path === '/capabilities')) {
+  if ((method === 'GET' || method === 'POST') && path === '/workspace-order')
+    return true;
+  if (
+    method === 'GET' &&
+    (path === '/health' ||
+      path === '/daemon/status' ||
+      path === '/capabilities' ||
+      path === '/brand')
+  ) {
+    return true;
+  }
+  if (method === 'GET' && path === '/auth/subscription') return true;
+  if (method === 'GET' && /^\/autofix-pr\/watch-diagnostics\/?$/.test(path)) {
     return true;
   }
   if (
-    (method === 'GET' || method === 'POST') &&
+    (method === 'GET' || method === 'PATCH' || method === 'DELETE') &&
+    (path === '/workspace/models' ||
+      /^\/workspaces\/[^/]+\/models\/?$/.test(path))
+  ) {
+    return true;
+  }
+  if (method === 'GET' && path === '/workspace-path-suggestions') return true;
+  if (method === 'GET' && path === '/remote-workspace-path-suggestions') {
+    return true;
+  }
+  if (method === 'POST' && path === '/workspaces') return true;
+  if (method === 'POST' && path === '/remote-workspaces') return true;
+  if (
+    (method === 'GET' || method === 'POST' || method === 'DELETE') &&
     path === '/workspace/settings'
   ) {
     return true;
@@ -719,6 +1004,7 @@ function isDaemonRoute(method: string, path: string): boolean {
     return true;
   }
   if (method === 'GET' && path === '/workspace/providers') return true;
+  if (method === 'GET' && path === '/workspace/hooks') return true;
   if (method === 'GET' && path === '/workspace/skills') return true;
   if (method === 'GET' && path === '/workspace/tools') return true;
   if (method === 'GET' && path === '/workspace/extensions') return true;
@@ -731,7 +1017,7 @@ function isDaemonRoute(method: string, path: string): boolean {
   if (method === 'GET' && path === '/workspace/mcp') return true;
   if (method === 'GET' && path === '/workspace/voice') return true;
   if (
-    (method === 'GET' || method === 'POST') &&
+    (method === 'GET' || method === 'POST' || method === 'DELETE') &&
     /^\/workspaces\/[^/]+\/settings\/?$/.test(path)
   ) {
     return true;
@@ -745,6 +1031,15 @@ function isDaemonRoute(method: string, path: string): boolean {
   if (method === 'GET' && /^\/workspaces\/[^/]+\/skills\/?$/.test(path)) {
     return true;
   }
+  if (
+    method === 'GET' &&
+    /^\/workspaces\/[^/]+\/(mcp|extensions|memory|hooks)\/?$/.test(path)
+  ) {
+    return true;
+  }
+  if (method === 'POST' && /^\/workspaces\/[^/]+\/open\/?$/.test(path)) {
+    return true;
+  }
   if (method === 'GET' && /^\/workspace\/mcp\/[^/]+\/tools\/?$/.test(path)) {
     return true;
   }
@@ -754,16 +1049,14 @@ function isDaemonRoute(method: string, path: string): boolean {
   ) {
     return true;
   }
-  if (
-    method === 'GET' &&
-    /^\/workspaces\/[^/]+\/sessions\/live-state\/?$/.test(path)
-  ) {
+  const workspaceSessionsRoute = matchWorkspaceSessionsRoute(path);
+  if (method === 'GET' && workspaceSessionsRoute) {
     return true;
   }
   if (
     method === 'GET' &&
-    (/^\/workspace\/.+\/sessions\/?$/.test(path) ||
-      /^\/workspaces\/[^/]+\/sessions\/?$/.test(path))
+    (/^\/workspace\/.+\/sessions\/search\/?$/.test(path) ||
+      /^\/workspaces\/[^/]+\/sessions\/search\/?$/.test(path))
   ) {
     return true;
   }
@@ -797,7 +1090,7 @@ function isDaemonRoute(method: string, path: string): boolean {
   }
   if (
     method === 'GET' &&
-    /^\/workspaces\/.+\/git\/(branches|diff|log)\/?$/.test(path)
+    /^\/workspaces\/.+\/git\/(branches|diff|log|remotes)\/?$/.test(path)
   )
     return true;
   if (
@@ -807,7 +1100,9 @@ function isDaemonRoute(method: string, path: string): boolean {
     return true;
   if (
     method === 'POST' &&
-    /^\/workspaces\/.+\/git\/(checkout|branch|push|pull|commit)\/?$/.test(path)
+    /^\/workspaces\/.+\/git\/(checkout|branch|push|pull|commit|remote|remote\/remove)\/?$/.test(
+      path,
+    )
   )
     return true;
   if (
@@ -829,13 +1124,66 @@ function isDaemonRoute(method: string, path: string): boolean {
     return true;
   if (method === 'POST' && /^\/workspace\/github\/prs\/create\/?$/.test(path))
     return true;
-  if (method === 'POST' && /^\/session\/[^/]+\/btw\/?$/.test(path)) return true;
+  if (method === 'POST' && /^\/session\/[^/]+\/btw(?:\/stream)?\/?$/.test(path))
+    return true;
+  if (method === 'POST' && /^\/session\/[^/]+\/generate\/?$/.test(path))
+    return true;
+  if (
+    method === 'DELETE' &&
+    /^\/session\/[^/]+\/btw\/stream\/[^/]+$/.test(path)
+  )
+    return true;
   if (method === 'GET' && /^\/file\/?$/.test(path)) return true;
   if (method === 'GET' && /^\/session\/[^/]+\/artifacts\/?$/.test(path)) {
     return true;
   }
+  if (method === 'GET' && /^\/session\/[^/]+\/transcript\/?$/.test(path)) {
+    return true;
+  }
   if (method === 'POST' && path === '/session') return true;
+  if (
+    path === '/standalone/sessions' &&
+    (method === 'GET' || method === 'POST')
+  ) {
+    return true;
+  }
+  if (
+    method === 'POST' &&
+    /^\/standalone\/sessions\/(archive|unarchive|delete)\/?$/.test(path)
+  ) {
+    return true;
+  }
+  if (
+    method === 'GET' &&
+    /^\/standalone\/sessions\/[^/]+(?:\/export)?\/?$/.test(path)
+  ) {
+    return true;
+  }
+  if (
+    method === 'POST' &&
+    /^\/standalone\/sessions\/[^/]+\/(load|resume|repair-directory)\/?$/.test(
+      path,
+    )
+  ) {
+    return true;
+  }
+  if (
+    method === 'PATCH' &&
+    /^\/standalone\/sessions\/[^/]+\/metadata\/?$/.test(path)
+  ) {
+    return true;
+  }
+  if (
+    method === 'PATCH' &&
+    (/^\/session\/[^/]+\/metadata\/?$/.test(path) ||
+      /^\/workspaces\/[^/]+\/session\/[^/]+\/metadata\/?$/.test(path))
+  ) {
+    return true;
+  }
   if (method === 'GET' && path === '/goals') return true;
+  if (method === 'GET' && /^\/workspaces\/[^/]+\/goals\/?$/.test(path)) {
+    return true;
+  }
   if (
     (method === 'GET' || method === 'POST') &&
     /^\/session\/[^/]+\/goal\/?$/.test(path)
@@ -867,10 +1215,19 @@ function isDaemonRoute(method: string, path: string): boolean {
   if (method === 'GET' && /^\/session\/[^/]+\/status\/?$/.test(path)) {
     return true;
   }
+  if (method === 'GET' && /^\/session\/[^/]+\/stats\/?$/.test(path)) {
+    return true;
+  }
   if (method === 'GET' && /^\/workspaces\/.+\/git\/?$/.test(path)) {
     return true;
   }
   if (method === 'GET' && /^\/workspaces\/.+\/github\/prs\/?$/.test(path)) {
+    return true;
+  }
+  if (
+    method === 'GET' &&
+    /^\/workspaces\/.+\/github\/prs\/resolve\/?$/.test(path)
+  ) {
     return true;
   }
   if (
@@ -882,9 +1239,113 @@ function isDaemonRoute(method: string, path: string): boolean {
     return true;
   }
   return (
-    method === 'GET' &&
-    /^\/session\/[^/]+\/(context|supported-commands)\/?$/.test(path)
+    (method === 'GET' &&
+      /^\/session\/[^/]+\/(context|supported-commands|tasks)\/?$/.test(path)) ||
+    (method === 'GET' &&
+      /^\/session\/[^/]+\/saved-workflows\/[^/]+\/?$/.test(path))
   );
+}
+
+// The remotes list lives on the scenario so the add/remove routes can
+// mutate what later GETs (and later mutations) observe — the same contract
+// the real daemon's fresh-list responses give the client.
+function materializeRemotes(
+  scenario: WebShellDaemonScenario,
+): DaemonGitRemoteInfo[] {
+  scenario.gitRemotes ??= [
+    {
+      name: 'origin',
+      fetchUrl: 'https://example.com/o/r.git',
+      pushUrl: 'https://example.com/o/r.git',
+      extraFetchUrls: 0,
+      extraPushUrls: 0,
+      promisor: false,
+      customRefspec: false,
+      otherSettings: 0,
+    },
+  ];
+  return scenario.gitRemotes;
+}
+
+function plainRemote(name: string, url: string): DaemonGitRemoteInfo {
+  return {
+    name,
+    fetchUrl: url,
+    pushUrl: url,
+    extraFetchUrls: 0,
+    extraPushUrls: 0,
+    promisor: false,
+    customRefspec: false,
+    otherSettings: 0,
+  };
+}
+
+/** Directory listing the daemon answers with, for a requested prefix. */
+function pathSuggestionsPayload(
+  scenario: WebShellDaemonScenario,
+  prefix: string,
+): Record<string, unknown> {
+  const listed =
+    scenario.pathSuggestions?.[prefix] ??
+    scenario.pathSuggestions?.[prefix.replace(/\/+$/, '')] ??
+    [];
+  const base = !prefix || prefix.endsWith('/') ? prefix : `${prefix}/`;
+  return {
+    kind: 'workspace-path-suggestions',
+    dir: prefix,
+    sep: '/',
+    suggestions: listed.map((name) => ({ name, path: `${base}${name}` })),
+    truncated: false,
+  };
+}
+
+/**
+ * Registers a workspace and reports it, the way `POST /workspaces` does. Also
+ * used by the proxy route, which registers on the target daemon's behalf.
+ */
+function registerWorkspacePayload(
+  scenario: WebShellDaemonScenario,
+  body: unknown,
+): Record<string, unknown> {
+  const record = isRecord(body) ? body : {};
+  const cwd = typeof record['cwd'] === 'string' ? record['cwd'] : '';
+  const displayName =
+    typeof record['displayName'] === 'string'
+      ? record['displayName']
+      : undefined;
+  const workspace = {
+    id: `e2e-${cwd.replace(/[^a-zA-Z0-9]+/g, '-')}`,
+    cwd,
+    ...(displayName ? { displayName } : {}),
+    primary: false,
+    trusted: true,
+  };
+  // Mutate the capability snapshot so the refresh the app performs right
+  // after registering reports the new workspace, as the real daemon does.
+  scenario.capabilities = {
+    ...scenario.capabilities,
+    workspaces: [...(scenario.capabilities.workspaces ?? []), workspace],
+  };
+  return { ...workspace, persisted: record['persist'] === true };
+}
+
+/** The proxy routes only forward to a plain HTTP(S) origin. */
+function daemonOriginParam(raw: string | null): string {
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function remoteUnreachable(): Record<string, unknown> {
+  return {
+    error: 'Failed to reach remote daemon',
+    code: 'remote_unreachable',
+  };
 }
 
 async function handleDaemonRoute(
@@ -894,25 +1355,260 @@ async function handleDaemonRoute(
   scenario: WebShellDaemonScenario,
   body: unknown,
   searchParams: URLSearchParams = new URLSearchParams(),
+  resolvePeer?: (origin: string) => DaemonPeer | undefined,
 ): Promise<void> {
+  if (path === '/workspace-order') {
+    if (method === 'POST') {
+      if (scenario.workspaceOrderSaveError) {
+        await json(
+          route,
+          {
+            error: 'Failed to persist workspace order',
+            code: 'workspace_registration_store_error',
+          },
+          500,
+        );
+        return;
+      }
+      scenario.workspaceOrder = getRecordValue(body, 'cwds') as string[];
+    }
+    await json(route, { cwds: scenario.workspaceOrder });
+    return;
+  }
   if (method === 'GET' && path === '/health') {
-    await json(route, { ok: true, healthy: true });
+    await json(route, { status: 'ok' });
+    return;
+  }
+  if (method === 'GET' && /^\/autofix-pr\/watch-diagnostics\/?$/.test(path)) {
+    // PR Watches polls this while the page is open. Serve a clean snapshot so
+    // mock-daemon specs never fall through to Vite's proxy and log 502s.
+    await json(route, {
+      v: 1,
+      now: new Date().toISOString(),
+      watches: [],
+      unreadableCount: 0,
+      invalidCount: 0,
+      truncated: false,
+    });
+    return;
+  }
+  if (method === 'GET' && path === '/daemon/status') {
+    // The overload pause hook polls GET /daemon/status?detail=summary at boot
+    // and every 5 s. Serve a minimal healthy summary (omitting loadAdmission,
+    // matching older daemons so no overload strip triggers unless a spec
+    // overrides **/daemon/status* via Playwright's LIFO page.route). Without
+    // this default, every spec falls through to Vite's proxy and logs 502s.
+    await json(route, {
+      v: 1,
+      detail: searchParams.get('detail') === 'full' ? 'full' : 'summary',
+      generatedAt: new Date().toISOString(),
+      status: 'ok',
+      issues: [],
+      daemon: {
+        pid: 1,
+        uptimeMs: 1000,
+        mode: 'http-bridge',
+        workspaceCwd: scenario.workspaceCwd,
+        qwenCodeVersion: '0.0.0-e2e',
+      },
+      security: {
+        tokenConfigured: false,
+        requireAuth: false,
+        loopbackBind: true,
+        allowOriginConfigured: false,
+        allowOriginMode: 'loopback',
+        sessionShellCommandEnabled: true,
+      },
+      limits: {
+        maxSessions: null,
+        maxPendingPromptsPerSession: 5,
+        eventRingSize: 8000,
+        eventRingMaxBytes: 8 * 1024 * 1024,
+        compactedReplayMaxBytes: 4 * 1024 * 1024,
+        maxJournalEvents: 10000,
+        maxJournalBytes: 8 * 1024 * 1024,
+        channelIdleTimeoutMs: 0,
+        sessionIdleTimeoutMs: 1800000,
+        sessionPromptSettledCloseGraceMs: 0,
+        maxTotalSessions: null,
+      },
+      runtime: {
+        sessions: { active: 0 },
+        permissions: { pending: 0, policy: 'first-responder' },
+        channel: { live: true },
+        process: {
+          rss: 0,
+          heapTotal: 0,
+          heapUsed: 0,
+          external: 0,
+          arrayBuffers: 0,
+        },
+      },
+    });
     return;
   }
   if (method === 'GET' && path === '/capabilities') {
     await json(route, scenario.capabilities);
     return;
   }
+  if (method === 'GET' && path === '/brand') {
+    // Always an empty brand, so the mock serves the built-in name and logo and
+    // the visual baselines stay valid. A spec that needs a white-label shell
+    // should give this a scenario field rather than loosening it here.
+    await json(route, {});
+    return;
+  }
+  if (method === 'GET' && path === '/auth/subscription') {
+    // The shell reads the subscription config at boot. Keep it disabled unless
+    // a spec opts in with its own route, so the read succeeds without reaching
+    // the real network and without turning subscription UI on everywhere.
+    await json(route, { enabled: false });
+    return;
+  }
+  if (method === 'GET' && path === '/workspace-path-suggestions') {
+    await json(
+      route,
+      pathSuggestionsPayload(scenario, searchParams.get('prefix') ?? ''),
+    );
+    return;
+  }
+  // The shell browses another computer through this daemon's proxy route, so
+  // the forwarded request is served by — and recorded against — the mock
+  // installed for the target origin.
+  if (method === 'GET' && path === '/remote-workspace-path-suggestions') {
+    const peer = resolvePeer?.(daemonOriginParam(searchParams.get('daemon')));
+    if (!peer) {
+      await json(route, remoteUnreachable(), 502);
+      return;
+    }
+    peer.requests.push({
+      method: 'GET',
+      path: '/workspace-path-suggestions',
+      body: null,
+      headers: {},
+    });
+    await json(
+      route,
+      pathSuggestionsPayload(peer.scenario, searchParams.get('prefix') ?? ''),
+    );
+    return;
+  }
+  if (method === 'POST' && path === '/workspaces') {
+    await json(route, registerWorkspacePayload(scenario, body));
+    return;
+  }
+  if (method === 'POST' && path === '/remote-workspaces') {
+    const record = isRecord(body) ? body : {};
+    const peer = resolvePeer?.(
+      daemonOriginParam(
+        typeof record['daemon'] === 'string' ? record['daemon'] : '',
+      ),
+    );
+    if (!peer || typeof record['cwd'] !== 'string' || !record['cwd']) {
+      await json(route, remoteUnreachable(), 502);
+      return;
+    }
+    const upstreamBody = {
+      cwd: record['cwd'],
+      ...(record['persist'] === true ? { persist: true } : {}),
+      ...(typeof record['displayName'] === 'string'
+        ? { displayName: record['displayName'] }
+        : {}),
+    };
+    peer.requests.push({
+      method: 'POST',
+      path: '/workspaces',
+      body: upstreamBody,
+      headers: { 'content-type': 'application/json' },
+    });
+    await json(route, registerWorkspacePayload(peer.scenario, upstreamBody));
+    return;
+  }
   if (method === 'GET' && path === '/workspace/providers') {
-    await json(route, scenario.providers);
+    const providers = scenario.providers;
+    if (scenario.providersDelayMs) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, scenario.providersDelayMs),
+      );
+    }
+    await json(route, providers);
     return;
   }
   if (method === 'GET' && path === '/workspace/skills') {
     await json(route, scenario.skills);
     return;
   }
-  if (method === 'GET' && /^\/workspaces\/[^/]+\/skills\/?$/.test(path)) {
-    await json(route, scenario.skills);
+  // Sidebar workspace overview facets, keyed by the workspace the route
+  // names so two workspaces can answer differently. The qualified extensions
+  // route answers with the workspace projection, not the manager's status
+  // document.
+  const overviewMatch = path.match(
+    /^\/workspaces\/([^/]+)\/(mcp|skills|extensions|memory|hooks)\/?$/,
+  );
+  if (method === 'GET' && overviewMatch) {
+    const workspaceCwd = decodeURIComponent(overviewMatch[1] ?? '');
+    const facet = overviewMatch[2];
+    const overrides = scenario.workspaceOverviews[workspaceCwd] ?? {};
+    if (facet === 'mcp') {
+      await json(route, {
+        ...workspaceMcp(scenario),
+        workspaceCwd,
+        ...(overrides.mcp ?? {}),
+      });
+    } else if (facet === 'skills') {
+      await json(route, {
+        ...scenario.skills,
+        workspaceCwd,
+        ...(overrides.skills ?? {}),
+      });
+    } else if (facet === 'extensions') {
+      await json(route, {
+        v: 1,
+        workspaceId: workspaceCwd,
+        workspaceCwd,
+        trusted: true,
+        desiredGeneration: 0,
+        appliedGeneration: 0,
+        extensions: [],
+        ...(overrides.extensions ?? {}),
+      });
+    } else if (facet === 'memory') {
+      await json(route, {
+        v: 1,
+        workspaceCwd,
+        initialized: true,
+        files: [],
+        totalBytes: 0,
+        fileCount: 0,
+        ruleCount: 0,
+        ...(overrides.memory ?? {}),
+      });
+    } else {
+      await json(route, {
+        v: 1,
+        workspaceCwd,
+        initialized: true,
+        disabled: false,
+        hooks: [],
+        events: {},
+        ...(overrides.hooks ?? {}),
+      });
+    }
+    return;
+  }
+  if (method === 'GET' && path === '/workspace/hooks') {
+    // The legacy primary-workspace route answers the same projection as the
+    // scoped /workspaces/:cwd/hooks route above.
+    const overrides = scenario.workspaceOverviews[scenario.workspaceCwd] ?? {};
+    await json(route, {
+      v: 1,
+      workspaceCwd: scenario.workspaceCwd,
+      initialized: true,
+      disabled: false,
+      hooks: [],
+      events: {},
+      ...(overrides.hooks ?? {}),
+    });
     return;
   }
   if (method === 'GET' && path === '/workspace/settings') {
@@ -928,7 +1624,52 @@ async function handleDaemonRoute(
     });
     return;
   }
-  if (method === 'DELETE' && path === '/workspace/models') {
+  if (method === 'DELETE' && path === '/workspace/settings') {
+    const scope = deleteSettingField(body, searchParams, 'scope');
+    const key = deleteSettingField(body, searchParams, 'key');
+    if (scope !== 'workspace' && scope !== 'user') {
+      await json(
+        route,
+        {
+          error: 'scope must be one of: workspace, user',
+          code: 'invalid_scope',
+        },
+        400,
+      );
+      return;
+    }
+    if (!key) {
+      await json(
+        route,
+        { error: 'key is required and must be a string', code: 'invalid_key' },
+        400,
+      );
+      return;
+    }
+    await json(route, { key, scope, unset: true, requiresRestart: false });
+    return;
+  }
+  if (
+    method === 'GET' &&
+    (path === '/workspace/models' ||
+      /^\/workspaces\/[^/]+\/models\/?$/.test(path))
+  ) {
+    await json(route, { models: [] });
+    return;
+  }
+  if (
+    method === 'PATCH' &&
+    (path === '/workspace/models' ||
+      /^\/workspaces\/[^/]+\/models\/?$/.test(path))
+  ) {
+    await json(route, { updated: true, requiresRestart: true });
+    return;
+  }
+  if (
+    method === 'DELETE' &&
+    (path === '/workspace/models' ||
+      /^\/workspaces\/[^/]+\/models\/?$/.test(path))
+  ) {
     await json(route, { removed: true, clearedActiveModel: false });
     return;
   }
@@ -976,7 +1717,13 @@ async function handleDaemonRoute(
     return;
   }
   if (method === 'GET' && /^\/workspaces\/[^/]+\/providers\/?$/.test(path)) {
-    await json(route, scenario.providers);
+    const providers = scenario.providers;
+    if (scenario.providersDelayMs) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, scenario.providersDelayMs),
+      );
+    }
+    await json(route, providers);
     return;
   }
   if (method === 'GET' && /^\/workspaces\/[^/]+\/settings\/?$/.test(path)) {
@@ -992,6 +1739,28 @@ async function handleDaemonRoute(
     });
     return;
   }
+  if (method === 'DELETE' && /^\/workspaces\/[^/]+\/settings\/?$/.test(path)) {
+    const scope = deleteSettingField(body, searchParams, 'scope');
+    const key = deleteSettingField(body, searchParams, 'key');
+    if (scope !== 'workspace') {
+      await json(
+        route,
+        { error: 'scope must be one of: workspace', code: 'invalid_scope' },
+        400,
+      );
+      return;
+    }
+    if (!key) {
+      await json(
+        route,
+        { error: 'key is required and must be a string', code: 'invalid_key' },
+        400,
+      );
+      return;
+    }
+    await json(route, { key, scope, unset: true, requiresRestart: false });
+    return;
+  }
   if (method === 'GET' && /^\/workspace\/mcp\/[^/]+\/tools\/?$/.test(path)) {
     const serverName = decodeURIComponent(path.split('/')[3] ?? 'server');
     await json(route, workspaceMcpTools(scenario, serverName));
@@ -1005,14 +1774,14 @@ async function handleDaemonRoute(
     await json(route, workspaceMcpResources(scenario, serverName));
     return;
   }
-  if (
-    method === 'GET' &&
-    /^\/workspaces\/[^/]+\/sessions\/live-state\/?$/.test(path)
-  ) {
+  const workspaceSessionsRoute = matchWorkspaceSessionsRoute(path);
+  if (method === 'GET' && workspaceSessionsRoute?.liveState) {
+    const { workspaceCwd } = workspaceSessionsRoute;
     await json(route, {
       v: 1,
       catalogVersion: scenario.sessionCatalogVersion,
       sessions: scenario.sessions
+        .filter((session) => session.workspaceCwd === workspaceCwd)
         .filter(
           (session) =>
             (session.clientCount ?? 0) > 0 ||
@@ -1032,11 +1801,30 @@ async function handleDaemonRoute(
   }
   if (
     method === 'GET' &&
-    (/^\/workspace\/.+\/sessions\/?$/.test(path) ||
-      /^\/workspaces\/[^/]+\/sessions\/?$/.test(path))
+    (/^\/workspace\/.+\/sessions\/search\/?$/.test(path) ||
+      /^\/workspaces\/[^/]+\/sessions\/search\/?$/.test(path))
   ) {
+    // Content search scans transcript bodies server-side; scenarios don't
+    // model those, so answer with no hits and let the client fall back to
+    // its local title/id/git filter.
+    await json(route, { results: [] });
+    return;
+  }
+  if (method === 'GET' && workspaceSessionsRoute) {
+    const { workspaceCwd } = workspaceSessionsRoute;
+    if (searchParams.has('group') && searchParams.get('view') !== 'organized') {
+      await json(
+        route,
+        {
+          error: '`group` requires `view=organized`',
+          code: 'invalid_session_group_filter',
+        },
+        400,
+      );
+      return;
+    }
     await json(route, {
-      sessions: filterScenarioSessions(scenario, searchParams),
+      sessions: filterScenarioSessions(scenario, searchParams, workspaceCwd),
     });
     return;
   }
@@ -1231,6 +2019,10 @@ async function handleDaemonRoute(
     );
     return;
   }
+  if (method === 'POST' && /^\/workspaces\/[^/]+\/open\/?$/.test(path)) {
+    await json(route, { kind: 'workspace-local-open', opened: true });
+    return;
+  }
   if (method === 'GET' && /^\/workspaces\/.+\/github\/prs\/?$/.test(path)) {
     await json(
       route,
@@ -1241,6 +2033,37 @@ async function handleDaemonRoute(
         pullRequests: [],
       },
     );
+    return;
+  }
+  if (
+    method === 'GET' &&
+    /^\/workspaces\/.+\/github\/prs\/resolve\/?$/.test(path)
+  ) {
+    const ref = searchParams.get('ref') ?? '';
+    const match = (scenario.gitHubPrs?.pullRequests ?? []).find(
+      (pr) => String(pr.number) === ref || pr.url === ref,
+    );
+    if (match) {
+      const state =
+        match.state === 'merged' || match.state === 'closed'
+          ? match.state
+          : 'open';
+      await json(route, {
+        v: 1,
+        workspaceCwd: scenario.workspaceCwd,
+        status: 'pr',
+        number: match.number,
+        url: match.url,
+        state,
+      });
+    } else {
+      await json(route, {
+        v: 1,
+        workspaceCwd: scenario.workspaceCwd,
+        status: 'error',
+        reason: 'failed',
+      });
+    }
     return;
   }
   if (
@@ -1373,6 +2196,63 @@ async function handleDaemonRoute(
     );
     return;
   }
+  if (method === 'GET' && /^\/workspaces\/.+\/git\/remotes\/?$/.test(path)) {
+    await json(route, {
+      v: 1,
+      workspaceCwd: scenario.workspaceCwd,
+      available: true,
+      remotes: materializeRemotes(scenario),
+    });
+    return;
+  }
+  if (
+    method === 'POST' &&
+    /^\/workspaces\/.+\/git\/remote(?:\/remove)?\/?$/.test(path)
+  ) {
+    const remotes = materializeRemotes(scenario);
+    const name =
+      body && typeof body === 'object' && 'name' in body
+        ? String(body.name)
+        : '';
+    if (path.includes('/remote/remove')) {
+      const index = remotes.findIndex((r) => r.name === name);
+      if (index === -1) {
+        await json(
+          route,
+          {
+            error: 'no_such_remote',
+            message: `error: No such remote: '${name}'`,
+          },
+          404,
+        );
+        return;
+      }
+      remotes.splice(index, 1);
+    } else {
+      const url =
+        body && typeof body === 'object' && 'url' in body
+          ? String(body.url)
+          : '';
+      if (remotes.some((r) => r.name === name)) {
+        await json(
+          route,
+          {
+            error: 'remote_already_exists',
+            message: `error: remote ${name} already exists.`,
+          },
+          409,
+        );
+        return;
+      }
+      remotes.push(plainRemote(name, url));
+    }
+    await json(route, {
+      v: 1,
+      workspaceCwd: scenario.workspaceCwd,
+      remotes,
+    });
+    return;
+  }
   if (
     method === 'POST' &&
     /^\/(workspaces\/.+\/|workspace\/)?git\/(checkout|branch|push|pull|commit)\/?$/.test(
@@ -1382,7 +2262,32 @@ async function handleDaemonRoute(
     const action = path.replace(/\/$/, '').split('/').pop();
     if (action === 'commit') {
       await json(route, { sha: 'abc1234', subject: 'test commit' });
-    } else if (action === 'checkout' || action === 'branch') {
+    } else if (action === 'checkout') {
+      const checkoutBody = (body ?? {}) as Record<string, unknown>;
+      if (
+        scenario.gitCheckoutDirty &&
+        checkoutBody['stash'] !== true &&
+        checkoutBody['force'] !== true
+      ) {
+        await json(
+          route,
+          {
+            error: 'dirty_working_tree',
+            message:
+              'error: Your local changes to the following files would be overwritten by checkout:\n\ta.txt\nPlease commit your changes or stash them before you switch branches.\nAborting',
+          },
+          409,
+        );
+        return;
+      }
+      await json(route, {
+        branch: 'feat/demo',
+        detached: false,
+        ...(checkoutBody['stash'] === true
+          ? { stashSha: 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0' }
+          : {}),
+      });
+    } else if (action === 'branch') {
       await json(route, { branch: 'feat/demo', detached: false });
     } else {
       await json(route, { success: true, output: '' });
@@ -1407,6 +2312,42 @@ async function handleDaemonRoute(
     );
     return;
   }
+  if (method === 'POST' && /^\/session\/[^/]+\/generate\/?$/.test(path)) {
+    const requestId = 'generation-e2e';
+    const text = scenario.generationAnswer ?? '{"suggestion":"none"}';
+    const events = [
+      `event: delta\ndata: ${JSON.stringify({ v: 1, type: 'delta', requestId, seq: 0, text })}\n\n`,
+      `event: done\ndata: ${JSON.stringify({ v: 1, type: 'done', requestId, model: 'qwen-test', modelSource: 'fast' })}\n\n`,
+    ];
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: events.join(''),
+    });
+    return;
+  }
+  if (method === 'POST' && /^\/session\/[^/]+\/btw\/stream\/?$/.test(path)) {
+    const requestId = (body as Record<string, unknown>)['requestId'];
+    const answer = scenario.btwAnswer ?? 'A side answer.';
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: ['answer', 'done']
+        .map(
+          (type) =>
+            `event: ${type}\ndata: ${JSON.stringify({ v: 1, type, requestId, answer })}\n\n`,
+        )
+        .join(''),
+    });
+    return;
+  }
+  if (
+    method === 'DELETE' &&
+    /^\/session\/[^/]+\/btw\/stream\/[^/]+$/.test(path)
+  ) {
+    await route.fulfill({ status: 204 });
+    return;
+  }
   if (method === 'POST' && /^\/session\/[^/]+\/btw\/?$/.test(path)) {
     await json(route, {
       sessionId: path.split('/')[2],
@@ -1416,8 +2357,435 @@ async function handleDaemonRoute(
     });
     return;
   }
+  if (path === '/standalone/sessions') {
+    if (method === 'GET') {
+      const archiveState = searchParams.get('archiveState') ?? 'active';
+      await json(route, {
+        sessions: scenario.standaloneSessions.filter((session) =>
+          archiveState === 'archived'
+            ? session.isArchived === true
+            : session.isArchived !== true,
+        ),
+      });
+      return;
+    }
+    if (scenario.standaloneCreateError) {
+      await json(
+        route,
+        {
+          code: scenario.standaloneCreateError.code,
+          message: scenario.standaloneCreateError.message,
+        },
+        scenario.standaloneCreateError.status,
+      );
+      return;
+    }
+    const sessionId = readStringField(body, 'sessionId');
+    if (!sessionId) {
+      await badRequest(route, 'Standalone sessionId is required.');
+      return;
+    }
+    let summary = scenario.standaloneSessions.find(
+      (session) => session.sessionId === sessionId,
+    );
+    if (!summary) {
+      summary = standaloneSummary(scenario, sessionId);
+      scenario.standaloneSessions.unshift(summary);
+    }
+    await json(route, standaloneSessionEnvelope(scenario, summary, false), 201);
+    return;
+  }
+
+  const standaloneBatchMatch = path.match(
+    /^\/standalone\/sessions\/(archive|unarchive|delete)\/?$/,
+  );
+  if (method === 'POST' && standaloneBatchMatch) {
+    const action = standaloneBatchMatch[1];
+    const sessionIds = readStringArrayField(body, 'sessionIds');
+    const found = sessionIds.filter((sessionId) =>
+      scenario.standaloneSessions.some(
+        (session) => session.sessionId === sessionId,
+      ),
+    );
+    const notFound = sessionIds.filter(
+      (sessionId) => !found.includes(sessionId),
+    );
+    if (action === 'delete') {
+      scenario.standaloneSessions = scenario.standaloneSessions.filter(
+        (session) => !found.includes(session.sessionId),
+      );
+      await json(route, {
+        removed: found,
+        notFound,
+        errors: [],
+        fileCleanupPending: [],
+      });
+      return;
+    }
+    const targetArchived = action === 'archive';
+    const changed: string[] = [];
+    const unchanged: string[] = [];
+    scenario.standaloneSessions = scenario.standaloneSessions.map((session) => {
+      if (!found.includes(session.sessionId)) return session;
+      if (Boolean(session.isArchived) === targetArchived) {
+        unchanged.push(session.sessionId);
+        return session;
+      }
+      changed.push(session.sessionId);
+      return { ...session, isArchived: targetArchived, updatedAt: now };
+    });
+    await json(
+      route,
+      action === 'archive'
+        ? {
+            archived: changed,
+            alreadyArchived: unchanged,
+            notFound,
+            errors: [],
+          }
+        : {
+            unarchived: changed,
+            alreadyActive: unchanged,
+            notFound,
+            errors: [],
+          },
+    );
+    return;
+  }
+
+  const standaloneMatch = path.match(
+    /^\/standalone\/sessions\/([^/]+)(?:\/(load|resume|repair-directory|metadata|export))?\/?$/,
+  );
+  if (standaloneMatch) {
+    const sessionId = decodeURIComponent(standaloneMatch[1]);
+    const action = standaloneMatch[2];
+    const index = scenario.standaloneSessions.findIndex(
+      (session) => session.sessionId === sessionId,
+    );
+    const summary = scenario.standaloneSessions[index];
+    if (!summary) {
+      await json(
+        route,
+        {
+          code: 'standalone_session_not_found',
+          message: `Standalone session ${sessionId} was not found.`,
+        },
+        404,
+      );
+      return;
+    }
+    if (method === 'GET' && !action) {
+      await json(route, summary);
+      return;
+    }
+    if (method === 'POST' && (action === 'load' || action === 'resume')) {
+      await json(route, restoredStandaloneSessionEnvelope(scenario, summary));
+      return;
+    }
+    if (method === 'POST' && action === 'repair-directory') {
+      await json(route, {
+        sessionId,
+        projectlessOutputDirectory: standaloneOutputDirectory(sessionId),
+        workingDirectory: { state: 'ready' },
+      });
+      return;
+    }
+    if (method === 'PATCH' && action === 'metadata') {
+      const displayName = readStringField(body, 'displayName') ?? '';
+      scenario.standaloneSessions[index] = {
+        ...summary,
+        displayName,
+        updatedAt: now,
+      };
+      await json(route, { sessionId, displayName });
+      return;
+    }
+    if (method === 'GET' && action === 'export') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        headers: {
+          'access-control-allow-origin': '*',
+          'content-disposition': `attachment; filename="${sessionId}.html"`,
+        },
+        body: `<p>${summary.displayName ?? sessionId}</p>`,
+      });
+      return;
+    }
+  }
+  const sessionMetadataMatch =
+    path.match(/^\/session\/([^/]+)\/metadata\/?$/) ??
+    path.match(/^\/workspaces\/([^/]+)\/session\/([^/]+)\/metadata\/?$/);
+  if (method === 'PATCH' && sessionMetadataMatch) {
+    // The workspace-scoped route resolves the session INSIDE the named
+    // workspace; mirror that ownership rule so a wrong-workspace write
+    // fails here like it does in production. A workspace segment that
+    // cannot be decoded fails closed (workspace_mismatch), not as an
+    // unscoped route.
+    const isWorkspaceRoute = sessionMetadataMatch[2] !== undefined;
+    const workspaceSegment = isWorkspaceRoute
+      ? decodeRouteSegment(sessionMetadataMatch[1])
+      : undefined;
+    const sessionId = decodeRouteSegment(
+      sessionMetadataMatch[2] ?? sessionMetadataMatch[1],
+    );
+    const index =
+      sessionId === undefined
+        ? -1
+        : scenario.sessions.findIndex(
+            (session) => session.sessionId === sessionId,
+          );
+    if (index < 0) {
+      await json(
+        route,
+        {
+          code: 'session_not_found',
+          message: `Session ${sessionId ?? ''} was not found.`,
+        },
+        404,
+      );
+      return;
+    }
+    if (
+      isWorkspaceRoute &&
+      (workspaceSegment === undefined ||
+        scenario.sessions[index].workspaceCwd !== workspaceSegment)
+    ) {
+      await json(
+        route,
+        {
+          code: 'workspace_mismatch',
+          message: `Session ${sessionId} does not belong to the named workspace.`,
+        },
+        400,
+      );
+      return;
+    }
+    const summary = scenario.sessions[index];
+    const initialDisplayName = readStringField(body, 'initialDisplayName');
+    const displayName =
+      readStringField(body, 'displayName') ??
+      (summary.displayName?.trim() ? undefined : initialDisplayName);
+    const prInput = getRecordValue(body, 'pr');
+    let prs = summary.prs ?? [];
+    if (prInput !== undefined) {
+      // Mirror the real route's parseSessionPrBody: an invalid pr is a 400
+      // invalid_metadata, not a payload the mock silently accepts.
+      const pr = isRecord(prInput) ? prInput : null;
+      const number = pr?.['number'];
+      const url = pr?.['url'];
+      const state = pr?.['state'];
+      const role = pr?.['role'];
+      if (
+        pr === null ||
+        typeof number !== 'number' ||
+        !Number.isInteger(number) ||
+        number <= 0 ||
+        typeof url !== 'string' ||
+        url.length > 2048 ||
+        !/^https?:\/\//i.test(url) ||
+        Array.from(url).some((character) => {
+          const code = character.charCodeAt(0);
+          return code <= 31 || code === 127;
+        }) ||
+        (state !== undefined &&
+          state !== 'open' &&
+          state !== 'merged' &&
+          state !== 'closed') ||
+        (role !== undefined &&
+          role !== null &&
+          role !== 'review' &&
+          role !== 'verify' &&
+          role !== 'fix')
+      ) {
+        await json(
+          route,
+          {
+            // The real route answers { error, code, field } and the SDK reads
+            // `error` first; keep the same shape AND the route's verbatim text
+            // so a test asserting the production body is written against the
+            // route, not a fixture paraphrase.
+            error:
+              '`pr` must be an object with a positive integer `number` and an http(s) `url` of at most 2048 characters, without control characters, an optional `state` that is one of `open`, `merged`, or `closed`, and an optional `role` that is one of `review`, `verify`, `fix`, or null to clear',
+            code: 'invalid_metadata',
+            field: 'pr',
+          },
+          400,
+        );
+        return;
+      }
+      // Mirror upsertSessionPr's merge: an omitted state/role preserves the
+      // known entry's value (matched by number AND url), and role:null clears.
+      // The route matches on the canonical URL; the fixture uses exact equality
+      // because the bind URLs here are already canonical. A different URL is a
+      // different PR and carries nothing across (no known entry matches).
+      const known = prs.find((p) => p.number === number && p.url === url) as
+        | SessionPrWithRole
+        | undefined;
+      const mergedState =
+        state === 'open' || state === 'merged' || state === 'closed'
+          ? state
+          : known?.state;
+      const mergedRole: SessionPrRole | undefined =
+        role === undefined
+          ? known?.role
+          : role === 'review' || role === 'verify' || role === 'fix'
+            ? role
+            : undefined;
+      const entry: SessionPrWithRole = {
+        number,
+        url,
+        ...(mergedState ? { state: mergedState } : {}),
+        ...(mergedRole ? { role: mergedRole } : {}),
+      };
+      prs = [...prs.filter((p) => p.number !== number), entry];
+    }
+    scenario.sessions[index] = {
+      ...summary,
+      ...(displayName !== undefined ? { displayName } : {}),
+      prs,
+      updatedAt: now,
+    };
+    await json(route, {
+      sessionId,
+      ...(displayName !== undefined
+        ? { displayName }
+        : initialDisplayName !== undefined
+          ? { displayName: summary.displayName }
+          : {}),
+      prs,
+    });
+    return;
+  }
   if (method === 'POST' && path === '/session') {
-    await json(route, sessionEnvelope(scenario, { attached: false }));
+    const cwd = readStringField(body, 'cwd');
+    // The primary keeps ONE snapshot (scenario.goalSnapshot) on both listing
+    // surfaces, so a primary-targeted allocation returns the primary session
+    // rather than a second copy that could disagree with it.
+    const primaryCwd =
+      (scenario.capabilities.workspaces ?? []).find((w) => w.primary)?.cwd ??
+      scenario.workspaceCwd;
+    if (
+      cwd === undefined ||
+      cwd === scenario.workspaceCwd ||
+      cwd === primaryCwd
+    ) {
+      await json(route, sessionEnvelope(scenario, { attached: false }));
+      return;
+    }
+    // Mirror the real daemon: a session is allocated IN the requested
+    // workspace, with its own id and goal snapshot — not the primary's.
+    const ws = (scenario.capabilities.workspaces ?? []).find(
+      (w) => w.cwd === cwd,
+    );
+    if (!ws) {
+      await json(
+        route,
+        {
+          error:
+            'Workspace mismatch: daemon is bound to the registered workspaces; none matched the requested workspace.',
+          code: 'workspace_mismatch',
+        },
+        400,
+      );
+      return;
+    }
+    if (!ws.trusted) {
+      await json(
+        route,
+        { error: 'Workspace is not trusted.', code: 'untrusted_workspace' },
+        403,
+      );
+      return;
+    }
+    const sessionId = `sess-alloc-${scenario.allocatedSessions.length + 1}`;
+    scenario.allocatedSessions.push({
+      sessionId,
+      workspaceCwd: cwd,
+      displayName: null,
+      snapshot: { v: 2, goal: null, activity: 'idle' },
+    });
+    await json(route, {
+      sessionId,
+      workspaceCwd: cwd,
+      attached: false,
+      clientId: scenario.clientId,
+      createdAt: now,
+      hasActivePrompt: false,
+    });
+    return;
+  }
+  const workspaceGoalsMatch = path.match(/^\/workspaces\/([^/]+)\/goals\/?$/);
+  if (method === 'GET' && workspaceGoalsMatch) {
+    const selector = decodeURIComponent(workspaceGoalsMatch[1]!);
+    // Gate on registration and trust like the real route, not on map
+    // membership: an advertised workspace with no goals lists empty, and an
+    // untrusted one is rejected even if the fixture gave it goals.
+    const ws = (scenario.capabilities.workspaces ?? []).find(
+      (w) => w.id === selector || w.cwd === selector,
+    );
+    if (!ws) {
+      await json(
+        route,
+        {
+          error:
+            'Workspace mismatch: the requested workspace is not registered with this daemon.',
+          code: 'workspace_mismatch',
+        },
+        400,
+      );
+      return;
+    }
+    if (!ws.trusted) {
+      await json(
+        route,
+        { error: 'Workspace is not trusted.', code: 'untrusted_workspace' },
+        403,
+      );
+      return;
+    }
+    // The primary workspace derives from scenario.goalSnapshot on BOTH
+    // surfaces (the real daemon reads one runtime); a map entry keyed by the
+    // primary id is ignored so the two listings can never disagree.
+    const entry = ws.primary ? undefined : scenario.goalsByWorkspace?.[ws.id];
+    const fixtureSnapshot = ws.primary
+      ? scenario.goalSnapshot
+      : entry?.snapshot;
+    const fixtureSessionId = ws.primary ? scenario.sessionId : entry?.sessionId;
+    const fixtureDisplayName = ws.primary
+      ? scenario.displayName
+      : (entry?.displayName ?? null);
+    const project = (
+      sessionId: string | undefined,
+      displayName: string | null,
+      snapshot: GoalSnapshotV2 | undefined,
+    ) => {
+      const goal = snapshot?.goal;
+      return snapshot && goal && goal.status !== 'complete'
+        ? [
+            {
+              sessionId,
+              displayName,
+              condition: goal.objective,
+              iterations: goal.turnCount,
+              setAt: goal.createdAt,
+              hasActivePrompt: snapshot.activity !== 'idle',
+              snapshot,
+            },
+          ]
+        : [];
+    };
+    // Sessions allocated into this workspace by POST /session carry their
+    // own goals, exactly like the real route enumerating live sessions.
+    const goals = [
+      ...project(fixtureSessionId, fixtureDisplayName, fixtureSnapshot),
+      ...scenario.allocatedSessions
+        .filter((session) => session.workspaceCwd === ws.cwd)
+        .flatMap((session) =>
+          project(session.sessionId, session.displayName, session.snapshot),
+        ),
+    ].sort((a, b) => b.setAt - a.setAt);
+    await json(route, { v: 1, goals, droppedCount: 0 });
     return;
   }
   if (method === 'GET' && path === '/goals') {
@@ -1445,26 +2813,106 @@ async function handleDaemonRoute(
 
   const goalMatch = path.match(/^\/session\/([^/]+)\/goal\/?$/);
   if (goalMatch) {
+    // Resolve the target snapshot by session id so controlling a secondary
+    // goal does not mutate the primary's card (the real routes address the
+    // owning runtime). The primary session always derives from
+    // scenario.goalSnapshot — the map must not hold a second primary copy.
+    const sessionId = decodeURIComponent(goalMatch[1]!);
+    const wsEntry =
+      sessionId === scenario.sessionId
+        ? undefined
+        : Object.values(scenario.goalsByWorkspace ?? {}).find(
+            (entry) => entry.sessionId === sessionId,
+          );
+    const alloc = scenario.allocatedSessions.find(
+      (session) => session.sessionId === sessionId,
+    );
+    const snapshot = wsEntry
+      ? wsEntry.snapshot
+      : alloc
+        ? alloc.snapshot
+        : scenario.goalSnapshot;
     if (method === 'GET') {
-      await json(route, { snapshot: scenario.goalSnapshot });
+      await json(route, { snapshot });
       return;
     }
-    scenario.goalSnapshot = reduceMockGoal(
-      scenario.goalSnapshot,
-      body as GoalControlRequest,
-    );
-    await json(route, { snapshot: scenario.goalSnapshot });
+    const reduced = reduceMockGoal(snapshot, body as GoalControlRequest);
+    if (wsEntry) {
+      wsEntry.snapshot = reduced;
+    } else if (alloc) {
+      alloc.snapshot = reduced;
+    } else {
+      scenario.goalSnapshot = reduced;
+    }
+    await json(route, { snapshot: reduced });
     return;
   }
-  if (method === 'GET' && /^\/session\/[^/]+\/status\/?$/.test(path)) {
+  const statusMatch = path.match(/^\/session\/([^/]+)\/status\/?$/);
+  if (method === 'GET' && statusMatch) {
     // The real route answers with a flat `DaemonSessionSummary`; a `{v, state}`
     // envelope leaves every field the client reads (workspaceCwd, displayName,
     // worktree, branch) undefined, so session metadata restoration silently
     // does nothing in every scenario.
+    const statusSessionId = decodeURIComponent(statusMatch[1]!);
+    const statusAlloc = scenario.allocatedSessions.find(
+      (session) => session.sessionId === statusSessionId,
+    );
+    // The daemon hydrates persisted bindings into this response as well. The
+    // identity fields must come from the same addressed entry: answering a
+    // secondary session's bindings under the primary's sessionId defeats the
+    // client's cross-session guard and folds foreign bindings into the current
+    // summary.
+    const statusEntry = scenario.sessions?.find(
+      (session) => session.sessionId === statusSessionId,
+    );
     await json(route, {
-      sessionId: scenario.sessionId,
+      // Branch on the addressed entry rather than a ?? chain: an allocated
+      // session's displayName is legitimately null, and falling through would
+      // answer the primary's name under the new session's id.
+      sessionId: statusAlloc
+        ? statusAlloc.sessionId
+        : statusEntry
+          ? statusEntry.sessionId
+          : scenario.sessionId,
+      workspaceCwd: statusAlloc
+        ? statusAlloc.workspaceCwd
+        : statusEntry
+          ? statusEntry.workspaceCwd
+          : scenario.workspaceCwd,
+      displayName: statusAlloc
+        ? statusAlloc.displayName
+        : statusEntry
+          ? statusEntry.displayName
+          : scenario.displayName,
+      ...(statusEntry?.prs ? { prs: statusEntry.prs } : {}),
+      ...(statusEntry?.parentSessionId
+        ? { parentSessionId: statusEntry.parentSessionId }
+        : {}),
+    });
+    return;
+  }
+  const statsMatch = path.match(/^\/session\/([^/]+)\/stats\/?$/);
+  if (method === 'GET' && statsMatch) {
+    // The composer reads session usage in the background. A mock session makes
+    // no model API calls, so it reports zero usage and the reading renders
+    // nothing; specs that exercise the reading override this route with their
+    // own totals.
+    await json(route, {
+      v: 1,
+      sessionId: decodeURIComponent(statsMatch[1] ?? ''),
       workspaceCwd: scenario.workspaceCwd,
-      displayName: scenario.displayName,
+      sessionStartTimeMs: Date.now() - 60_000,
+      durationMs: 60_000,
+      promptCount: 0,
+      models: {},
+      tools: {
+        totalCalls: 0,
+        totalSuccess: 0,
+        totalFail: 0,
+        totalDurationMs: 0,
+        byName: {},
+      },
+      files: { totalLinesAdded: 0, totalLinesRemoved: 0 },
     });
     return;
   }
@@ -1542,6 +2990,62 @@ async function handleDaemonRoute(
       await json(route, sessionArtifactsEnvelope(scenario, sessionId));
       return;
     }
+    if (action === 'transcript') {
+      const cursor = searchParams.get('cursor');
+      // The daemon refuses a cursor sent with a direction or an anchor: the
+      // cursor already carries both. Answer the same way, so a client that
+      // sends the pair fails here rather than only against a real daemon.
+      if (
+        cursor &&
+        (searchParams.has('direction') ||
+          searchParams.has('beforeRecordId') ||
+          searchParams.has('atRecordId'))
+      ) {
+        await json(
+          route,
+          {
+            error: 'Invalid transcript cursor and anchor combination',
+            code: 'invalid_transcript_cursor',
+          },
+          400,
+        );
+        return;
+      }
+      const configured = scenario.transcriptPage;
+      let page: MockTranscriptPage | undefined = configured;
+      if (cursor) {
+        const entry = configured?.older?.[cursor];
+        if (entry && 'status' in entry) {
+          let failed = failedTranscriptReads.get(scenario);
+          if (!failed) {
+            failed = new Set();
+            failedTranscriptReads.set(scenario, failed);
+          }
+          if (!entry.then || !failed.has(cursor)) {
+            failed.add(cursor);
+            await json(
+              route,
+              { error: 'Transcript page is unavailable' },
+              entry.status,
+            );
+            return;
+          }
+          page = entry.then;
+        } else {
+          page = entry;
+        }
+      }
+      await json(route, {
+        v: 1,
+        sessionId,
+        events: page?.events ?? [],
+        hasMore: page?.hasMore ?? false,
+        ...(page?.nextCursor !== undefined
+          ? { nextCursor: page.nextCursor }
+          : {}),
+      });
+      return;
+    }
     if (action === 'prompt') {
       if (!isPromptRequest(body)) {
         await badRequest(route, 'Invalid prompt request.');
@@ -1589,6 +3093,26 @@ async function handleDaemonRoute(
         sessionId,
         availableCommands: [],
         availableSkills: [],
+        ...(scenario.supportedCommands ?? {}),
+      });
+      return;
+    }
+    if (action === 'tasks') {
+      await json(route, {
+        v: 1,
+        sessionId,
+        now: Date.now(),
+        tasks: scenario.workflowTasks ?? [],
+      });
+      return;
+    }
+    if (action === 'saved-workflows') {
+      const detail = scenario.savedWorkflowDetails?.[extra];
+      await json(route, {
+        v: 1,
+        sessionId,
+        name: extra,
+        workflow: detail ? { v: 1, sessionId, name: extra, ...detail } : null,
       });
       return;
     }
@@ -1605,7 +3129,56 @@ async function handleDaemonRoute(
     if (action === 'config-option') {
       const configId = readStringField(body, 'configId');
       const value = readStringField(body, 'value');
-      if (configId !== 'reasoning_effort' || !value) {
+      const persist = getRecordValue(body, 'persist');
+      const persistIfUnset = getRecordValue(body, 'persistIfUnset');
+      if (configId === 'workflow_mode') {
+        const currentConfigOptions = Array.isArray(scenario.state.configOptions)
+          ? scenario.state.configOptions
+          : [];
+        const workflow = currentConfigOptions.find(
+          (option) => isRecord(option) && option['id'] === configId,
+        );
+        const metadata = getRecordValue(
+          getRecordValue(workflow, '_meta'),
+          'qwen.workflowMode',
+        );
+        if (
+          (value !== 'on' && value !== 'off') ||
+          persist !== undefined ||
+          persistIfUnset !== undefined ||
+          !isRecord(metadata) ||
+          typeof metadata['available'] !== 'boolean' ||
+          (value === 'on' && !metadata['available'])
+        ) {
+          await badRequest(route, 'Unsupported workflow mode request.');
+          return;
+        }
+        const configOptions = currentConfigOptions.map((option) =>
+          isRecord(option) && option['id'] === configId
+            ? {
+                ...option,
+                currentValue: value,
+                _meta: {
+                  ...(isRecord(option['_meta']) ? option['_meta'] : {}),
+                  'qwen.workflowMode': {
+                    ...metadata,
+                    effective: value === 'on' && metadata['available'],
+                  },
+                },
+              }
+            : option,
+        );
+        scenario.state.configOptions = configOptions;
+        await json(route, { configOptions, persisted: true });
+        return;
+      }
+      if (
+        configId !== 'reasoning_effort' ||
+        !value ||
+        (persist !== undefined && typeof persist !== 'boolean') ||
+        (persistIfUnset !== undefined && typeof persistIfUnset !== 'boolean') ||
+        (persistIfUnset === true && persist !== undefined)
+      ) {
         await badRequest(route, 'Invalid config-option request.');
         return;
       }
@@ -1618,23 +3191,47 @@ async function handleDaemonRoute(
       const allowedValues = isRecord(reasoningOption)
         ? reasoningOption['options']
         : undefined;
+      const reasoningMeta = isRecord(reasoningOption)
+        ? getRecordValue(reasoningOption, '_meta')
+        : undefined;
+      const qwenReasoningMeta = isRecord(reasoningMeta)
+        ? getRecordValue(reasoningMeta, 'qwenCode/reasoning')
+        : undefined;
+      const defaultEffort = isRecord(qwenReasoningMeta)
+        ? readStringField(qwenReasoningMeta, 'defaultEffort')
+        : undefined;
+      const selectedValue =
+        value === 'default' && defaultEffort ? defaultEffort : value;
       if (
         !Array.isArray(allowedValues) ||
-        !allowedValues.some(
-          (option) =>
-            isRecord(option) && readStringField(option, 'value') === value,
-        )
+        ((value !== 'default' || !defaultEffort) &&
+          !allowedValues.some((option) => {
+            return (
+              isRecord(option) &&
+              readStringField(option, 'value') === selectedValue
+            );
+          }))
       ) {
         await badRequest(route, 'Unsupported config-option value.');
         return;
       }
       const configOptions = currentConfigOptions.map((option) =>
         isRecord(option) && option['id'] === configId
-          ? { ...option, currentValue: value }
+          ? { ...option, currentValue: selectedValue }
           : option,
       );
       scenario.state.configOptions = configOptions;
-      await json(route, { configOptions });
+      const persisted =
+        persist === true ||
+        (persistIfUnset === true &&
+          scenario.savedReasoningDefault === undefined &&
+          value !== 'none' &&
+          value !== 'default');
+      if (persisted) {
+        scenario.savedReasoningDefault =
+          value === 'default' ? undefined : value;
+      }
+      await json(route, { configOptions, persisted });
       return;
     }
     if (action === 'approval-mode') {
@@ -1710,6 +3307,60 @@ function sessionEnvelope(
   };
 }
 
+function standaloneOutputDirectory(sessionId: string): string {
+  return `/tmp/qwen-web-shell-standalone/${sessionId}`;
+}
+
+function standaloneSummary(
+  scenario: WebShellDaemonScenario,
+  sessionId: string,
+): DaemonStandaloneSessionSummary {
+  return {
+    sessionId,
+    workspaceCwd: standaloneOutputDirectory(sessionId),
+    sourceType: 'standalone',
+    context: { kind: 'standalone' },
+    createdAt: now,
+    updatedAt: now,
+    displayName: `Standalone ${scenario.standaloneSessions.length + 1}`,
+    clientCount: 1,
+    hasActivePrompt: false,
+    isArchived: false,
+  };
+}
+
+function standaloneSessionEnvelope(
+  scenario: WebShellDaemonScenario,
+  summary: DaemonStandaloneSessionSummary,
+  attached: boolean,
+): DaemonStandaloneSession {
+  return {
+    sessionId: summary.sessionId,
+    workspaceCwd: summary.workspaceCwd,
+    attached,
+    clientId: scenario.clientId,
+    createdAt: summary.createdAt ?? now,
+    hasActivePrompt: false,
+    sourceType: 'standalone',
+    context: { kind: 'standalone' },
+    projectlessOutputDirectory: standaloneOutputDirectory(summary.sessionId),
+    workingDirectory: { state: 'ready' },
+  };
+}
+
+function restoredStandaloneSessionEnvelope(
+  scenario: WebShellDaemonScenario,
+  summary: DaemonStandaloneSessionSummary,
+): DaemonRestoredStandaloneSession {
+  return {
+    ...standaloneSessionEnvelope(scenario, summary, true),
+    state: { ...scenario.state, displayName: summary.displayName },
+    compactedReplay: [],
+    liveJournal: [],
+    lastEventId: 0,
+  };
+}
+
 function restoredSessionEnvelope(
   scenario: WebShellDaemonScenario,
   sessionId: string,
@@ -1737,7 +3388,7 @@ function maxEventId(events: readonly DaemonEvent[]): number {
   return events.reduce((max, event) => Math.max(max, event.id ?? max), 0);
 }
 
-function promptIdFor(body: PromptRequest): string {
+export function promptIdFor(body: PromptRequest): string {
   const meta = body?._meta;
   if (meta && typeof meta['promptId'] === 'string') return meta['promptId'];
   return 'prompt-e2e';
@@ -1838,6 +3489,13 @@ function readStringField(body: unknown, key: string): string | undefined {
     : undefined;
 }
 
+function readStringArrayField(body: unknown, key: string): string[] {
+  const value = getRecordValue(body, key);
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
 function nextRevision(revision: string): string {
   const numeric = Number(revision);
   return Number.isSafeInteger(numeric) && numeric >= 0
@@ -1855,6 +3513,21 @@ function getRecordValue(body: unknown, key: string): unknown {
   return body[key];
 }
 
+// Mirrors the route's per-field resolution: a body own-property wins for that
+// field, the query fills the other. A present-but-non-string value (e.g. null)
+// must stay non-string so the caller refuses it instead of defaulting.
+function deleteSettingField(
+  body: unknown,
+  searchParams: URLSearchParams,
+  field: 'scope' | 'key',
+): string | undefined {
+  const raw =
+    isRecord(body) && Object.prototype.hasOwnProperty.call(body, field)
+      ? body[field]
+      : searchParams.get(field);
+  return typeof raw === 'string' ? raw : undefined;
+}
+
 function isRecord(body: unknown): body is Record<string, unknown> {
   return typeof body === 'object' && body !== null;
 }
@@ -1862,17 +3535,7 @@ function isRecord(body: unknown): body is Record<string, unknown> {
 function workspaceMcp(
   scenario: WebShellDaemonScenario,
 ): DaemonWorkspaceMcpStatus {
-  return {
-    v: 1,
-    workspaceCwd: scenario.workspaceCwd,
-    initialized: true,
-    discoveryState: 'completed',
-    servers: [],
-    errors: [],
-    clientCount: 0,
-    budgetMode: 'off',
-    budgets: [],
-  };
+  return scenario.mcp;
 }
 
 function workspaceMcpTools(

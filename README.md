@@ -1,41 +1,32 @@
-> [!WARNING]
-> ## End of Life
->
-> **This project has reached end of life and is no longer maintained.**
->
-> A final release aligned with the latest upstream version will be published
-> when possible. After that, no further updates, bug fixes, or support are
-> planned. Existing releases remain available as-is.
-
 # Qwen Code Termux
 
 > Native Qwen Code CLI for **Termux / Android ARM64**.
 > This fork tracks upstream [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) closely and carries only the Android/Termux compatibility delta needed to package and run it.
 
-[![npm termux](https://img.shields.io/npm/v/@mmmbuto/qwen-code-termux?style=flat-square&logo=npm)](https://www.npmjs.com/package/@mmmbuto/qwen-code-termux)
-[![latest release](https://img.shields.io/github/v/release/DioNanos/qwen-code-termux?style=flat-square)](https://github.com/DioNanos/qwen-code-termux/releases/latest)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](./LICENSE)
+[![latest release](https://img.shields.io/github/v/release/kutasekkoziolkah/qwen-code-termux?style=flat-square)](https://github.com/kutasekkoziolkah/qwen-code-termux/releases/latest)
+[![license](https://img.shields.io/badge/license-Apache--2.0?style=flat-square)](./LICENSE)
 
-## Install
+- Upstream baseline: [`QwenLM/qwen-code` v0.30.9](https://github.com/QwenLM/qwen-code/releases/tag/v0.30.9)
+- Latest release: [releases/latest](https://github.com/kutasekkoziolkah/qwen-code-termux/releases/latest)
+- Package: `@kutasekkoziolkah/qwen-code-termux` (GitHub Releases tarball)
 
-### Termux (Android ARM64)
+## Install (Termux / Android ARM64)
 
 ```bash
 pkg update && pkg upgrade -y
 pkg install nodejs-lts -y
 pkg install termux-api -y   # optional, only for TTS notifications
 npm install -g \
-  --allow-scripts=@mmmbuto/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp \
-  @mmmbuto/qwen-code-termux@latest
+  --allow-scripts=@kutasekkoziolkah/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp \
+  ./qwen-code-termux-*.tgz
 hash -r
 qwen --version
 ```
 
 npm 12 blocks install scripts by default. The narrow allowlist above permits
-only the fork's reviewed wrapper repair and its two native Termux dependency
-installers. If npm 12 previously installed the package without running those
-scripts, rerun the same command; do not replace the allowlist with a blanket
-script override.
+only the fork package and its two native Termux dependency installers. If npm
+previously installed the package without running those scripts, rerun the same
+command; do not replace the allowlist with a blanket override.
 
 Requirements:
 
@@ -44,9 +35,9 @@ Requirements:
 - Termux from F-Droid (Google Play build is outdated)
 - Node.js >= 22
 
-### Other platforms
+The release tarball is attached to the [GitHub Release](https://github.com/kutasekkoziolkah/qwen-code-termux/releases/latest) with a `SHA256SUMS` checksum. Download the `qwen-code-termux-*.tgz` file and install it with the command above.
 
-Use upstream:
+On other platforms use upstream:
 
 ```bash
 npm install -g @qwen-code/qwen-code
@@ -58,7 +49,7 @@ What this fork does:
 
 - tracks upstream Qwen Code release by release
 - preserves only the Android/Termux compatibility delta upstream does not ship
-- publishes a Termux-ready npm package and GitHub release assets
+- publishes a Termux-ready tarball on GitHub Releases
 - maintains a small, verifiable patch surface (`scripts/check-termux-patches.sh`)
 
 What this fork does not do:
@@ -75,11 +66,11 @@ What this fork does not do:
 - base64 polyfills (`btoa` / `atob`) for older Android Node builds
 - `tts_notification` tool backed by `termux-tts-speak` (requires `termux-api`)
 - `DEP0169` (`url.parse` deprecation) warning suppression in the CLI entry point
-- install / update commands point users at `@mmmbuto/qwen-code-termux`
+- install / update commands point users at `@kutasekkoziolkah/qwen-code-termux`
 - managed background npm updates remain pinned to the fork package
 - when npm lifecycle scripts are authorized, `postinstall` safely moves an exact orphaned upstream standalone wrapper out of PATH after the npm launcher is ready; the original is retained as `qwen.qwen-code-termux-orphan`
 - `prepare-termux` skips husky and the bundle step inside Termux
-- npm package metadata published under `@mmmbuto/qwen-code-termux`
+- package metadata published under `@kutasekkoziolkah/qwen-code-termux` (GitHub Releases tarball, no npm registry publish)
 
 Fork delta is verifiable end-to-end with:
 
@@ -95,22 +86,17 @@ with `type -a qwen`.
 
 ## Releases and Updates
 
-- Latest GitHub release: [releases/latest](https://github.com/DioNanos/qwen-code-termux/releases/latest)
-- Upstream baseline: [`QwenLM/qwen-code` v0.22.2](https://github.com/QwenLM/qwen-code/releases/tag/v0.22.2), packaged as `0.22.2-termux`
-- npm package: [`@mmmbuto/qwen-code-termux`](https://www.npmjs.com/package/@mmmbuto/qwen-code-termux)
-- **This fork is end-of-life**: `0.22.2-termux` is the final release; no further upstream syncs or Termux updates are planned.
+- Latest GitHub release: [releases/latest](https://github.com/kutasekkoziolkah/qwen-code-termux/releases/latest)
+- Upstream baseline: [`QwenLM/qwen-code` v0.30.9](https://github.com/QwenLM/qwen-code/releases/tag/v0.30.9), packaged as `0.30.9-termux`
 
 Maintainer publish flow:
 
-- merge upstream release tag into `develop`
+- merge upstream release tag into `develop` (or the maintenance branch)
 - verify the Termux delta with `scripts/check-termux-patches.sh`
-- build, bundle, prepare:package, smoke `qwen --version`
-- promote the tested commit to clean GitHub `main` and wait for Termux CI
-- stage the exact audited npm tarball on `next`
-- install that registry version on a real Termux device with the narrow script
-  allowlist, then promote the same version to `latest`
-- publish the GitHub release from `main` with the exact tarball and checksum
-- add the verified on-device report to the release documentation
+- push the tagged commit to the repository
+- run the **Termux Release** workflow with the tag (it builds, packs, and uploads the tarball + checksum to the GitHub Release)
+- install that tarball on a real Termux device with the narrow script allowlist,
+  then confirm the release
 
 ## Authentication
 

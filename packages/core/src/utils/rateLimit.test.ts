@@ -5,9 +5,13 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import Anthropic from '@anthropic-ai/sdk';
 import {
+  formatRetryErrorSummary,
   getRateLimitErrorDetails,
   getRateLimitRetryDelayMs,
+  getStreamRateLimitRetryPolicy,
+  isAuthUnavailable503Error,
   isRateLimitError,
 } from './rateLimit.js';
 import type { StructuredError } from '../core/turn.js';
@@ -82,6 +86,125 @@ describe('isRateLimitError — detection paths', () => {
     expect(isRateLimitError(null)).toBe(false);
     expect(isRateLimitError(undefined)).toBe(false);
     expect(isRateLimitError('500')).toBe(false);
+  });
+});
+
+describe('isRateLimitError — statusless provider errors', () => {
+  const throttleMessage = JSON.stringify({
+    message:
+      'Too many requests, please wait before trying again. You have sent too many requests.  Wait before trying again.',
+  });
+
+  it.each([
+    [
+      'api_error',
+      'Streaming error: 404: Rate limit exceeded on Anthropic API.',
+      false,
+    ],
+    ['api_error', 'Streaming error: 404: Model not found.', false],
+    ['api_error', 'Streaming error: 404: Account quota exceeded.', false],
+    [
+      'api_error',
+      'Invalid prompt containing Rate limit exceeded on Anthropic API.',
+      false,
+    ],
+    [
+      'authentication_error',
+      'Streaming error: 404: Rate limit exceeded on Anthropic API.',
+      false,
+    ],
+    ['invalid_request_error', throttleMessage, true],
+    [
+      'invalid_request_error',
+      'Too many requests, please wait before trying again.',
+      true,
+    ],
+    [
+      'invalid_request_error',
+      JSON.stringify({
+        message: 'Too many requests are not permitted for this key',
+      }),
+      false,
+    ],
+    ['rate_limit_error', 'Rate limit reached', true],
+    ['overloaded_error', 'Overloaded', true],
+    ['invalid_request_error', 'Invalid messages parameter', false],
+    ['authentication_error', throttleMessage, false],
+    ['billing_error', throttleMessage, false],
+    ['invalid_request_error', 'Please try again with a valid model', false],
+    [
+      'invalid_request_error',
+      'Invalid prompt containing Too many requests',
+      false,
+    ],
+  ])(
+    'detects actual SDK SSE %s / %s as %s',
+    async (type, message, expected) => {
+      const response = new Response(
+        `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type, message } })}\n\n`,
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+      let error: unknown;
+      try {
+        const client = new Anthropic({
+          apiKey: 'test-key',
+          maxRetries: 0,
+          fetch: vi.fn().mockResolvedValue(response),
+        });
+        const stream = await client.messages.create({
+          model: 'test-model',
+          max_tokens: 16,
+          messages: [{ role: 'user', content: 'test' }],
+          stream: true,
+        });
+        for await (const _chunk of stream) {
+          // This response contains only an error event.
+        }
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toHaveProperty('status', 429);
+      expect(isRateLimitError(error)).toBe(expected);
+    },
+  );
+
+  it.each(['rate_limit_error', 'overloaded_error'])(
+    'detects structured %s without a status',
+    (type) => {
+      expect(
+        isRateLimitError({
+          error: { type, message: 'Temporarily unavailable' },
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it('keeps explicit non-retryable numeric status authoritative', () => {
+    expect(
+      isRateLimitError({
+        status: 401,
+        error: { type: 'rate_limit_error', message: throttleMessage },
+      }),
+    ).toBe(false);
+    expect(
+      isRateLimitError({
+        status: 404,
+        error: {
+          type: 'api_error',
+          message:
+            'Streaming error: 404: Rate limit exceeded on Anthropic API.',
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it('does not retry an unstructured message just because it mentions throttling', () => {
+    expect(
+      isRateLimitError(
+        new Error('Too many requests, please wait before trying again.'),
+      ),
+    ).toBe(false);
   });
 });
 
@@ -195,6 +318,30 @@ describe('rate-limit retry diagnostics', () => {
     });
   });
 
+  it('decodes statusless SSE throttle details for diagnostics', () => {
+    const providerMessage =
+      'Too many requests, please wait before trying again. You have sent too many requests. Wait before trying again.';
+    const error = new Error(
+      JSON.stringify({
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          message: JSON.stringify({ message: providerMessage }),
+        },
+      }),
+    );
+
+    expect(getRateLimitErrorDetails(error)).toEqual({
+      providerCode: 'invalid_request_error',
+      // The same value again on its own field: `providerCode` is the collapsed
+      // `code ?? type`, so a body carrying both would otherwise hide the type
+      // from the classifier's permanence guard.
+      providerType: 'invalid_request_error',
+      providerMessage,
+      transport: 'unknown',
+    });
+  });
+
   it('should extract request id from top-level nested JSON error messages', () => {
     const error = new Error(
       '{"request_id":"req-123","error":{"code":"429","message":"Throttling: TPM limit reached"}}',
@@ -278,6 +425,50 @@ describe('rate-limit retry diagnostics', () => {
         error,
       }),
     ).toBe(300_000);
+  });
+
+  it('supports jitter and separate Retry-After ceiling when configured', () => {
+    expect(
+      getRateLimitRetryDelayMs(1, {
+        initialDelayMs: 15_000,
+        maxDelayMs: 60_000,
+        jitterRatio: 0.25,
+        random: () => 0,
+      }),
+    ).toBe(11_250);
+    expect(
+      getRateLimitRetryDelayMs(1, {
+        initialDelayMs: 15_000,
+        maxDelayMs: 60_000,
+        jitterRatio: 0.25,
+        random: () => 1,
+      }),
+    ).toBe(18_750);
+    // Upper jitter stays clamped at maxDelayMs.
+    expect(
+      getRateLimitRetryDelayMs(3, {
+        initialDelayMs: 15_000,
+        maxDelayMs: 60_000,
+        jitterRatio: 0.25,
+        random: () => 1,
+      }),
+    ).toBe(60_000);
+
+    // Explicit Retry-After honors retryAfterMaxDelayMs above exponential maxDelayMs without jitter.
+    const retryAfterError = Object.assign(new Error('Too many requests'), {
+      status: 429,
+      headers: { 'retry-after': '180' },
+    });
+    expect(
+      getRateLimitRetryDelayMs(1, {
+        initialDelayMs: 15_000,
+        maxDelayMs: 60_000,
+        retryAfterMaxDelayMs: 300_000,
+        jitterRatio: 0.25,
+        random: () => 0,
+        error: retryAfterError,
+      }),
+    ).toBe(180_000);
   });
 
   it('should read Retry-After from response headers', () => {
@@ -450,5 +641,95 @@ describe('rate-limit retry diagnostics', () => {
         error,
       }),
     ).toBe(60_000);
+  });
+});
+
+describe('auth-unavailable 503 narrowing', () => {
+  const authUnavailable503 = () =>
+    Object.assign(
+      new Error(
+        '503 auth_unavailable: no auth available (providers=antigravity; last upstream error: 404 NOT_FOUND)',
+      ),
+      { status: 503 },
+    );
+
+  it('detects auth_unavailable 503 and nested permanent 4xx', () => {
+    expect(isAuthUnavailable503Error(authUnavailable503())).toBe(true);
+    expect(
+      isAuthUnavailable503Error(
+        Object.assign(new Error('503: upstream rejected'), {
+          status: 503,
+          message: 'upstream 503; last upstream error: 401 UNAUTHORIZED',
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isAuthUnavailable503Error(
+        Object.assign(new Error('no auth available for provider pool'), {
+          status: 503,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it('does not match ordinary transient 503 or 429', () => {
+    expect(
+      isAuthUnavailable503Error(
+        Object.assign(new Error('503 UNAVAILABLE: service overloaded'), {
+          status: 503,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isAuthUnavailable503Error(
+        Object.assign(new Error('429 Too Many Requests'), { status: 429 }),
+      ),
+    ).toBe(false);
+    expect(
+      isAuthUnavailable503Error(
+        Object.assign(new Error('auth_unavailable'), { status: 500 }),
+      ),
+    ).toBe(false);
+  });
+
+  it('narrows only auth-unavailable 503 retry budgets and delays', () => {
+    const options = {
+      maxRetries: 10,
+      initialDelayMs: 60_000,
+      maxDelayMs: 300_000,
+    };
+    expect(
+      getStreamRateLimitRetryPolicy(authUnavailable503(), options),
+    ).toEqual({
+      maxRetries: 2,
+      initialDelayMs: 15_000,
+      maxDelayMs: 30_000,
+    });
+    expect(
+      getStreamRateLimitRetryPolicy(
+        Object.assign(new Error('503 UNAVAILABLE'), { status: 503 }),
+        options,
+      ),
+    ).toEqual(options);
+    // Never loosens shorter caller-configured bounds.
+    expect(
+      getStreamRateLimitRetryPolicy(authUnavailable503(), {
+        maxRetries: 1,
+        initialDelayMs: 3_000,
+        maxDelayMs: 5_000,
+      }),
+    ).toEqual({ maxRetries: 1, initialDelayMs: 3_000, maxDelayMs: 5_000 });
+  });
+
+  it('formats a concise summary retaining status and reason', () => {
+    const summary = formatRetryErrorSummary(authUnavailable503());
+    expect(summary).toContain('503');
+    expect(summary).toContain('auth_unavailable');
+    expect(summary).not.toContain('\n');
+    expect(
+      formatRetryErrorSummary(
+        Object.assign(new Error('line one\nline two'), { status: 503 }),
+      ),
+    ).toBe('HTTP 503: line one line two');
   });
 });

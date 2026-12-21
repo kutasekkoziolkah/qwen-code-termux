@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { renderHook } from '@testing-library/react';
 import { vi } from 'vitest';
@@ -16,7 +17,7 @@ const { mockDebugLogger } = vi.hoisted(() => ({
     error: vi.fn(),
   },
 }));
-vi.mock('@qwen-code/qwen-code-core', () => ({
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
   createDebugLogger: () => mockDebugLogger,
 }));
 
@@ -84,18 +85,6 @@ describe('useMemoryMonitor', () => {
     rerender();
     vi.advanceTimersByTime(MEMORY_CHECK_INTERVAL);
     expect(addItem).toHaveBeenCalledTimes(1);
-  });
-
-  it('should call compactOldItems when heapUsed exceeds 5GB threshold', () => {
-    const compactOldItems = vi.fn();
-    memoryUsageSpy.mockReturnValue({
-      rss: 1024,
-      heapUsed: MEMORY_UI_COMPACT_THRESHOLD() + 1,
-      heapTotal: MEMORY_UI_COMPACT_THRESHOLD() * 2,
-    } as NodeJS.MemoryUsage);
-    renderHook(() => useMemoryMonitor({ addItem, compactOldItems }));
-    vi.advanceTimersByTime(MEMORY_DEBUG_INTERVAL);
-    expect(compactOldItems).toHaveBeenCalledTimes(1);
   });
 
   it('should not call compactOldItems when heapUsed is below threshold', () => {

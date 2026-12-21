@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { GenerateContentResponse } from '@google/genai';
-import { setToolCallPreparations } from '@qwen-code/qwen-code-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolCallEmitter } from './emitters/tool-call-emitter.js';
 import { ToolCallPreparationTracker } from './tool-call-preparation-tracker.js';
@@ -26,13 +24,9 @@ describe('ToolCallPreparationTracker', () => {
 
   it('emits a preparation once and does not discard it after resolution', async () => {
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'call-1', toolName: 'read_file' },
-    ]);
 
-    await tracker.observe(response);
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
 
     expect(emitStart).toHaveBeenCalledTimes(1);
     expect(emitStart).toHaveBeenCalledWith({
@@ -51,15 +45,29 @@ describe('ToolCallPreparationTracker', () => {
     expect(emitPreparationDiscarded).not.toHaveBeenCalled();
   });
 
+  it('reports a tool call as soon as one starts, before its frame is emitted', () => {
+    emitStart.mockReturnValue(new Promise(() => {}));
+    const tracker = new ToolCallPreparationTracker(emitter);
+
+    expect(tracker.hasToolCall).toBe(false);
+    void tracker.prepare({ callId: 'call-1', toolName: 'write_file' });
+    expect(tracker.hasToolCall).toBe(true);
+  });
+
+  it('forgets its tool calls only when the whole attempt is discarded', async () => {
+    const tracker = new ToolCallPreparationTracker(emitter);
+    await tracker.prepare({ callId: 'call-1', toolName: 'write_file' });
+
+    await tracker.discard();
+    expect(tracker.hasToolCall).toBe(true);
+    await tracker.discard(true);
+    expect(tracker.hasToolCall).toBe(false);
+  });
+
   it('discards every unresolved preparation exactly once', async () => {
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'call-1', toolName: 'read_file' },
-      { callId: 'call-2', toolName: 'shell' },
-    ]);
-
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
+    await tracker.prepare({ callId: 'call-2', toolName: 'shell' });
     await tracker.discard();
     await tracker.discard();
 
@@ -71,12 +79,7 @@ describe('ToolCallPreparationTracker', () => {
 
   it('discards a resolved preparation when the stream attempt is abandoned', async () => {
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'call-1', toolName: 'read_file' },
-    ]);
-
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
     tracker.resolve([
       { id: 'call-1', name: 'read_file', args: { file_path: 'a.sql' } },
     ]);
@@ -91,12 +94,7 @@ describe('ToolCallPreparationTracker', () => {
 
   it('keeps preparations unresolved for missing or empty function call IDs', async () => {
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'call-1', toolName: 'read_file' },
-    ]);
-
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
     tracker.resolve([
       { id: undefined, name: 'read_file', args: {} },
       { id: '', name: 'read_file', args: {} },
@@ -116,13 +114,8 @@ describe('ToolCallPreparationTracker', () => {
       .mockRejectedValueOnce(cleanupError)
       .mockResolvedValueOnce(undefined);
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'call-1', toolName: 'read_file' },
-      { callId: 'call-2', toolName: 'shell' },
-    ]);
-
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'call-1', toolName: 'read_file' });
+    await tracker.prepare({ callId: 'call-2', toolName: 'shell' });
 
     await expect(tracker.discard()).rejects.toBe(cleanupError);
     expect(emitPreparationDiscarded.mock.calls).toEqual([
@@ -136,13 +129,8 @@ describe('ToolCallPreparationTracker', () => {
   it('does not retry a preparation when the emitter suppresses its start', async () => {
     emitStart.mockResolvedValue(false);
     const tracker = new ToolCallPreparationTracker(emitter);
-    const response = new GenerateContentResponse();
-    setToolCallPreparations(response, [
-      { callId: 'todo-1', toolName: 'TodoWrite' },
-    ]);
-
-    await tracker.observe(response);
-    await tracker.observe(response);
+    await tracker.prepare({ callId: 'todo-1', toolName: 'TodoWrite' });
+    await tracker.prepare({ callId: 'todo-1', toolName: 'TodoWrite' });
     await tracker.discard();
 
     expect(emitStart).toHaveBeenCalledTimes(1);

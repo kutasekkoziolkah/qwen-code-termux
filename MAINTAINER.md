@@ -1,10 +1,9 @@
 # Maintainer
 
-Qwen Code Termux is maintained by **Davide A. Guglielmi** (GitHub:
-[DioNanos](https://github.com/DioNanos)) as the porting / distribution
-maintainer for Android ARM64 (Termux).
+Qwen Code Termux is maintained by [kutasekkoziolkah](https://github.com/kutasekkoziolkah)
+as the Android ARM64 / Termux port and distribution of Qwen Code.
 
-This is **not** an independent fork — Qwen Code Termux tracks
+This is **not** an independent fork: Qwen Code Termux tracks
 [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) closely and carries
 only the Android/Termux compatibility delta needed to run it on Termux.
 
@@ -25,21 +24,13 @@ Out of scope here:
 
 ## Reporting
 
-| Channel                                      | Where                                                                     |
-| -------------------------------------------- | ------------------------------------------------------------------------- |
-| Termux/Android bug reports, PRs              | [DioNanos/qwen-code-termux](https://github.com/DioNanos/qwen-code-termux) |
-| Generic Qwen Code bugs (not Termux-specific) | [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code)                   |
-| Security disclosures (Termux fork)           | [`SECURITY.md`](./SECURITY.md) — `security@mmmbuto.com`                   |
-| General contact                              | `dev@mmmbuto.com`                                                         |
+| Channel                                      | Where                                                               |
+| -------------------------------------------- | ------------------------------------------------------------------- |
+| Termux/Android bug reports, PRs              | [kutasekkoziolkah/qwen-code-termux](https://github.com/kutasekkoziolkah/qwen-code-termux) |
+| Generic Qwen Code bugs (not Termux-specific) | [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code)              |
 
 When reporting a Termux bug, please include: device, Android version, Termux
 build (Classic or F-Droid), Node.js version, and `qwen --version`.
-
-## Identity
-
-- Profile: [github.com/DioNanos](https://github.com/DioNanos)
-- Project hub: [mmmbuto.com](https://mmmbuto.com)
-- Maintainer page and dev journal: [dev.mmmbuto.com](https://dev.mmmbuto.com)
 
 ## License
 

@@ -28,10 +28,11 @@ function isCoreProductionFile(filename) {
 }
 
 const CORE_PACKAGE_SPECIFIER = '@qwen-code/qwen-code-core';
-// The package exports map ("./src/*", "./dist/*") also exposes the root
+// The package exports map ("./*", "./src/*", "./dist/*") also exposes the root
 // barrel through these self-reference subpaths.
-const CORE_BARREL_SPECIFIERS = new Set([
+export const CORE_BARREL_SPECIFIERS = new Set([
   CORE_PACKAGE_SPECIFIER,
+  `${CORE_PACKAGE_SPECIFIER}/index.js`,
   `${CORE_PACKAGE_SPECIFIER}/src/index.js`,
   `${CORE_PACKAGE_SPECIFIER}/src/index.ts`,
   `${CORE_PACKAGE_SPECIFIER}/dist/index.js`,
@@ -130,6 +131,64 @@ export default {
       ExportAllDeclaration: checkSource,
       ImportExpression: checkDynamicImport,
       TSImportType: checkTSImportType,
+    };
+  },
+};
+
+export const noCoreRootBarrelTypeSideEffect = {
+  meta: {
+    type: 'problem',
+    docs: {
+      description:
+        'Disallow inline-type-only core root imports/exports that emit runtime side-effect imports under verbatimModuleSyntax.',
+    },
+    schema: [],
+    messages: {
+      noCoreRootBarrelTypeSideEffect:
+        "Use declaration-level `import type` / `export type` for '@qwen-code/qwen-code-core'. With verbatimModuleSyntax, inline `import { type X }` leaves a runtime side-effect import that evaluates the full core barrel (#10908).",
+    },
+  },
+
+  create(context) {
+    return {
+      ImportDeclaration(node) {
+        if (
+          node.importKind !== 'type' &&
+          node.source &&
+          typeof node.source.value === 'string' &&
+          CORE_BARREL_SPECIFIERS.has(node.source.value) &&
+          node.specifiers.length > 0 &&
+          node.specifiers.every(
+            (specifier) =>
+              specifier.type === 'ImportSpecifier' &&
+              specifier.importKind === 'type',
+          )
+        ) {
+          context.report({
+            node,
+            messageId: 'noCoreRootBarrelTypeSideEffect',
+          });
+        }
+      },
+      ExportNamedDeclaration(node) {
+        if (
+          node.exportKind !== 'type' &&
+          node.source &&
+          typeof node.source.value === 'string' &&
+          CORE_BARREL_SPECIFIERS.has(node.source.value) &&
+          node.specifiers.length > 0 &&
+          node.specifiers.every(
+            (specifier) =>
+              specifier.type === 'ExportSpecifier' &&
+              specifier.exportKind === 'type',
+          )
+        ) {
+          context.report({
+            node,
+            messageId: 'noCoreRootBarrelTypeSideEffect',
+          });
+        }
+      },
     };
   },
 };

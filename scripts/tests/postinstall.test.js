@@ -187,7 +187,7 @@ describe('Termux postinstall', () => {
       prefix,
       'lib',
       'node_modules',
-      '@mmmbuto',
+      '@kutasekkoziolkah',
       'qwen-code-termux',
       'cli-entry.js',
     );

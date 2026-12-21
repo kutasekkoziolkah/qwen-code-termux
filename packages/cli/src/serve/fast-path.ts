@@ -4,26 +4,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  InvalidExecutionSandboxConfigError,
+  validateExecutionSandboxSelection,
+} from '@qwen-code/settings/config/execution-sandbox-settings.js';
 import type { RunHandle } from './run-qwen-serve.js';
 import { MAX_COMPACTED_REPLAY_MAX_BYTES } from '@qwen-code/acp-bridge/replayWindowLimits';
+import { normalizeMaxRingBytes } from '@qwen-code/acp-bridge/eventBus';
 import {
   isValidMemoryBudgetMb,
   memoryBudgetRangeError,
 } from '@qwen-code/acp-bridge/daemonMemoryBudget';
-import { normalizeServeFastPathArgv } from '../utils/serve-fast-path-argv.js';
+import { normalizeServeFastPathArgv } from '@qwen-code/serve/support/utils/serve-fast-path-argv.js';
 import type { ServeFastPathSettings } from './fast-path-settings.js';
 import { RUNTIME_STARTUP_CANCELLED_MESSAGE } from './runtime-startup-errors.js';
 import type { ServeOptions } from './types.js';
-import { getHeadlessYoloSafetyWarning } from '../utils/headlessSafetyWarnings.js';
+import { getHeadlessYoloSafetyWarning } from '@qwen-code/serve/support/utils/headlessSafetyWarnings.js';
 
 type McpBudgetMode = NonNullable<ServeOptions['mcpBudgetMode']>;
+type ServeFastPathOptions = Omit<ServeOptions, 'workspace'> & {
+  workspace?: string | string[];
+};
 
 interface ParsedServeFastPath {
   kind: 'serve';
   open: boolean;
   openWithAuth: boolean;
   httpBridge: boolean;
-  options: ServeOptions;
+  options: ServeFastPathOptions;
 }
 
 interface FallbackFastPath {
@@ -41,10 +49,13 @@ const NUMBER_OPTIONS = new Map<
 >([
   ['port', 'port'],
   ['maxSessions', 'max-sessions'],
+  ['maxSessionsPerChild', 'max-sessions-per-child'],
   ['maxTotalSessions', 'max-total-sessions'],
   ['maxPendingPromptsPerSession', 'max-pending-prompts-per-session'],
   ['maxConnections', 'max-connections'],
+  ['maxSseConnections', 'max-sse-connections'],
   ['eventRingSize', 'event-ring-size'],
+  ['eventRingMaxBytes', 'event-ring-max-bytes'],
   ['compactedReplayMaxBytes', 'compacted-replay-max-bytes'],
   ['maxJournalEvents', 'max-journal-events'],
   ['maxJournalBytes', 'max-journal-bytes'],
@@ -53,10 +64,12 @@ const NUMBER_OPTIONS = new Map<
   ['promptDeadlineMs', 'prompt-deadline-ms'],
   ['writerIdleTimeoutMs', 'writer-idle-timeout-ms'],
   ['channelIdleTimeoutMs', 'channel-idle-timeout-ms'],
+  ['idleAcpReclaimAfterMs', 'idle-acp-reclaim-after-ms'],
   ['initializeTimeoutMs', 'initialize-timeout-ms'],
   ['sessionRestoreTimeoutMs', 'session-restore-timeout-ms'],
   ['sessionReapIntervalMs', 'session-reap-interval-ms'],
   ['sessionIdleTimeoutMs', 'session-idle-timeout-ms'],
+  ['sessionPromptSettledCloseGraceMs', 'session-prompt-settled-close-grace-ms'],
   ['permissionResponseTimeoutMs', 'permission-response-timeout-ms'],
   ['rateLimitPrompt', 'rate-limit-prompt'],
   ['rateLimitMutation', 'rate-limit-mutation'],
@@ -66,13 +79,16 @@ const NUMBER_OPTIONS = new Map<
 
 const NUMBER_OPTION_BY_FLAG = invertOptionMap(NUMBER_OPTIONS);
 
-const STRING_OPTION_BY_FLAG = new Map<string, keyof ServeOptions>([
+const STRING_OPTION_BY_FLAG = new Map<string, keyof ServeFastPathOptions>([
   ['hostname', 'hostname'],
   ['token', 'token'],
-  ['workspace', 'workspace'],
+  ['conversations-dir', 'conversationsDir'],
+  ['strict-verifier', 'strictVerifier'],
   ['memory-project-scope', 'memoryProjectScope'],
+  ['openai-logging-dir', 'openaiLoggingDir'],
   ['tls-cert', 'tlsCert'],
   ['tls-key', 'tlsKey'],
+  ['oauth-config', 'oauthConfig'],
 ]);
 
 const BOOLEAN_OPTION_BY_FLAG = new Map<
@@ -84,11 +100,13 @@ const BOOLEAN_OPTION_BY_FLAG = new Map<
   ['web', 'serveWebShell'],
   ['open', 'open'],
   ['open-with-auth', 'open-with-auth'],
+  ['token-qr', 'tokenQr'],
   ['http-bridge', 'http-bridge'],
   ['allow-private-auth-base-url', 'allowPrivateAuthBaseUrl'],
   ['experimental-lsp', 'experimentalLsp'],
   ['restore-ask-user-question', 'restoreAskUserQuestion'],
   ['rate-limit', 'rateLimit'],
+  ['load-admission', 'loadAdmission'],
 ]);
 
 function invertOptionMap<T extends string>(
@@ -145,14 +163,16 @@ function writeStderrLine(line: string): void {
 }
 
 function setServeOption(
-  options: ServeOptions,
-  key: keyof ServeOptions,
+  options: ServeFastPathOptions,
+  key: keyof ServeFastPathOptions,
   value: unknown,
 ): void {
   (options as unknown as Record<string, unknown>)[key] = value;
 }
 
-function getRateLimitValidationError(options: ServeOptions): string | null {
+function getRateLimitValidationError(
+  options: ServeFastPathOptions,
+): string | null {
   for (const [name, value] of [
     ['--rate-limit-prompt', options.rateLimitPrompt],
     ['--rate-limit-mutation', options.rateLimitMutation],
@@ -206,6 +226,12 @@ function getServeFastPathValidationError(
       maxPendingPromptsPerSession < 0)
   ) {
     return 'qwen serve: --max-pending-prompts-per-session must be a non-negative integer (0 / Infinity = unlimited).';
+  }
+
+  try {
+    normalizeMaxRingBytes(parsed.options.eventRingMaxBytes);
+  } catch (error) {
+    return `qwen serve: ${error instanceof Error ? error.message : String(error)}`;
   }
 
   const compactedReplayMaxBytes = parsed.options.compactedReplayMaxBytes;
@@ -272,7 +298,7 @@ export async function waitForServeRuntimeOrExit(
 }
 
 function applyRateLimitEnvDefaults(
-  options: ServeOptions,
+  options: ServeFastPathOptions,
   env: NodeJS.ProcessEnv,
 ): void {
   if (
@@ -297,7 +323,9 @@ function applyRateLimitEnvDefaults(
   }
 }
 
-function discardRateLimitTuningWhenDisabled(options: ServeOptions): void {
+function discardRateLimitTuningWhenDisabled(
+  options: ServeFastPathOptions,
+): void {
   if (options.rateLimit === true) return;
   delete options.rateLimitPrompt;
   delete options.rateLimitMutation;
@@ -305,8 +333,14 @@ function discardRateLimitTuningWhenDisabled(options: ServeOptions): void {
   delete options.rateLimitWindowMs;
 }
 
+function primaryWorkspaceArg(
+  workspace: string | string[] | undefined,
+): string | undefined {
+  return Array.isArray(workspace) ? workspace[0] : workspace;
+}
+
 export async function bootstrapServeFastPathEnvironment(
-  workspace: string | undefined,
+  workspace: string | string[] | undefined,
 ): Promise<ServeFastPathSettings | undefined> {
   const {
     loadServeFastPathEnvironment,
@@ -314,7 +348,7 @@ export async function bootstrapServeFastPathEnvironment(
     preResolveServeFastPathHomeEnvOverrides,
   } = await import('./fast-path-settings.js');
   preResolveServeFastPathHomeEnvOverrides();
-  const workspaceDir = workspace ?? process.cwd();
+  const workspaceDir = primaryWorkspaceArg(workspace) ?? process.cwd();
   const settings = loadServeFastPathSettings(workspaceDir);
   loadServeFastPathEnvironment(settings, workspaceDir);
   return settings;
@@ -332,7 +366,7 @@ export function parseServeFastPathArgs(
 
   // Keep this lightweight mirror in sync with commands/serve.ts; unsupported
   // flags intentionally fall back to the full yargs parser.
-  const options: ServeOptions = {
+  const options: ServeFastPathOptions = {
     hostname: '127.0.0.1',
     mode: 'http-bridge',
     port: 4170,
@@ -397,16 +431,34 @@ export function parseServeFastPathArgs(
       continue;
     }
 
+    if (flag === 'workspace') {
+      const read = readOptionValue(argv, i, inlineValue);
+      if (!read || read.value.trim() === '') return { kind: 'fallback' };
+      i = read.nextIndex;
+      if (options.workspace === undefined) {
+        options.workspace = read.value;
+      } else if (Array.isArray(options.workspace)) {
+        options.workspace = [...options.workspace, read.value];
+      } else {
+        options.workspace = [options.workspace, read.value];
+      }
+      continue;
+    }
+
     const stringTarget = STRING_OPTION_BY_FLAG.get(flag);
     if (stringTarget) {
       const read = readOptionValue(argv, i, inlineValue);
       if (!read) return { kind: 'fallback' };
       i = read.nextIndex;
       if (
-        stringTarget === 'workspace' &&
-        (options.workspace !== undefined || read.value === '')
+        stringTarget === 'conversationsDir' &&
+        (options[stringTarget] !== undefined || read.value === '')
       ) {
         return { kind: 'fallback' };
+      }
+      if (stringTarget === 'openaiLoggingDir' && read.value === '') {
+        delete options.openaiLoggingDir;
+        continue;
       }
       setServeOption(options, stringTarget, read.value);
       continue;
@@ -435,7 +487,12 @@ export function parseServeFastPathArgs(
       // Same reasoning as memory-pressure-mode: yargs `choices` already owns
       // the error message for a bad value, and letting an unknown string past
       // here would put a value in `ServeOptions` its own type forbids.
-      if (read.value !== 'off' && read.value !== 'observe') {
+      if (
+        read.value !== 'off' &&
+        read.value !== 'observe' &&
+        read.value !== 'admit' &&
+        read.value !== 'enforce'
+      ) {
         return { kind: 'fallback' };
       }
       options.childHeapMode = read.value;
@@ -521,6 +578,7 @@ function emitHeadlessYoloWarning(
   const warning = getHeadlessYoloSafetyWarning({
     getApprovalMode: () => settings.tools?.approvalMode,
     getSandbox: () => settings.tools?.sandbox,
+    getShellExecutionSandbox: () => settings.tools?.executionSandbox,
   });
   if (warning) {
     writeStderrLine(warning);
@@ -577,6 +635,7 @@ export async function tryRunServeFastPath(
       parsed.options.workspace,
     );
   } catch (err) {
+    if (err instanceof InvalidExecutionSandboxConfigError) throw err;
     writeStderrLine(
       `qwen serve: fast-path bootstrap failed, falling back to full startup: ${
         err instanceof Error ? err.message : String(err)
@@ -584,6 +643,7 @@ export async function tryRunServeFastPath(
     );
     return false;
   }
+  validateExecutionSandboxSelection(settings ?? {});
   applyRateLimitEnvDefaults(parsed.options, process.env);
   discardRateLimitTuningWhenDisabled(parsed.options);
 
@@ -611,6 +671,7 @@ export async function tryRunServeFastPath(
   let handle: RunHandle;
   try {
     handle = await runQwenServe(parsed.options, {
+      updateRestartArgv: rawArgv,
       ...(settings ? { bootSettings: settings } : {}),
       resolveOnListen: true,
       deferRuntimeUntilFirstHealth: !parsed.open,
@@ -622,6 +683,7 @@ export async function tryRunServeFastPath(
     }
     await maybeOpenWebShellBrowser(handle, parsed.open, parsed.openWithAuth);
   } catch (err) {
+    if (err instanceof InvalidExecutionSandboxConfigError) throw err;
     writeStderrLine(
       `qwen serve: ${err instanceof Error ? err.message : String(err)}`,
     );

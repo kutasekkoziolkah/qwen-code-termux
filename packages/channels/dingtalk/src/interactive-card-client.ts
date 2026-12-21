@@ -8,6 +8,29 @@ export const QUESTION_CARD_TEMPLATE_ID =
 const DINGTALK_API = 'https://api.dingtalk.com';
 const CARD_FETCH_TIMEOUT_MS = 10_000;
 
+export function isRetryableDingtalkStatus(status: number): boolean {
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+export class DingtalkCardRequestError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = 'DingtalkCardRequestError';
+  }
+}
+
+export function isRetryableDingtalkCardError(error: unknown): boolean {
+  return !(error instanceof DingtalkCardRequestError) || error.retryable;
+}
+
 type CardParamMap = Record<string, unknown>;
 
 export interface CreateCardInput {
@@ -33,7 +56,18 @@ export interface UpdateCardInput {
 export interface DingtalkInteractiveCardClientOptions {
   robotCode: string;
   getAccessToken(): Promise<string>;
+  invalidateAccessToken(token: string): void;
   fetch?: typeof fetch;
+  /**
+   * Require a positive delivery verdict instead of treating any non-throwing
+   * call as proof (H5e, R1-2). Off by default so the Legacy callers keep their
+   * tolerant behaviour; the managed path opts in, where a receipt is write-once
+   * and an unreadable or unconfirmed answer must land `unknown`, never
+   * `accepted` for a card that was never delivered. In strict mode an
+   * unparseable 200 body throws (ambiguous), and a createAndDeliver answer with
+   * no deliverResults entry reporting success throws (ambiguous).
+   */
+  strictResponses?: boolean;
 }
 
 function stringifyCardParamMap(
@@ -102,12 +136,32 @@ export class DingtalkInteractiveCardClient {
           (entry as { success?: unknown }).success === false,
       ) as { errorMsg?: unknown } | undefined;
       if (failure) {
-        throw new Error(
+        throw new DingtalkCardRequestError(
           `${input.templateId}: ${
             typeof failure.errorMsg === 'string' && failure.errorMsg.trim()
               ? failure.errorMsg.trim()
               : 'DingTalk card delivery failed'
           }`,
+          false,
+        );
+      }
+    }
+    if (this.options.strictResponses) {
+      // createAndDeliver has a delivery step that can fail independently of the
+      // HTTP 200: require an entry that positively reports success. A missing or
+      // empty deliverResults is no proof of delivery, so it is ambiguous (R1-2).
+      const proved =
+        Array.isArray(deliveries) &&
+        deliveries.some(
+          (entry) =>
+            entry !== null &&
+            typeof entry === 'object' &&
+            (entry as { success?: unknown }).success === true,
+        );
+      if (!proved) {
+        throw new DingtalkCardRequestError(
+          `${input.templateId}: DingTalk card delivery was not confirmed; the outcome is unknown.`,
+          true,
         );
       }
     }
@@ -141,22 +195,39 @@ export class DingtalkInteractiveCardClient {
     body: unknown,
     templateId?: string,
   ): Promise<unknown> {
-    const token = await this.options.getAccessToken();
-    const response = await this.fetch(`${DINGTALK_API}${path}`, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-acs-dingtalk-access-token': token,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(CARD_FETCH_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => '')).slice(0, 300);
-      throw new Error(
-        `DingTalk Card OpenAPI ${method} ${path} failed${templateId ? ` for ${templateId}` : ''}: HTTP ${response.status}${detail ? ` ${detail}` : ''}`,
-      );
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.options.getAccessToken();
+      const response = await this.fetch(`${DINGTALK_API}${path}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-acs-dingtalk-access-token': token,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(CARD_FETCH_TIMEOUT_MS),
+      });
+      if (response.status === 401 && attempt === 0) {
+        this.options.invalidateAccessToken(token);
+        await response.body?.cancel();
+        continue;
+      }
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => '')).slice(0, 300);
+        throw new DingtalkCardRequestError(
+          `DingTalk Card OpenAPI ${method} ${path} failed${templateId ? ` for ${templateId}` : ''}: HTTP ${response.status}${detail ? ` ${detail}` : ''}`,
+          isRetryableDingtalkStatus(response.status),
+        );
+      }
+      const parsed = await response.json().catch(() => undefined);
+      if (this.options.strictResponses && parsed == null) {
+        // A 200 whose body cannot be read proves nothing about delivery; in
+        // strict mode that is ambiguous, not a silent success (R1-2).
+        throw new DingtalkCardRequestError(
+          `DingTalk Card OpenAPI ${method} ${path} answered without a readable body; the outcome is unknown.`,
+          true,
+        );
+      }
+      return parsed;
     }
-    return response.json().catch(() => undefined);
   }
 }

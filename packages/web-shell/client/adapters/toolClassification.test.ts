@@ -95,6 +95,24 @@ describe('isBackgroundSubAgentToolCall', () => {
       }),
     ).toBe(true);
   });
+
+  it('trusts the runtime background execution mode over foreground args', () => {
+    expect(
+      isBackgroundSubAgentToolCall({
+        ...agentTool({ run_in_background: false }),
+        executionMode: 'background',
+      }),
+    ).toBe(true);
+  });
+
+  it('trusts the runtime foreground execution mode over background args', () => {
+    expect(
+      isBackgroundSubAgentToolCall({
+        ...agentTool({ run_in_background: true }),
+        executionMode: 'foreground',
+      }),
+    ).toBe(false);
+  });
 });
 
 describe('backgroundShellTaskId', () => {
@@ -133,6 +151,18 @@ describe('backgroundShellTaskId', () => {
         rawOutput: 'Background shell bg_1234abcd started.',
       }),
     ).toBeUndefined();
+  });
+
+  it('extracts the id from multiline Background shell started output', () => {
+    expect(
+      backgroundShellTaskId({
+        callId: 'shell-ml',
+        toolName: 'run_shell_command',
+        status: 'completed',
+        rawOutput:
+          'Background shell started.\nid: bg_e8916dd9\npid: 52803\noutput file: /tmp/shell-bg_e8916dd9.output',
+      }),
+    ).toBe('bg_e8916dd9');
   });
 
   it('ignores non-string rawOutput', () => {

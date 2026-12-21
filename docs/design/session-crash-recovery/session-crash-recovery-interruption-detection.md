@@ -193,12 +193,107 @@ Covered immediately:
   unless the repair API is later extended to return them.
 - Duplicate tool result: drop duplicate.
 - Parent-chain gap: `degraded_history`.
+- Trailing system-injected `<task-notification>` entries: `none`. The daemon
+  records every background notification BEFORE its automatic turn runs, so a
+  notification whose turn never ran leaves a `role: 'user'` projection tail
+  that nothing will ever answer. `effectiveHistoryEnd` trims those entries
+  before classification (user-role, and EVERY part is a bare envelope), so the
+  verdict reads the entry beneath them — while the re-submitted
+  `interrupted_prompt.parts` still cover the whole trailing user run the Retry
+  send path strips, notification entries included. The trim narrows to the
+  authoritative stamped run whenever the caller supplies
+  `trailingSystemNotifications`.
+- A real prompt whose whole text happens to be a bare envelope — pasted out
+  of a transcript, or forwarded verbatim by a channel/SDK client:
+  `interrupted_prompt`, banner and Retry intact. The record is
+  `provenance: 'real_user'` but the classifier only ever sees `Content`, so
+  the shape rule alone trimmed it and exposed the PREVIOUS turn's model text
+  as the tail: recovery reported `clean` with `canContinue = false`, and the
+  orphaned prompt silently lost its banner and Retry. Both halves of that
+  shape are now closed on the authoritative provenance channel — the
+  prompt-terminal-ledger completion guard in
+  `docs/design/2026-08-19-prompt-terminal-ledger-design.md` step 6 fails
+  closed instead of stamping `completed`, and on the recovery side
+  `buildSessionHistoryFromConversation`
+  (`packages/core/src/services/session-api-history.ts`) also returns
+  `trailingSystemNotifications`: the count of trailing entries whose source
+  record was stamped `provenance: 'system'` + `subtype: 'notification'` AND
+  that is a cold copy persisted before any turn ran (`deliveredTurn !== true`),
+  reported even when it is `0`. `deliveredTurn` is produced by both
+  `LlmClient.sendMessageStream` (`packages/core/src/core/client.ts`) and the
+  ACP/serve daemon (`packages/cli/src/acp-integration/session/Session.ts`,
+  stamping `recordNotification(..., deliveredTurn: true)` for unpersisted
+  callback turns and `recordBackgroundNotificationDelivery(taskId, true)` for
+  pre-persisted `recordNotificationStrict` turns once the send commits).
+  `SessionApiHistoryAccumulator` clears the cold flag and attaches the
+  non-serialized `markApiHistoryDeliveredNotificationTurn` symbol on the
+  projected `Content` for both record shapes, and `LlmChat.sendMessageStream`
+  attaches the same symbol on live notification turns so `effectiveHistoryEnd`
+  keeps a failed delivered notification turn classifiable as
+  `interrupted_prompt` on record-derived callers AND `Content[]`-only callers
+  (daemon live/restored recovery and headless `continueInterrupted`), while
+  unadmitted and restore-only `background_notification_delivery` records stay
+  cold and trim to `clean`, as does a pre-send-cancelled turn on the
+  record-derived path. Both `Content[]`-only claims hold for the turn's own
+  first send; see "Not covered yet" for the two cases where they do not.
+  `session-recovery.ts` forwards `trailingSystemNotifications` and
+  `effectiveHistoryEnd` narrows the trim to it, so an entry is only trimmed
+  when its shape matches, it is not marked as a delivered notification turn,
+  AND it falls inside the authoritative run. Refs #12042.
 
 Not covered yet:
 
 - A model text stream that disconnects midway but leaves a tail that looks like
   ordinary model text.
 - Fine-grained distinction between graceful abort and unknown crash.
+- A **continuation** of a delivered notification turn that fails again. The
+  mark is granted where the turn's own first send is admitted, and a
+  continuation's first round is `SendMessageType.Retry` (the `firstRoundType`
+  choice in `Session.prompt`), so neither the daemon's `isFirstRound` option nor
+  `LlmClient`'s `Notification || Teammate` condition re-establishes it.
+  `stripOrphanedUserEntriesFromHistory` pops the marked entry and the send path
+  rebuilds an unmarked envelope, so live recovery reports `clean` while a reload
+  of the same transcript still reports `interrupted_prompt` from the persisted
+  mark. Closing it means carrying "this interrupted turn was a delivered
+  notification" from the recovery plan into the continue send, which lands in
+  the foreground continue branch rather than in the notification path.
+- A **pre-send-cancelled** notification turn read live by a `Content[]`-only
+  caller. The cancel path keeps the whole unsent message, so the live tail can be
+  `[<system-reminder>, <task-notification>]`, while
+  `isSystemNotificationContent` requires _every_ part to be an envelope: the
+  reminder part fails the shape gate, nothing trims, and the live verdict is
+  `interrupted_prompt` — a continuation offer for a turn the user deliberately
+  cancelled — where the envelope-only cold record reloads as `clean`. Letting the
+  shape predicate accept a leading `<system-reminder>` would close the
+  divergence, but it changes trim behavior and the predicate's own rule is that
+  it can never widen the trim: a genuine user prompt that merely pasted an
+  envelope must still be kept.
+- A notification turn the `LlmClient` send path **admitted but never offered to
+  the model**. The stamp is written where the turn's user entry is recorded,
+  which sits above every pre-send refusal gate in `LlmClient.sendMessageStream`
+  — `MaxSessionTurns`, `!boundedTurns`, the session token limit and the arena
+  control signal all return after the write, and an abort before the first
+  token does too. Such a turn is stamped, excluded from
+  `trailingSystemNotifications`, and recovered as `interrupted_prompt`: a
+  banner on a session whose last real turn ended cleanly. `deliveredTurn`
+  therefore means "admitted and sent", not "the model accepted a request".
+  Accepted rather than fixed: the record cannot move below the gates without
+  losing the resumed info item it exists to restore, and an appended JSONL
+  record cannot be mutated afterwards. Only the abort arm needs no setup — the
+  gates are off or unreachable by default (`maxSessionTurns` is `-1`, the arena
+  client is unset, `boundedTurns` reaches 0 only once the turn recursion is
+  exhausted) — the only observable symptom today is that one banner line
+  because no consumer of a record-derived plan reads `continuation`. That
+  continuation is not self-limiting on the cap arm named above:
+  `LlmClient.sendMessageStream` wraps both `sessionTurnCount++` and the
+  `MaxSessionTurns` refusal in
+  `messageType !== SendMessageType.Retry && !isGoalRuntimeTurn`, and the
+  existing `retry_user_parts` mapping sends exactly that type (headless
+  `continueInterrupted`), so wiring it would run the turn the cap just
+  refused. The other three gates above sit outside that exclusion and would
+  still refuse it. Closing it properly needs a delivery marker written after
+  the send commits — a new persisted record kind plus a reader change. Pinned
+  by the cap-refusal case in `packages/core/src/core/client.test.ts`.
 
 Completeness here does not come from adding a large amount of code at once. It
 comes from consolidating current capabilities into a unified plan so the states
@@ -373,6 +468,37 @@ Core fixtures:
 6. Compression checkpoint:
    - Tail after the latest compression is detected correctly.
    - System records do not enter API history.
+
+7. Background notifications:
+   - Clean model tail followed by unanswered notification records: `clean`,
+     `canContinue = false`.
+   - Notification records followed by a real orphaned prompt:
+     `interrupted_prompt`, whose continuation parts cover BOTH the
+     notification and the prompt.
+   - Orphaned prompt followed by an unanswered notification:
+     `interrupted_prompt`, again carrying both entries.
+   - Dangling tool call followed by a notification: `interrupted_turn`.
+   - Delivered notification turn entry (`[...systemReminders, ...envelope]` as
+     ONE user entry) with nothing in flight: `interrupted_prompt`.
+   - Reminder-LESS delivered notification turn entry — a single bare envelope
+     whose record carries `deliveredTurn: true`, so it was written by the
+     `LlmClient` send path — with nothing in flight: `interrupted_prompt`, NOT
+     trimmed. The identical envelope from a COLD record (no `deliveredTurn`
+     key: what `recordNotificationStrict` persists before the turn runs, and
+     what every daemon-delivered entry still is): trimmed, `none`.
+   - User entry whose text merely CONTAINS an envelope, or carries a label
+     before it: `interrupted_prompt` — the envelope has to START the text to
+     count as structural.
+   - Model-role entry whose whole text is a bare envelope: `none`. The model
+     answered; the envelope shape alone cannot prove provenance.
+   - USER-role entry whose whole text is a bare envelope but whose record is
+     `provenance: 'real_user'` (a prompt pasted out of a transcript, or one
+     forwarded verbatim by a channel/SDK client): stays `interrupted_prompt`.
+     The shape rule cannot tell it from a system-injected notification, so the
+     projection reports `trailingSystemNotifications` as `0` for it and
+     `effectiveHistoryEnd` refuses to trim it — recovery reads the envelope
+     itself as the tail rather than reporting `clean`; the ledger side fails
+     closed instead of stamping `completed`. Refs #12042.
 
 Entrypoint adapter tests:
 

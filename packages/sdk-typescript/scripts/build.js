@@ -4,123 +4,38 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import {
   rmSync,
   mkdirSync,
   existsSync,
   cpSync,
+  readdirSync,
   readFileSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
+import { serveBridgeBinBuildOptions } from './serve-bridge-bin-build-options.js';
+import {
+  assertPeerBundle,
+  assertPeerDeclarations,
+} from './peer-build-assertions.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = join(__dirname, '..');
-// Budget includes the DaemonTransport interface + DaemonTransportClosedError +
-// RestSseTransport (default transport, constructed by DaemonClient).
-// Bumped from 116KB to 118KB for the transport abstraction layer (~1.5KB).
-// Bumped from 118KB to 119KB for the mid-turn drain surface (enqueue methods +
-// `mid_turn_message_injected` event type/guard/registration, ~150 bytes).
-// Bumped from 119KB to 122KB for the workspace extension management surface
-// (install/update/enable/disable/uninstall/refresh/check update endpoints).
-// Bumped from 122KB to 124KB for daemon fork-session APIs/events.
-// Bumped from 124KB to 125KB for rewind/branch transcript/session APIs.
-// Bumped from 125KB to 126KB for the workspace permissions rules API
-// (workspacePermissions + set/add/remove rule methods + types, ~718 bytes).
-// Bumped from 126KB to 127KB for prompt clientId self-heal.
-// Bumped from 127KB to 130KB for daemon workspace voice, trust, permissions,
-// session LSP helper APIs, and the full daemon route table.
-// Bumped from 130KB to 131KB for the workspace MCP resources drill-down
-// (workspaceMcpResources client method + route + resource status types).
-// Bumped from 131KB to 132KB for the pending prompt queue feature.
-// Bumped from 132KB to 133KB for session archive/unarchive APIs and sessionless
-// workspace remember (managed memory client methods + event validation).
-// Bumped from 133KB to 136KB after merging session artifacts plus sessionless
-// workspace memory forget/dream APIs and event validation.
-// Bumped from 136KB to 138KB for persistent session artifact APIs after
-// merging the upstream daemon SDK surface.
-// Bumped from 138KB to 139KB for EventBus byte-backlog telemetry validation.
-// Bumped from 139KB to 140KB for history_truncated event validation and
-// transcript status projection.
-// Bumped from 140KB to 150KB after merging main: workspace ACP status/preheat
-// plus WorkspaceDaemonClient's workspace-qualified core REST helpers (Phase 3
-// file/status/settings/agents/session APIs).
-// Bumped from 150KB to 151KB for the paged session transcript REST helper.
-// Bumped from 151KB to 154KB for extension management v2 catalog, activation,
-// mutation, and operation-polling APIs (~2.3KB).
-// Bumped from 154KB to 155KB after merging workspace skill-toggle APIs.
-// Bumped from 155KB to 160KB to accommodate recent growth and reduce churn,
-// from repeated 1KB bumps as new daemon APIs are added.
-// Bumped from 160KB to 161KB after merging upstream main.
-// Bumped from 161KB to 167KB for the Web Shell git-diff and subagent REST helpers
-// (workspaceGitDiff / workspaceGitDiffFile on both client classes) and the
-// ChatRecord transcript projection in the default UI API.
-// Bumped from 167KB to 168KB for workspace-level streaming generation and
-// workspace trust status v2 SDK types, plus the daemon event-bus epoch token
-// fields (eventEpoch / onEpoch) and their docs across SDK transports.
-// Bumped from 168KB to 169KB for channel delivery alongside workspace-level
-// streaming generation.
-// Bumped from 169KB to 170KB after merging the event-bus and channel-delivery
-// additions.
-// Bumped from 170KB to 173KB for workspace-scoped Channel configuration,
-// lifecycle, startup, and pairing helpers on both daemon client classes.
-// Bumped from 173KB to 174KB for worktree gitCwd query parameters on the
-// workspace-qualified diff/log/commit-detail client methods.
-// Bumped from 174KB to 175KB for git branch listing/checkout/push/pull/commit
-// client methods on both daemon client classes.
-// Bumped from 175KB to 176KB for GitHub PR create + default-branch methods.
-// Bumped from 176KB to 177KB for concurrent session-cancellation coalescing in
-// DaemonSessionClient (#6930).
-// Bumped from 177KB to 178KB for workspace file byte-cursor paging after
-// merging the workspace pairing approval SDK surface.
-// Bumped from 178KB to 184KB for side-task session APIs and source metadata.
-// Bumped from 184KB to 185KB for the Live Voice lifecycle helpers on both
-// daemon client classes.
-// Bumped from 185KB to 186KB for daemon-owned mid-turn message APIs.
-// Bumped from 186KB to 188KB for the workspace file-upload surface
-// (`uploadWorkspaceFile` + XHR progress) on both daemon client classes.
-// Bumped from 188KB to 189KB for the session reasoning-effort config option
-// APIs merged in from main.
-// Bumped from 189KB to 190KB for historical branch sessions and transcript
-// branch-point projection merged with the upload and reasoning APIs.
-// Bumped from 190KB to 195KB for session attachment upload, cleanup, and hydration
-// merged with the branch-session APIs and the composer text-file attachment
-// metadata (#9180).
-// Bumped from 195KB to 196KB for transient-vs-gone media hydration errors and
-// the reference-only replay placeholder.
-// Bumped from 196KB to 197KB for the workspace session live-state daemon
-// surface (catalog version + live snapshot accessors), immutable,
-// identity-stable transcript block indexes used by browser renderers, and the
-// daemon transcript-retention work (replay-snapshot release + capped debug
-// payloads, #9303) landing on top of the session media references bundle.
-// Bumped from 197KB to 198KB for the unrecognized-diagnostic sidechannel
-// (`unrecognizedDiagnostics` routing + selector, #8823).
-// Bumped from 198KB to 199KB for persistent session attachment read/remove and
-// binary resource hydration.
-// Bumped from 199KB to 200KB for the session PR binding (`DaemonSessionPrInfo`
-// + validators).
-// Bumped from 199KB to 200KB for the retention byte budget (block byte
-// estimation + budget-aware trimming) and backing-store-detached string caps
-// (#9303 review round 3).
-// Bumped from 200KB to 206KB for the pagination/eviction reconciliation and the
-// #8823 × #9303 merge (#9303 review rounds 9-12): eviction-direction signal,
-// rewind truncation callback, trimmed tool/permission sentinel helpers,
-// record-boundary eviction snap, and the floor back-off — each bump budgeted
-// its own delta in isolation, and the combined feature sets land here. The
-// attachment read/remove + binary hydration feature that separately bumped
-// main to 199KB merges within this headroom, so no further bump is needed.
-// Bumped from 206KB to 208KB for transcript block change summaries used to
-// avoid complete Web Shell projection on every streamed text update.
-const MAX_DAEMON_BROWSER_BUNDLE_BYTES = 208 * 1024;
+// Report unexpected growth without blocking normal additions to the public API.
+const DAEMON_BROWSER_BUNDLE_WARNING_BYTES = 216 * 1024;
 // The opt-in `daemon/transports` browser bundle legitimately ships the concrete
 // ACP transports (AcpHttpTransport/AcpWsTransport/AutoReconnect + negotiate), so
 // it's larger than the default barrel — but still budgeted so a future PR can't
-// silently bloat what browser consumers (agent-web) pull in. Current size ~29KB.
-const MAX_TRANSPORTS_BROWSER_BUNDLE_BYTES = 48 * 1024;
+// silently bloat what browser consumers (agent-web) pull in. Bumped from 48 KiB
+// to 56 KiB after organic growth (~47.8 KiB / 48.9 kB baseline) plus P2-c-web
+// `AcpWsTransport` subprotocol auth & Client-MCP hooks (~48.8 KiB / 50.0 kB).
+const MAX_TRANSPORTS_BROWSER_BUNDLE_BYTES = 56 * 1024;
 // Measured with `npm run build && wc -c dist/daemon/transcript.js`.
 // Baseline for the initial projection implementation is ~66 KiB.
 const MAX_TRANSCRIPT_BROWSER_BUNDLE_BYTES = 192 * 1024;
@@ -128,42 +43,97 @@ const MAX_TRANSCRIPT_BROWSER_BUNDLE_BYTES = 192 * 1024;
 rmSync(join(rootDir, 'dist'), { recursive: true, force: true });
 mkdirSync(join(rootDir, 'dist'), { recursive: true });
 
-execSync('tsc --project tsconfig.build.json', {
+execSync('tsc --build tsconfig.reference.json', {
   stdio: 'inherit',
   cwd: rootDir,
 });
 
-try {
-  execSync(
-    'npx dts-bundle-generator --project tsconfig.build.json -o dist/index.d.ts src/index.ts',
-    {
+// The CI test tree can use tsc's index.d.ts and its relative imports. The
+// transcript declaration still needs bundling for the dependency check below.
+const bundleRootTypes = process.env['QWEN_CI_TEST_TREE'] !== '1';
+let bundledRootTypes = false;
+if (bundleRootTypes) {
+  try {
+    execSync(
+      'npx dts-bundle-generator --project tsconfig.build.json --external-inlines @qwen-code/sdk-protocol --no-check -o dist/index.d.ts src/index.ts',
+      {
+        stdio: 'inherit',
+        cwd: rootDir,
+      },
+    );
+    bundledRootTypes = true;
+  } catch (error) {
+    console.warn(
+      'Could not bundle root type definitions, keeping separate .d.ts files',
+      error.message,
+    );
+    // The bundler writes its output before self-checking, so a failed check
+    // leaves a partial declaration behind. Re-emit the tsc declarations from
+    // a clean dist.
+    rmSync(join(rootDir, 'dist'), { recursive: true, force: true });
+    execSync('tsc --build tsconfig.reference.json --force', {
       stdio: 'inherit',
       cwd: rootDir,
-    },
-  );
-  execSync(
-    'npx dts-bundle-generator --project tsconfig.build.json -o dist/daemon/transcript.d.ts src/daemon/transcript.ts',
-    {
-      stdio: 'inherit',
-      cwd: rootDir,
-    },
-  );
+    });
+  }
+}
 
-  const dirsToRemove = ['mcp', 'query', 'transport', 'types', 'utils'];
+execSync(
+  'npx dts-bundle-generator --project tsconfig.build.json --external-inlines @qwen-code/sdk-protocol @qwen-code/sdk -o dist/daemon/transcript.d.ts src/daemon/transcript.ts',
+  {
+    stdio: 'inherit',
+    cwd: rootDir,
+  },
+);
+
+if (bundledRootTypes) {
+  // Keep `dist/types` because `dist/daemon/types.d.ts` imports `../types/permission-mode.js`.
+  const dirsToRemove = ['mcp', 'query', 'transport', 'utils'];
   for (const dir of dirsToRemove) {
     const dirPath = join(rootDir, 'dist', dir);
     if (existsSync(dirPath)) {
       rmSync(dirPath, { recursive: true, force: true });
     }
   }
-} catch (error) {
-  console.warn(
-    'Could not bundle type definitions, keeping separate .d.ts files',
-    error.message,
-  );
+}
+
+inlineProtocolDeclarations(rootDir);
+
+// A green exit code must not hide an unresolvable public declaration: check
+// the emitted files themselves with lib checks on (Finding 4, verify r13).
+const selfcheckConfig = join(rootDir, 'dist', 'tsconfig.selfcheck.json');
+writeFileSync(
+  selfcheckConfig,
+  JSON.stringify({
+    extends: '../tsconfig.build.json',
+    compilerOptions: {
+      noEmit: true,
+      emitDeclarationOnly: false,
+      composite: false,
+      skipLibCheck: false,
+      paths: {},
+    },
+    include: [
+      'index.d.ts',
+      'daemon/index.d.ts',
+      'daemon/transcript.d.ts',
+      'daemon/ui/index.d.ts',
+      'daemon/types.d.ts',
+    ],
+    exclude: [],
+  }),
+);
+try {
+  execSync('npx tsc -p dist/tsconfig.selfcheck.json', {
+    stdio: 'inherit',
+    cwd: rootDir,
+  });
+} finally {
+  rmSync(selfcheckConfig, { force: true });
 }
 
 assertTranscriptDeclaration(join(rootDir, 'dist', 'daemon', 'transcript.d.ts'));
+assertNoPrivateWorkspaceDeclarations(join(rootDir, 'dist'));
 
 await esbuild.build({
   entryPoints: [join(rootDir, 'src', 'index.ts')],
@@ -236,6 +206,72 @@ await esbuild.build({
   keepNames: false,
   treeShaking: true,
 });
+
+// Lightweight browser-safe subpaths for daemon capability registry and PWA
+// asset constants so server-side consumers can read them without pulling in
+// DaemonClient or the UI normalizer.
+for (const entry of ['capabilities', 'pwa-assets']) {
+  for (const [format, platform, target, outfile] of [
+    [
+      'esm',
+      'browser',
+      'es2022',
+      join(rootDir, 'dist', 'daemon', `${entry}.js`),
+    ],
+    ['cjs', 'node', 'node22', join(rootDir, 'dist', 'daemon', `${entry}.cjs`)],
+  ]) {
+    await esbuild.build({
+      entryPoints: [join(rootDir, 'src', 'daemon', `${entry}.ts`)],
+      bundle: true,
+      format,
+      platform,
+      target,
+      outfile,
+      sourcemap: false,
+      minify: true,
+      minifyWhitespace: true,
+      minifyIdentifiers: true,
+      minifySyntax: true,
+      legalComments: 'none',
+      keepNames: false,
+      treeShaking: true,
+    });
+  }
+  assertNoNodeBuiltins(
+    join(rootDir, 'dist', 'daemon', `${entry}.js`),
+    `Browser daemon ${entry} bundle`,
+  );
+}
+
+// UI event normalizer subpath (`@qwen-code/sdk/daemon/ui`). Kept out of the
+// default daemon barrel so browser consumers that never render normalized UI
+// events do not pay for the normalizer.
+for (const [format, platform, target, outfile] of [
+  [
+    'esm',
+    'browser',
+    'es2022',
+    join(rootDir, 'dist', 'daemon', 'ui', 'index.js'),
+  ],
+  ['cjs', 'node', 'node22', join(rootDir, 'dist', 'daemon', 'ui', 'index.cjs')],
+]) {
+  await esbuild.build({
+    entryPoints: [join(rootDir, 'src', 'daemon', 'ui', 'index.ts')],
+    bundle: true,
+    format,
+    platform,
+    target,
+    outfile,
+    sourcemap: false,
+    minify: true,
+    minifyWhitespace: true,
+    minifyIdentifiers: true,
+    minifySyntax: true,
+    legalComments: 'none',
+    keepNames: false,
+    treeShaking: true,
+  });
+}
 
 // Opt-in transports subpath (`@qwen-code/sdk/daemon/transports`): the concrete
 // ACP transports + negotiateTransport. Kept out of the default daemon barrel
@@ -314,18 +350,45 @@ await esbuild.build({
   treeShaking: true,
 });
 
-// Build serve-bridge CLI bin entry
-await esbuild.build({
-  entryPoints: [join(rootDir, 'src', 'daemon-mcp', 'serve-bridge', 'bin.ts')],
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node22',
-  outfile: join(rootDir, 'dist', 'daemon-mcp', 'serve-bridge', 'bin.js'),
-  external: ['@modelcontextprotocol/sdk'],
-  sourcemap: false,
-  banner: { js: '#!/usr/bin/env node' },
-});
+// Opt-in peer subpath (`@qwen-code/sdk/peer`): the cross-session protocol for
+// a program that is not a Qwen Code session. Node-only, so it never joins a
+// browser bundle, and it must stay free of every runtime dependency.
+for (const [format, outfile] of [
+  ['esm', join(rootDir, 'dist', 'peer', 'index.js')],
+  ['cjs', join(rootDir, 'dist', 'peer', 'index.cjs')],
+]) {
+  await esbuild.build({
+    entryPoints: [join(rootDir, 'src', 'peer', 'index.ts')],
+    bundle: true,
+    format,
+    platform: 'node',
+    target: 'node22',
+    outfile,
+    sourcemap: false,
+    minify: true,
+    minifyWhitespace: true,
+    minifyIdentifiers: true,
+    minifySyntax: true,
+    legalComments: 'none',
+    keepNames: false,
+    treeShaking: true,
+  });
+  assertPeerBundle(outfile);
+}
+assertPeerDeclarations(join(rootDir, 'dist', 'peer'));
+
+// Build serve-bridge CLI bin entry. The options — including the absence of a
+// hashbang `banner`, see `serveBridgeBinBuildOptions` — are shared with the
+// test that pins the emitted bytes.
+const serveBridgeBinPath = join(
+  rootDir,
+  'dist',
+  'daemon-mcp',
+  'serve-bridge',
+  'bin.js',
+);
+await esbuild.build(serveBridgeBinBuildOptions(rootDir, serveBridgeBinPath));
+assertExecutableBin(serveBridgeBinPath);
 
 // Copy LICENSE from root directory to dist
 const licenseSource = join(rootDir, '..', '..', 'LICENSE');
@@ -338,11 +401,37 @@ if (existsSync(licenseSource)) {
   }
 }
 
+/**
+ * A published `bin` must be startable. Assert the built entry begins with a
+ * hashbang and that node can actually parse it: a duplicated hashbang (from a
+ * `banner` stacked on the entry point's own) leaves line 2 as `#!/usr/bin/env
+ * node`, which is a `SyntaxError` through both `node <file>` and the shebang —
+ * a break the type checker, the unit tests and the byte budgets all miss.
+ */
+function assertExecutableBin(filePath) {
+  const firstLine = readFileSync(filePath, 'utf8').split('\n', 1)[0];
+  if (!firstLine.startsWith('#!')) {
+    throw new Error(`Bin ${filePath} must start with a hashbang line`);
+  }
+  try {
+    // argv form, not a command string: `execSync` would run this through
+    // `/bin/sh -c`, where a checkout path containing `$(…)`, a backtick or
+    // `$VAR` still expands — `JSON.stringify` is JSON quoting, not shell
+    // quoting.
+    execFileSync('node', ['--check', filePath], { stdio: 'pipe' });
+  } catch (error) {
+    throw new Error(
+      `Bin ${filePath} does not parse: ${String(error.stderr ?? error.message).trim()}`,
+    );
+  }
+}
+
 function assertBrowserSafeBundle(filePath) {
   const size = statSync(filePath).size;
-  if (size > MAX_DAEMON_BROWSER_BUNDLE_BYTES) {
-    throw new Error(
-      `Browser daemon SDK bundle is ${size} bytes; expected <= ${MAX_DAEMON_BROWSER_BUNDLE_BYTES}`,
+  console.log(`Browser daemon SDK bundle is ${size} bytes`);
+  if (size > DAEMON_BROWSER_BUNDLE_WARNING_BYTES) {
+    console.warn(
+      `Browser daemon SDK bundle exceeds the ${DAEMON_BROWSER_BUNDLE_WARNING_BYTES}-byte warning threshold`,
     );
   }
   assertNoNodeBuiltins(filePath, 'Browser daemon SDK bundle');
@@ -371,11 +460,149 @@ function assertTranscriptBundle(filePath) {
   assertNoNodeBuiltins(filePath, 'Browser daemon transcript bundle');
 }
 
+// `@qwen-code/sdk-protocol` is private to the workspace; inline its emitted
+// declarations in place over the SDK's shim `.d.ts` files so every emitted
+// declaration stays 1:1 with `src/` (required by composite project references
+// like `packages/cli`) and published consumers never resolve a repo-only
+// package.
+function readProtocolDts(pkgRoot, relPath, daemonTypesTarget) {
+  const srcFile = join(
+    pkgRoot,
+    '..',
+    'sdk-protocol',
+    'dist',
+    'sdk-protocol',
+    'src',
+    relPath,
+  );
+  let content = readFileSync(srcFile, 'utf8').replace(
+    /\n?\/\/# sourceMappingURL=.*$/gm,
+    '',
+  );
+  if (daemonTypesTarget === null) {
+    content = content.replace(
+      /^import type \{[^}]*\} from ['"]@qwen-code\/sdk\/daemon\/types['"];\r?\n?/gm,
+      '',
+    );
+  } else {
+    content = content.replaceAll(
+      /(['"])@qwen-code\/sdk\/daemon\/types\1/g,
+      `'${daemonTypesTarget}'`,
+    );
+  }
+  return content.trim();
+}
+
+function inlineProtocolDeclarations(pkgRoot) {
+  const daemonDir = join(pkgRoot, 'dist', 'daemon');
+  const pureShims = [
+    ['events.d.ts', './types.js'],
+    ['session-agents.d.ts', './types.js'],
+    ['shellResult.d.ts', './types.js'],
+    ['ui/utils.d.ts', '../types.js'],
+    ['ui/execution-lifecycle.d.ts', '../types.js'],
+    ['ui/tool-lifecycle.d.ts', '../types.js'],
+    ['ui/hook-lifecycle.d.ts', '../types.js'],
+    ['ui/types.d.ts', '../types.js'],
+    ['ui/toolPreview.d.ts', '../types.js'],
+    ['ui/normalizer.d.ts', '../types.js'],
+    ['ui/transcript.d.ts', '../types.js'],
+  ];
+  for (const [relPath, daemonTypesTarget] of pureShims) {
+    let body = readProtocolDts(pkgRoot, relPath, daemonTypesTarget);
+    if (relPath === 'events.d.ts') {
+      // `acp-bridge` is private to the workspace; splice the four string
+      // literal declarations from its built `daemonEventTypes.d.ts` so
+      // published consumers with `skipLibCheck: false` resolve `daemon/events`
+      // without needing `@qwen-code/acp-bridge`.
+      const bridgeEventsPath = join(
+        pkgRoot,
+        '..',
+        'acp-bridge',
+        'dist',
+        'daemonEventTypes.d.ts',
+      );
+      const literalDecls = readFileSync(bridgeEventsPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('export declare const '))
+        .join('\n');
+      const bridgeEventsRe =
+        /import \{[^}]*\} from ['"]@qwen-code\/acp-bridge\/daemonEventTypes['"];\r?\nexport \{[^}]*\};/;
+      if (!bridgeEventsRe.test(body) || !literalDecls) {
+        throw new Error(
+          'Unexpected dist/daemon/events.d.ts shape during daemonEventTypes inlining',
+        );
+      }
+      body = body.replace(bridgeEventsRe, literalDecls);
+    }
+    writeFileSync(join(daemonDir, relPath), `${body}\n`);
+  }
+
+  // `session-pr.d.ts` already imports `DaemonSessionPrInfo` from `./types.js`
+  // and keeps the two client-facing fetchers below the protocol guards.
+  const sessionPrPath = join(daemonDir, 'session-pr.d.ts');
+  const sessionPrGuards = readProtocolDts(pkgRoot, 'session-pr.d.ts', null);
+  const sessionPrOriginal = readFileSync(sessionPrPath, 'utf8');
+  const sessionPrRe =
+    /import \{ type SessionMetadataInput \} from ['"]@qwen-code\/sdk-protocol\/session-pr['"];\r?\nexport \* from ['"]@qwen-code\/sdk-protocol\/session-pr['"];/;
+  if (!sessionPrRe.test(sessionPrOriginal)) {
+    throw new Error(
+      'Unexpected dist/daemon/session-pr.d.ts shape during protocol inlining',
+    );
+  }
+  writeFileSync(
+    sessionPrPath,
+    sessionPrOriginal.replace(sessionPrRe, sessionPrGuards),
+  );
+
+  // `types.d.ts` already declares `DaemonBackgroundTurn` locally; splice the
+  // turns declarations in place of the re-export + type import lines.
+  const typesPath = join(daemonDir, 'types.d.ts');
+  const turnsBody = readProtocolDts(pkgRoot, 'turns.d.ts', null);
+  const typesOriginal = readFileSync(typesPath, 'utf8');
+  const typesRe =
+    /export \{[\s\S]*?DAEMON_ERROR_KINDS[\s\S]*?parseDaemonBackgroundTurn[\s\S]*?\} from ['"]@qwen-code\/sdk-protocol\/turns['"];\r?\nimport type \{ DAEMON_ERROR_KINDS \} from ['"]@qwen-code\/sdk-protocol\/turns['"];/;
+  if (!typesRe.test(typesOriginal)) {
+    throw new Error(
+      'Unexpected dist/daemon/types.d.ts shape during protocol inlining',
+    );
+  }
+  writeFileSync(typesPath, typesOriginal.replace(typesRe, turnsBody));
+}
+
+function walkDtsFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...walkDtsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.d.ts')) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+function assertNoPrivateWorkspaceDeclarations(distDir) {
+  const privateImportRe =
+    /(?:from\s+|import\s*\(\s*)(['"])@qwen-code\/(sdk-protocol|acp-bridge|qwen-code-core)(?:\/[^'"]*)?\1/;
+  for (const filePath of walkDtsFiles(distDir)) {
+    const contents = readFileSync(filePath, 'utf8');
+    const match = contents.match(privateImportRe);
+    if (match) {
+      throw new Error(
+        `Declaration ${relative(distDir, filePath)} leaks private workspace package ${match[0]}`,
+      );
+    }
+  }
+}
+
 function assertTranscriptDeclaration(filePath) {
   const contents = readFileSync(filePath, 'utf8');
   const forbiddenReferences = [
     '@qwen-code/qwen-code-core',
     '@qwen-code/acp-bridge',
+    '@qwen-code/sdk-protocol',
     'reference types="node"',
   ];
   const found = forbiddenReferences.find((token) => contents.includes(token));

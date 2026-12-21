@@ -46,12 +46,12 @@ export class AutoReconnectTransport implements DaemonTransport {
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly preferredType: DaemonTransportType;
   private readonly factory?: TransportFactory;
+  private multiplexEnabled: boolean | undefined;
   private _disposed = false;
 
   /** Mutex: only one reconnect attempt at a time. */
   private reconnecting: Promise<void> | undefined;
 
-  readonly supportsReplay: boolean;
   readonly restFetch: typeof globalThis.fetch;
 
   constructor(opts: {
@@ -71,14 +71,19 @@ export class AutoReconnectTransport implements DaemonTransport {
     this.restFetch = this.fetchFn;
     this.preferredType = opts.preferredType ?? 'rest';
     this.factory = opts.factory;
-    this.inner =
-      opts.initial ??
-      new RestSseTransport(this.baseUrl, this.token, this.fetchFn);
-    this.supportsReplay = this.inner.supportsReplay;
+    this.inner = opts.initial ?? this.createRestTransport();
+  }
+
+  private createRestTransport(): RestSseTransport {
+    return new RestSseTransport(this.baseUrl, this.token, this.fetchFn);
   }
 
   get type(): DaemonTransportType {
     return this.inner.type;
+  }
+
+  get supportsReplay(): boolean {
+    return this.inner.supportsReplay;
   }
 
   get connected(): boolean {
@@ -97,6 +102,7 @@ export class AutoReconnectTransport implements DaemonTransport {
     } catch (err) {
       if (err instanceof DaemonTransportClosedError && !this._disposed) {
         await this.reconnect();
+        if (this._disposed) throw new DaemonTransportClosedError();
         return this.inner.fetch(url, init, opts);
       }
       throw err;
@@ -114,11 +120,17 @@ export class AutoReconnectTransport implements DaemonTransport {
     } catch (err) {
       if (err instanceof DaemonTransportClosedError && !this._disposed) {
         await this.reconnect();
+        if (this._disposed) throw new DaemonTransportClosedError();
         yield* this.inner.subscribeEvents(sessionId, opts);
       } else {
         throw err;
       }
     }
+  }
+
+  setMultiplexEnabled(enabled: boolean): void {
+    this.multiplexEnabled = enabled;
+    this.inner.setMultiplexEnabled?.(enabled);
   }
 
   dispose(): void {
@@ -148,16 +160,28 @@ export class AutoReconnectTransport implements DaemonTransport {
     }
 
     // Try preferred transport via factory.
+    let replacement: DaemonTransport | undefined;
     if (this.factory) {
       try {
-        this.inner = await this.factory(this.preferredType);
-        return;
+        replacement = await this.factory(this.preferredType);
       } catch {
         // Factory failed — fall back to REST.
       }
     }
 
-    // Fallback: create a fresh RestSseTransport.
-    this.inner = new RestSseTransport(this.baseUrl, this.token, this.fetchFn);
+    if (this._disposed) {
+      try {
+        replacement?.dispose();
+      } catch {
+        /* cleanup must not replace the closure error */
+      }
+      throw new DaemonTransportClosedError();
+    }
+
+    // Use the preferred transport, or fall back to REST.
+    this.inner = replacement ?? this.createRestTransport();
+    if (this.multiplexEnabled !== undefined) {
+      this.inner.setMultiplexEnabled?.(this.multiplexEnabled);
+    }
   }
 }

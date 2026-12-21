@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { GenerateContentParameters, Part } from '@google/genai';
+import type {
+  FinishReason,
+  GenerateContentParameters,
+  Part,
+} from '@google/genai';
 import type { Config } from '../../config/config.js';
 import type {
   ContentGeneratorConfig,
@@ -14,6 +18,7 @@ import type { OpenAICompatibleProvider } from './provider/index.js';
 import type { OpenAIResponseParsingOptions } from './responseParsingOptions.js';
 import type { StreamingToolCallParser } from './streamingToolCallParser.js';
 import type { TaggedThinkingParser } from './taggedThinkingParser.js';
+import type { TrailingThinkingTagFilter } from './trailing-thinking-tag-filter.js';
 
 export interface StreamingTextDeltaState {
   /**
@@ -42,7 +47,49 @@ export interface StreamingTextDeltaState {
 export interface RequestContext {
   model: string;
   modalities: InputModalities;
+  /**
+   * Set on a 400-media recovery retry so the converter degrades only the
+   * rejected media part(s) (or all media parts when `degradedParts` is
+   * omitted) to an actionable placeholder carrying the provider's 400 reason,
+   * instead of claiming the model does not support that modality
+   * (QwenLM/qwen-code#20115).
+   */
+  mediaRejection?: {
+    reason: string;
+    degradedParts?: ReadonlySet<Part>;
+    /** Reason for the remaining parts if the targeted retry also failed. */
+    fallbackReason?: string;
+  };
+  // Optional `detail` stamped on each image_url part (see ContentGeneratorConfig).
+  imageDetail?: 'low' | 'high' | 'auto';
   startTime: number;
+  /**
+   * Effective output-token ceiling sent on the wire (`max_tokens` or a
+   * provider-specific budget key), set by the pipeline once the request is
+   * built. The converter cross-checks it against reported usage before
+   * treating incomplete tool-call JSON as max_tokens truncation
+   * (QwenLM/qwen-code#12970).
+   */
+  maxOutputTokens?: number;
+  /**
+   * Set by the converter when it rewrites a provider-reported finish_reason to
+   * "length" on incomplete tool-call JSON while that chunk's own usage could
+   * not decide whether the response really hit the output limit. The pipeline
+   * requests `stream_options.include_usage`, and under that convention usage
+   * arrives on a *later* `choices: []` chunk, so the parked finish response is
+   * where the delayed evidence first exists: the pipeline settles the rewrite
+   * there, before yielding, and restores the provider's own reason when the
+   * merged totals disprove truncation (QwenLM/qwen-code#12970).
+   *
+   * One-shot: set on this stream's own finish chunk and consumed by
+   * `settleParkedTruncationOverride` before that response is yielded. Nothing
+   * clears it at stream start — a stale park is unreachable only because a
+   * RequestContext is fresh per `executeWithErrorHandling` call and the
+   * streaming executor returns a lazy generator, so no `executeAttempt` retry
+   * can run after the converter has parked one. If that ever changes, this
+   * field needs an explicit per-attempt reset.
+   */
+  pendingTruncationOverride?: { finishReason: FinishReason };
   toolCallParser?: StreamingToolCallParser;
   responseParsingOptions?: OpenAIResponseParsingOptions;
   taggedThinkingParser?: TaggedThinkingParser;
@@ -53,12 +100,19 @@ export interface RequestContext {
   // Default keeps tool result text as content parts; "string" is an opt-in
   // compatibility mode for older OpenAI-compatible tool templates.
   toolResultContentFormat?: ContentGeneratorConfig['toolResultContentFormat'];
+  // Controls whether `input_audio.data` uses DashScope Data URI encoding
+  // (`data:audio/...;base64,...`) or standard OpenAI raw base64. Computed
+  // automatically in pipeline.ts from the endpoint (DashScope/Qwen OAuth =>
+  // true; standard OpenAI / SGLang / others => false). Defaults to true when
+  // omitted so direct converter callers retain existing behavior.
+  useAudioDataUri?: boolean;
   /**
    * Per-stream mutable state for cumulative-delta normalization on the visible
    * content channel. Initialised lazily on first use. Must NOT be shared or
    * reused across requests — stale state will silently corrupt text output.
    */
   textDeltaState?: StreamingTextDeltaState;
+  trailingThinkingTagFilter?: TrailingThinkingTagFilter;
   /**
    * Same as textDeltaState but for the reasoning/thinking content channel.
    * The two channels are tracked independently so interleaved chunks on each

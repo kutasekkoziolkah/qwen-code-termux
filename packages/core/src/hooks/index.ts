@@ -15,6 +15,28 @@ export { HookAggregator } from './hookAggregator.js';
 export { HookPlanner, hookEventSupportsMatcher } from './hookPlanner.js';
 export { HookEventHandler } from './hookEventHandler.js';
 export { createInstructionsLoadedCallback } from './instructionsLoadedCallback.js';
+export { buildHooksListing, describeHookConfig } from './hooks-listing.js';
+export type {
+  HooksListing,
+  HooksListingConfig,
+  HooksListingDisabledReason,
+  HooksListingOrigin,
+  HooksListingRow,
+} from './hooks-listing.js';
+export {
+  collectDisabledHookEntries,
+  computeHookKey,
+  isHookDisabledByList,
+  matchesHookIdentifier,
+} from './hook-key.js';
+export { inspectHookHealth } from './hook-health.js';
+export type { HookHealthStatus } from './hook-health.js';
+export {
+  HookCircuitBreaker,
+  DEFAULT_HOOK_FAILURE_THRESHOLD,
+  getCircuitBreakerKey,
+} from './hook-circuit-breaker.js';
+export type { HookMuteReason, HookMuteState } from './hook-circuit-breaker.js';
 
 // Export new hook runners
 export { HttpHookRunner } from './httpHookRunner.js';
@@ -38,6 +60,21 @@ export {
   extractEnvVarNames,
 } from './envInterpolator.js';
 export { UrlValidator, createUrlValidator } from './urlValidator.js';
+export { HOOK_EVENT_DISPLAY, hookEventDisplay } from './hook-event-display.js';
+export type { HookEventDisplayMeta } from './hook-event-display.js';
+export {
+  DEFAULT_COMMAND_HOOK_TIMEOUT_SECONDS,
+  DEFAULT_HTTP_HOOK_TIMEOUT_SECONDS,
+  DEFAULT_PROMPT_HOOK_TIMEOUT_SECONDS,
+  DEFAULT_FUNCTION_HOOK_TIMEOUT_MS,
+  describeHookTimeout,
+  isLegacyMillisecondHookTimeout,
+  resolveCommandHookTimeoutMs,
+} from './hook-timeout.js';
+export type {
+  HookTimeoutDescription,
+  HookTimeoutSource,
+} from './hook-timeout.js';
 
 // Export interfaces and enums
 export type { HookRegistryEntry } from './hookRegistry.js';

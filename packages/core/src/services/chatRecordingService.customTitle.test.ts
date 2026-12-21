@@ -6,10 +6,11 @@
 
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../config/config.js';
+import { ApprovalMode } from '../config/approval-mode.js';
 import {
   ChatRecordingService,
   type ChatRecord,
@@ -29,6 +30,17 @@ vi.mock('node:crypto', () => ({
   })),
 }));
 vi.mock('../utils/jsonl-utils.js');
+// The transcript and its synthetic path are already mocked here; real archive
+// exclusion is covered by session-archive-write-fence.test.ts.
+vi.mock('./session-archive-write-fence.js', () => ({
+  acquireSessionArchiveWriteLock: vi.fn(async () => ({
+    assertHeld: vi.fn(),
+    release: vi.fn(async () => {}),
+  })),
+  assertSessionArchiveGeneration: vi.fn(),
+  readSessionArchiveGeneration: vi.fn(),
+  withSessionArchiveWriteLockSync: vi.fn((_path, run) => run()),
+}));
 
 function resumedSessionWithTitle(
   title: string,
@@ -77,6 +89,7 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       getProjectRoot: vi.fn().mockReturnValue('/test/project/root'),
       getCliVersion: vi.fn().mockReturnValue('1.0.0'),
       storage: {
+        getRuntimeBaseDir: () => '/test/project/root/.qwen',
         getProjectTempDir: vi
           .fn()
           .mockReturnValue('/test/project/root/.qwen/tmp/hash'),
@@ -85,6 +98,8 @@ describe('ChatRecordingService - recordCustomTitle', () => {
           .mockReturnValue('/test/project/root/.qwen/projects/test-project'),
       },
       getModel: vi.fn().mockReturnValue('qwen-plus'),
+      getAuthType: vi.fn().mockReturnValue(undefined),
+      getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       getFastModel: vi.fn().mockReturnValue(undefined),
       isInteractive: vi.fn().mockReturnValue(false),
       getDebugMode: vi.fn().mockReturnValue(false),
@@ -108,7 +123,7 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       parts.pop();
       return parts.join('/');
     });
-    vi.mocked(execSync).mockReturnValue('main\n');
+    vi.mocked(execFileSync).mockReturnValue('main\n');
     vi.spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
     vi.spyOn(fs, 'writeFileSync').mockImplementation(() => undefined);
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);
@@ -299,6 +314,37 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       ['second-title', 'manual', 'test-session-id'],
     ]);
     expect(chatRecordingService.getCurrentCustomTitle()).toBe('second-title');
+  });
+
+  it('marks an explicit auto rename on the title observer', async () => {
+    const callback = vi.fn();
+    chatRecordingService.setTitleRecordedCallback(callback);
+
+    await expect(
+      chatRecordingService.recordCustomTitle('Explicit auto', 'auto'),
+    ).resolves.toBe(true);
+    expect(callback).toHaveBeenCalledWith(
+      'Explicit auto',
+      'auto',
+      'test-session-id',
+      true,
+    );
+  });
+
+  it('does not mark a background agent auto title as an explicit rename', async () => {
+    const callback = vi.fn();
+    chatRecordingService.setTitleRecordedCallback(callback);
+
+    await expect(
+      chatRecordingService.recordCustomTitle('Agent title', 'auto', {
+        explicitRename: false,
+      }),
+    ).resolves.toBe(true);
+    expect(callback).toHaveBeenCalledWith(
+      'Agent title',
+      'auto',
+      'test-session-id',
+    );
   });
 
   it('keeps durable success when the title observer throws', async () => {

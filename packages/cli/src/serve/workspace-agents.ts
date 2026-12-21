@@ -7,22 +7,24 @@
 import { promises as fs } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { Application, Request, RequestHandler, Response } from 'express';
+import type {
+  Config,
+  SubagentConfig,
+  SubagentLevel,
+} from '@qwen-code/qwen-code-core';
+import { APPROVAL_MODES } from '@qwen-code/qwen-code-core/config/approval-mode.js';
+import { BuiltinAgentRegistry } from '@qwen-code/qwen-code-core/subagents/builtin-agents.js';
 import {
-  APPROVAL_MODES,
-  BuiltinAgentRegistry,
   SubagentError,
   SubagentErrorCode,
-  SubagentManager,
-  type Config,
-  type SubagentConfig,
-  type SubagentLevel,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/subagents/types.js';
+import { SubagentManager } from '@qwen-code/qwen-code-core/subagents/subagent-manager.js';
 import {
   redactMcpServersSetting,
   restoreRedactedMcpServersSetting,
-} from '../config/mcp-server-secrets.js';
-import { loadSettings } from '../config/settings.js';
-import { writeStderrLine } from '../utils/stdioHelpers.js';
+} from '@qwen-code/serve/support/config/mcp-server-secrets.js';
+import { loadSettings } from '@qwen-code/settings/config/settings.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
 import { isServeDebugMode } from './debug-mode.js';
 import {
   InvalidClientIdError,
@@ -1481,6 +1483,12 @@ function parseAgentConfig(
   level: SubagentLevel,
   res: Response,
 ): SubagentConfig | undefined {
+  if ('executionBackend' in body) {
+    return sendInvalidConfig(
+      res,
+      'Daemon agents do not support executionBackend.',
+    );
+  }
   const rawName = body['name'];
   if (typeof rawName !== 'string' || rawName.trim().length === 0) {
     res.status(422).json({
@@ -1517,16 +1525,8 @@ function parseAgentConfig(
     });
     return undefined;
   }
-  // Reject names that shadow a built-in subagent. Without this check a
-  // client could `POST /workspace/agents { name: "general-purpose" }`
-  // and write a project-level file at `<workspace>/.qwen/agents/
-  // general-purpose.md`. List/load resolve the project entry first
-  // (project > builtin), but `SubagentManager.deleteSubagent` rejects
-  // by name alone (`subagent-manager.ts:302`) — so DELETE returns 403
-  // `agent_readonly` and the file becomes undeleteable through the
-  // API. Surface the conflict at create time instead. The check is
-  // case-insensitive (`BuiltinAgentRegistry.isBuiltinAgent` lowercases
-  // both sides), matching `loadSubagent`'s case-insensitive cascade.
+  // API-created definitions reserve builtin names even though manually authored
+  // project/user definitions can shadow builtins and remain deletable.
   if (BuiltinAgentRegistry.isBuiltinAgent(name)) {
     res.status(422).json({
       error: `"${name}" shadows a built-in subagent and cannot be used as a project- or user-level agent name. Choose a different name.`,
@@ -1691,6 +1691,12 @@ function parseAgentUpdates(
   body: Record<string, unknown>,
   res: Response,
 ): Partial<SubagentConfig> | undefined {
+  if ('executionBackend' in body) {
+    return sendInvalidConfig(
+      res,
+      'Daemon agents do not support executionBackend.',
+    );
+  }
   const updates: Partial<SubagentConfig> = {};
   if ('description' in body) {
     const value = body['description'];

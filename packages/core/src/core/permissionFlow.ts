@@ -19,6 +19,7 @@
  * `invocation.getConfirmationDetails()`.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type { AnyToolInvocation } from '../tools/tools.js';
 import type { Config } from '../config/config.js';
 import { ApprovalMode } from '../config/approval-mode.js';
@@ -27,10 +28,55 @@ import {
   buildPermissionCheckContext,
   evaluatePermissionRules,
 } from './permission-helpers.js';
+import { parseRule } from '../permissions/rule-parser.js';
 import type { PermissionDecision } from '../permissions/types.js';
 import type { ToolCallConfirmationDetails } from '../tools/tools.js';
 
 export type PermissionFlowPermission = PermissionDecision;
+
+export function canUsePortableApproval(
+  config: Config,
+  toolName: string,
+  flow: PermissionFlowResult,
+  approvedInput: Record<string, unknown> | undefined,
+  params: Record<string, unknown>,
+): boolean {
+  if (
+    !approvedInput ||
+    flow.pmForcedAsk ||
+    flow.requiresUserInteraction ||
+    flow.finalPermission === 'deny' ||
+    config.getDisableAllHooks()
+  )
+    return false;
+  const mode = config.getApprovalMode();
+  return (
+    (mode === ApprovalMode.DEFAULT || mode === ApprovalMode.AUTO_EDIT) &&
+    toolName !== ToolNames.ASK_USER_QUESTION &&
+    toolName !== ToolNames.ENTER_PLAN_MODE &&
+    toolName !== ToolNames.EXIT_PLAN_MODE &&
+    isDeepStrictEqual(approvedInput, params)
+  );
+}
+
+/** Plan constrains actions while Shell keeps the selected execution policy. */
+export function getToolApprovalMode(
+  config: Config,
+  toolName: string,
+): ApprovalMode {
+  const mode = config.getApprovalMode();
+  if (
+    mode === ApprovalMode.PLAN &&
+    (toolName === ToolNames.SHELL || toolName === ToolNames.MONITOR)
+  ) {
+    return (
+      config.getPlanExecutionMode?.() ??
+      config.getPrePlanMode?.() ??
+      ApprovalMode.DEFAULT
+    );
+  }
+  return mode;
+}
 
 export interface PermissionFlowResult {
   /** The tool's intrinsic L3 permission before PermissionManager rules. */
@@ -39,6 +85,8 @@ export interface PermissionFlowResult {
   finalPermission: PermissionFlowPermission;
   /** Whether PM forced 'ask' (hides "Always Allow" buttons) */
   pmForcedAsk: boolean;
+  /** Whether an explicit PM allow rule matched this invocation */
+  pmExplicitAllow?: boolean;
   /** Deny message (only set when finalPermission === 'deny') */
   denyMessage?: string;
   /** Permission check context (needed for injectPermissionRulesIfMissing) */
@@ -65,23 +113,23 @@ export async function evaluatePermissionFlow(
   invocation: AnyToolInvocation,
   toolName: string,
   toolParams: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<PermissionFlowResult> {
   // ── L3: Tool's default permission ───────────────────────────────────
-  const defaultPermission = await invocation.getDefaultPermission();
+  const defaultPermission = await invocation.getDefaultPermission(signal);
 
   // ── L4: PermissionManager override ──────────────────────────────────
   const pm = config.getPermissionManager?.();
   const pmCtx = buildPermissionCheckContext(
     toolName,
-    toolParams,
+    // Some tools scope their rules by values derived during the L3 check.
+    invocation.getPermissionMatchParams?.() ?? toolParams,
     config.getTargetDir?.() ?? '',
     invocation.permissionAliases,
+    invocation.mcpIdentity,
   );
-  const { finalPermission, pmForcedAsk } = await evaluatePermissionRules(
-    pm,
-    defaultPermission,
-    pmCtx,
-  );
+  const { finalPermission, pmForcedAsk, pmExplicitAllow } =
+    await evaluatePermissionRules(pm, defaultPermission, pmCtx);
   const requiresUserInteraction =
     invocation.requiresUserInteraction?.() === true;
   const effectivePermission =
@@ -94,6 +142,7 @@ export async function evaluatePermissionFlow(
     defaultPermission,
     finalPermission: effectivePermission as PermissionFlowPermission,
     pmForcedAsk,
+    pmExplicitAllow,
     pmCtx,
     requiresUserInteraction,
   };
@@ -107,11 +156,44 @@ export async function evaluatePermissionFlow(
       const ruleInfo = matchingRule
         ? ` Matching deny rule: "${matchingRule}".`
         : '';
-      result.denyMessage = `Tool "${toolName}" is denied by permission rules.${ruleInfo}`;
+      // A specifier-scoped deny (e.g. `Bash(npm view *)`) blocks only this
+      // invocation, not the whole tool. Say so explicitly so the model does
+      // not abandon the tool entirely (issue #11405). Tool-wide catch-alls
+      // (`Bash(*)`, `Read(//**)`, `WebFetch(*)`) block the tool entirely and
+      // must NOT get this reassurance.
+      const stillPermitted =
+        matchingRule && !isToolWideDenyRule(matchingRule)
+          ? ' Other uses of this tool are still permitted.'
+          : '';
+      result.denyMessage = `This "${toolName}" invocation was denied by permission rules.${ruleInfo}${stillPermitted}`;
     }
   }
 
   return result;
+}
+
+/**
+ * Whether a raw deny-rule string blocks the tool as a whole (tool-wide)
+ * rather than a single scoped invocation.
+ *
+ * Tool-wide forms are the bare tool name (`Bash`), an empty specifier
+ * (`Bash()`), the command/domain catch-all (`Bash(*)`, `WebFetch(*)`), and
+ * the filesystem-root path catch-all (`Read(//**)`). A rule like
+ * `Bash(npm view *)` is scoped and returns false.
+ */
+function isToolWideDenyRule(raw: string): boolean {
+  const rule = parseRule(raw);
+  if (!rule.specifier) {
+    // No specifier blocks the whole tool; a param-matcher-only rule
+    // (e.g. `Agent(model:opus)`) is still scoped by its matchers.
+    return !rule.toolParamMatchers?.length;
+  }
+  if (rule.specifierKind === 'path') {
+    // `//**` resolves to the filesystem root (`/**`) and matches every path.
+    return rule.specifier === '//**';
+  }
+  // `*` is the documented catch-all for command and domain specifiers.
+  return rule.specifier === '*';
 }
 
 /**

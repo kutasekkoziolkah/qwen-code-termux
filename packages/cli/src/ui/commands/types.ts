@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { RestoreToolResponseBinding } from '../utils/restore-tool-response.js';
 import type { MutableRefObject, ReactNode } from 'react';
 import type { Content, PartListUnion } from '@google/genai';
 import type {
@@ -12,12 +13,15 @@ import type {
   GoalStateCause,
   Logger,
   SessionListItem,
+  ToolArtifact,
 } from '@qwen-code/qwen-code-core';
 import type {
   HistoryItemWithoutId,
   HistoryItem,
   HistoryItemBtw,
   ConfirmationRequest,
+  ContextCompressionMeta,
+  ContextCompressionNotice,
 } from '../types.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import type { UseHistoryManagerReturn } from '../hooks/useHistoryManager.js';
@@ -28,6 +32,7 @@ import type {
 } from '../state/extensions.js';
 import type { ExtensionRefreshState } from '../../config/extension-refresh-state.js';
 import type { PeerMessaging } from '../../peerMessaging/peer-messaging.js';
+import type { ReasoningEffort } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 
 export interface NonInteractiveSlashCommandPolicy {
   readonly allowSessionReset: boolean;
@@ -55,6 +60,8 @@ export interface CommandContext {
     name: string;
     /** The arguments string that follows the command name. */
     args: string;
+    /** The visible user history item owned by this invocation. */
+    historyItemId?: number;
   };
   // Core services and configuration
   services: {
@@ -76,7 +83,7 @@ export interface CommandContext {
     /** Adds a new item to the history display. */
     addItem: UseHistoryManagerReturn['addItem'];
     /** Clears all history items and the console screen. */
-    clear: () => void;
+    clear: (sessionId?: string) => void;
     /** Clears transient assistant output before replacing conversation history. */
     clearPendingState?: () => void;
     /**
@@ -106,12 +113,13 @@ export interface CommandContext {
      * Loads a new set of history items, replacing the current history.
      *
      * @param history The array of history items to load.
+     * @param mode Expand existing rows without discarding live-only history.
      */
-    loadHistory: UseHistoryManagerReturn['loadHistory'];
+    loadHistory: (history: HistoryItem[], mode?: 'expand') => void;
     /** Refreshes the static history display in Ink. */
     refreshStatic: () => void;
     toggleVimEnabled: () => Promise<boolean>;
-    setGeminiMdFileCount: (count: number) => void;
+    setMemoryFileCount: (count: number) => void;
     reloadCommands: () => void | Promise<void>;
     setSessionName: (name: string | null) => void;
     extensionsUpdateState: Map<string, ExtensionUpdateStatus>;
@@ -125,11 +133,18 @@ export interface CommandContext {
     sessionShellAllowlist: Set<string>;
     /** Reset session metrics and prompt counters for a fresh session. */
     startNewSession?: (sessionId: string) => void;
+    setReasoningEffort?: (effort: ReasoningEffort) => Promise<void>;
   };
   // Flag to indicate if an overwrite has been confirmed
   overwriteConfirmed?: boolean;
   /** Abort signal for cancelling long-running slash command operations via ESC. */
   abortSignal?: AbortSignal;
+  confirmAction?: (title: string, content: string) => Promise<boolean>;
+  /**
+   * Protects a state change until dispatch settles. Returns false if the
+   * command can no longer commit.
+   */
+  beginCommit?: () => boolean;
 }
 
 /**
@@ -139,6 +154,7 @@ export interface ToolActionReturn {
   type: 'tool';
   toolName: string;
   toolArgs: Record<string, unknown>;
+  restoreResponseBinding?: RestoreToolResponseBinding;
 }
 
 /** The return type for a command action that results in the app quitting. */
@@ -155,6 +171,8 @@ export interface MessageActionReturn {
   type: 'message';
   messageType: 'info' | 'warning' | 'error';
   content: string;
+  /** Files already written by the command; advisory metadata for ACP clients. */
+  artifacts?: ToolArtifact[];
 }
 
 export type GoalCommandOperation =
@@ -179,7 +197,20 @@ export interface GoalControlActionReturn {
 export interface StreamMessagesActionReturn {
   type: 'stream_messages';
   messages: AsyncGenerator<
-    { messageType: 'info' | 'warning' | 'error'; content: string },
+    {
+      messageType: 'info' | 'warning' | 'error';
+      content: string;
+      /**
+       * Machine-readable companion to `content` for consumers that render the
+       * message themselves. Only the compression commands set it.
+       */
+      contextCompression?: ContextCompressionMeta;
+      /**
+       * Same, for the invocation note. A separate key on purpose: the two
+       * frames merge into one block, where a shared key would be overwritten.
+       */
+      contextCompressionNotice?: ContextCompressionNotice;
+    },
     void,
     unknown
   >;
@@ -220,6 +251,7 @@ export interface OpenDialogActionReturn {
     | 'memory'
     | 'model'
     | 'fast-model'
+    | 'advisor-model'
     | 'voice-model'
     | 'vision-model'
     | 'compaction-model'
@@ -231,6 +263,7 @@ export interface OpenDialogActionReturn {
     | 'permissions'
     | 'approval-mode'
     | 'effort'
+    | 'output-style'
     | 'resume'
     | 'delete'
     | 'branch'
@@ -254,7 +287,7 @@ export interface LoadHistoryActionReturn {
 
 /**
  * The return type for a command action that should immediately submit
- * content as a prompt to the Gemini model.
+ * content as a prompt to the model.
  */
 export interface SubmitPromptActionReturn {
   type: 'submit_prompt';
@@ -410,6 +443,9 @@ export interface SlashCommand {
    */
   canRunDuringStreaming?: boolean;
 
+  /** Whether Esc may abandon a running action. Defaults to true. */
+  canCancel?: boolean;
+
   // ── Phase 1: visibility ────────────────────────────────────────────────
   /**
    * Whether users can invoke this command via a slash command.
@@ -465,11 +501,20 @@ export interface SlashCommand {
   /** Usage examples shown in Help and completion. */
   examples?: string[];
 
+  /**
+   * The documented `/name` of a saved-workflow command. `CommandService` may
+   * rename an extension workflow on a collision; a `slashCommands.disabled`
+   * entry written with this name still matches the renamed command.
+   */
+  workflowName?: string;
+
   /** Parsed skill metadata for skill-backed commands. Used by ACP clients. */
   skillDetail?: {
     name: string;
+    // The manifest spelling when `name` carries an owner prefix; carried
+    // because the extension-skill store and the manifest both key on it.
+    authoredName?: string;
     description?: string;
-    body?: string;
     filePath?: string;
     level?: string;
     extensionName?: string;

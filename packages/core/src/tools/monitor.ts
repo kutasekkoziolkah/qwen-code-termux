@@ -16,13 +16,17 @@
  * Auto-stops after max_events or idle_timeout_ms of silence.
  */
 
-import { spawn } from 'node:child_process';
+import { codeModeFields } from '../code-mode/tool-call-runtime.js';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { executeRuntimeShell } from '../sandbox/runtime-shell.js';
+import { assertShellSandboxCwd } from '../sandbox/runtime-shell-policy.js';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import stripAnsi from 'strip-ansi';
 import type { Config } from '../config/config.js';
 import { ToolNames, ToolDisplayNames } from './tool-names.js';
+import { sanitizeMonitorLine } from './monitor-sanitize.js';
 import type {
   ToolInvocation,
   ToolResult,
@@ -34,7 +38,9 @@ import type {
 import type { PermissionDecision } from '../permissions/types.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 import { getErrorMessage } from '../utils/errors.js';
+import { ToolErrorType } from '../utils/tool-error-type.js';
 import {
+  buildOutsideWorkspaceWarning,
   buildShellExecWarnings,
   getCommandRoot,
   getShellConfiguration,
@@ -84,59 +90,7 @@ function truncateDisplayDescription(description: string): string {
 // by inserting a zero-width space (U+200B) immediately after the `<` (or
 // `</`), which is invisible in display but breaks the tag from a parser's
 // perspective.
-const STRUCTURAL_ENVELOPE_TAGS = new Set([
-  'task-notification',
-  'task-id',
-  'tool-use-id',
-  'kind',
-  'status',
-  'event-count',
-  'summary',
-  'result',
-]);
-
-const STRUCTURAL_TAG_REGEX = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)>/g;
-
-/**
- * Sanitize a single monitor output line before it is forwarded to the model.
- *
- * Two defenses, in order:
- *   1. Strip C0 control characters (0x00–0x1F) except tab (0x09) and C1
- *      control characters (0x80–0x9F). These can carry terminal escape
- *      sequences, NUL bytes, or framing characters that survive
- *      `strip-ansi` and may interfere with downstream rendering or
- *      transport.
- *   2. Defang structural envelope tag names (see `STRUCTURAL_ENVELOPE_TAGS`)
- *      by inserting a zero-width space after the `<` / `</`. This is a
- *      defense-in-depth measure: `escapeXml` in MonitorRegistry already
- *      protects the XML structure today, but if any future emission path
- *      forgets to escape, untrusted log content cannot spoof a
- *      `</task-notification>` boundary or fabricate a sibling notification.
- *
- * Exported for unit testing.
- */
-export function sanitizeMonitorLine(line: string): string {
-  let cleaned = '';
-  for (let i = 0; i < line.length; i++) {
-    const code = line.charCodeAt(i);
-    if (code === 0x09) {
-      cleaned += line[i];
-      continue;
-    }
-    if (code < 0x20) continue; // C0 controls (NUL, BEL, ESC, etc.)
-    if (code >= 0x80 && code <= 0x9f) continue; // C1 controls
-    cleaned += line[i];
-  }
-
-  cleaned = cleaned.replace(STRUCTURAL_TAG_REGEX, (match, slash, tagName) => {
-    if (!STRUCTURAL_ENVELOPE_TAGS.has(String(tagName).toLowerCase())) {
-      return match;
-    }
-    return slash === '/' ? `</\u200B${tagName}>` : `<\u200B${tagName}>`;
-  });
-
-  return cleaned;
-}
+export { sanitizeMonitorLine } from './monitor-sanitize.js';
 
 export interface MonitorToolParams {
   command: string;
@@ -170,7 +124,20 @@ class MonitorToolInvocation extends BaseToolInvocation<
     return `Monitor: ${truncateDisplayDescription(desc)}`;
   }
 
+  private isDirectoryOutsideWorkspace(): boolean {
+    return (
+      !!this.params.directory &&
+      !this.config
+        .getWorkspaceContext()
+        .isPathWithinWorkspace(this.params.directory)
+    );
+  }
+
   override async getDefaultPermission(): Promise<PermissionDecision> {
+    if (this.config.getShellExecutionSandbox?.()) return 'ask';
+    // Like read_file outside the workspace: ask rather than reject at build
+    // time, so an approval (or YOLO) can let it run.
+    if (this.isDirectoryOutsideWorkspace()) return 'ask';
     const normalized = normalizeMonitorShellCommand(this.params.command);
     const command = normalized.safetyCommand;
     const cwd =
@@ -222,7 +189,8 @@ class MonitorToolInvocation extends BaseToolInvocation<
       // permission boundary.
       let isReadOnly = false;
       try {
-        isReadOnly = await isShellCommandReadOnlyASTInDirectory(sub, cwd);
+        if (!this.config.getShellExecutionSandbox?.())
+          isReadOnly = await isShellCommandReadOnlyASTInDirectory(sub, cwd);
       } catch (e) {
         // Conservative fallback: if AST analysis fails, keep the sub-command
         // in the confirmation scope instead of accidentally dropping it.
@@ -271,10 +239,15 @@ class MonitorToolInvocation extends BaseToolInvocation<
     // Checked against both the normalized safety command and the
     // original params.command so wrappers like `bash -c "..."` still
     // trigger the warning.
-    const warnings = buildShellExecWarnings(
-      normalized.safetyCommand,
-      this.params.command,
-    );
+    const warnings = [
+      ...(buildShellExecWarnings(
+        normalized.safetyCommand,
+        this.params.command,
+      ) ?? []),
+      ...(this.params.directory && this.isDirectoryOutsideWorkspace()
+        ? [buildOutsideWorkspaceWarning(this.params.directory)]
+        : []),
+    ];
 
     const confirmationDetails: ToolExecuteConfirmationDetails = {
       type: 'exec',
@@ -289,7 +262,7 @@ class MonitorToolInvocation extends BaseToolInvocation<
         _payload?: ToolConfirmationPayload,
       ) => {},
     };
-    if (warnings) {
+    if (warnings.length > 0) {
       confirmationDetails.warnings = warnings;
     }
     return confirmationDetails;
@@ -301,6 +274,9 @@ class MonitorToolInvocation extends BaseToolInvocation<
       return {
         llmContent: 'Monitor was cancelled before it could start.',
         returnDisplay: 'Monitor cancelled.',
+        // Returned rather than thrown, so the scheduler needs this to avoid
+        // reporting a monitor that never spawned as already completed.
+        interruptedBeforeCompletion: true,
       };
     }
 
@@ -329,19 +305,23 @@ class MonitorToolInvocation extends BaseToolInvocation<
     // Check concurrent monitor limit before spawning
     const running = registry.getRunning();
     if (running.length >= MAX_CONCURRENT_MONITORS) {
+      const message = `Cannot start monitor: maximum concurrent monitors (${MAX_CONCURRENT_MONITORS}) reached. Stop an existing monitor first.`;
       return {
-        llmContent: `Cannot start monitor: maximum concurrent monitors (${MAX_CONCURRENT_MONITORS}) reached. Stop an existing monitor first.`,
+        llmContent: message,
         returnDisplay: `Monitor rejected: too many concurrent monitors.`,
+        error: { message, type: ToolErrorType.EXECUTION_FAILED },
       };
     }
 
     // Independent AbortController — pressing Ctrl+C on the current turn
     // should NOT kill a long-running monitor the user intentionally started.
     const entryAc = new AbortController();
+    const cwd = this.params.directory || this.config.getTargetDir();
 
     const registration: MonitorTaskRegistration = {
       monitorId,
       command,
+      ...(cwd ? { cwd } : {}),
       description,
       status: 'running',
       startTime: Date.now(),
@@ -365,31 +345,35 @@ class MonitorToolInvocation extends BaseToolInvocation<
 
     // Spawn the process
     const { executable, argsPrefix } = getShellConfiguration();
-    let child;
+    const sandboxed = Boolean(this.config.getShellExecutionSandbox?.());
+    let child: ChildProcess | undefined;
     try {
-      child = spawn(executable, [...argsPrefix, command], {
-        cwd: this.params.directory || this.config.getTargetDir(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
-        env: {
-          ...sanitizeChildEnv(process.env),
-          QWEN_CODE: '1',
-          TERM: 'dumb', // no color codes for streaming
-          ...getShellPagerEnv(this.config.getShellExecutionConfig().pager, {
-            includeGitPager: false,
-            platform: os.platform(),
-          }),
-          ...getShellContextEnvVars(),
-        },
-      });
+      if (!sandboxed)
+        child = spawn(executable, [...argsPrefix, command], {
+          cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
+          env: {
+            ...sanitizeChildEnv(process.env),
+            QWEN_CODE: '1',
+            TERM: 'dumb', // no color codes for streaming
+            ...getShellPagerEnv(this.config.getShellExecutionConfig().pager, {
+              includeGitPager: false,
+              platform: os.platform(),
+            }),
+            ...getShellContextEnvVars(),
+          },
+        });
     } catch (err) {
+      const message = `Monitor failed to start: ${getErrorMessage(err)}`;
       return {
-        llmContent: `Monitor failed to start: ${getErrorMessage(err)}`,
+        llmContent: message,
         returnDisplay: `Monitor failed: ${getErrorMessage(err)}`,
+        error: { message, type: ToolErrorType.EXECUTION_FAILED },
       };
     }
 
-    registration.pid = child.pid;
+    registration.pid = child?.pid;
     let exited = false;
 
     // Capture async spawn errors (ENOENT, EACCES, etc.) during the window
@@ -398,7 +382,7 @@ class MonitorToolInvocation extends BaseToolInvocation<
     const captureEarlySpawnError = (err: Error): void => {
       earlySpawnError ??= err;
     };
-    child.on('error', captureEarlySpawnError);
+    child?.on('error', captureEarlySpawnError);
 
     // ----- Line buffering & throttling state ---------------------------------
     // Declared up-front (before `abortHandler`) so that the synchronous abort
@@ -463,34 +447,33 @@ class MonitorToolInvocation extends BaseToolInvocation<
     };
 
     const killChildProcessGroup = (): void => {
-      if (exited || !child.pid) return;
+      const pid = child?.pid;
+      if (exited || !pid) return;
 
       if (process.platform === 'win32') {
-        const tk = spawn(
-          'taskkill',
-          ['/pid', child.pid.toString(), '/f', '/t'],
-          { stdio: 'ignore' },
-        );
+        const tk = spawn('taskkill', ['/pid', pid.toString(), '/f', '/t'], {
+          stdio: 'ignore',
+        });
         tk.on('error', (err) =>
           debugLogger.warn(
-            `Monitor taskkill failed for pid ${child.pid}: ${getErrorMessage(err)}`,
+            `Monitor taskkill failed for pid ${pid}: ${getErrorMessage(err)}`,
           ),
         );
       } else {
         try {
-          process.kill(-child.pid, 'SIGTERM');
+          process.kill(-pid, 'SIGTERM');
         } catch (err) {
           debugLogger.warn(
-            `Monitor ${monitorId} SIGTERM failed (pid=${child.pid}): ${getErrorMessage(err)}`,
+            `Monitor ${monitorId} SIGTERM failed (pid=${pid}): ${getErrorMessage(err)}`,
           );
         }
         setTimeout(() => {
-          if (!exited && child.pid) {
+          if (!exited) {
             try {
-              process.kill(-child.pid, 'SIGKILL');
+              process.kill(-pid, 'SIGKILL');
             } catch (err) {
               debugLogger.warn(
-                `Monitor ${monitorId} SIGKILL escalation failed (pid=${child.pid}): ${getErrorMessage(err)}`,
+                `Monitor ${monitorId} SIGKILL escalation failed (pid=${pid}): ${getErrorMessage(err)}`,
               );
             }
           }
@@ -519,23 +502,30 @@ class MonitorToolInvocation extends BaseToolInvocation<
       abortHandler();
       entryAc.signal.removeEventListener('abort', abortHandler);
       (
-        child.stdout as { destroy?: () => void } | null | undefined
+        child?.stdout as { destroy?: () => void } | null | undefined
       )?.destroy?.();
       (
-        child.stderr as { destroy?: () => void } | null | undefined
+        child?.stderr as { destroy?: () => void } | null | undefined
       )?.destroy?.();
-      child.removeListener('error', captureEarlySpawnError);
-      child.on('error', () => {});
+      child?.removeListener('error', captureEarlySpawnError);
+      child?.on('error', () => {});
+      const message = `Monitor failed to start: ${getErrorMessage(err)}`;
       return {
-        llmContent: `Monitor failed to start: ${getErrorMessage(err)}`,
+        llmContent: message,
         returnDisplay: `Monitor failed: ${getErrorMessage(err)}`,
+        error: { message, type: ToolErrorType.EXECUTION_FAILED },
       };
     }
 
-    const processLines = (buffer: { value: string }, data: Buffer): void => {
+    const processLines = (
+      buffer: { value: string },
+      data: Buffer | string,
+    ): void => {
       if (registration.status !== 'running') return;
 
-      const text = stripAnsi(data.toString('utf-8'));
+      const text = stripAnsi(
+        typeof data === 'string' ? data : data.toString('utf-8'),
+      );
       buffer.value += text;
 
       // Guard against unbounded partial-line accumulation. If a command emits
@@ -570,8 +560,8 @@ class MonitorToolInvocation extends BaseToolInvocation<
       }
     };
 
-    child.stdout?.on('data', (data: Buffer) => processLines(stdoutBuf, data));
-    child.stderr?.on('data', (data: Buffer) => processLines(stderrBuf, data));
+    child?.stdout?.on('data', (data: Buffer) => processLines(stdoutBuf, data));
+    child?.stderr?.on('data', (data: Buffer) => processLines(stderrBuf, data));
 
     // Shared cleanup: flush buffers, remove abort listener, log dropped lines.
     // Called from `close` after stdio streams drain, and from `error` when no
@@ -604,7 +594,7 @@ class MonitorToolInvocation extends BaseToolInvocation<
 
     const settleFromExit = (
       code: number | null,
-      sig: NodeJS.Signals | null,
+      sig: NodeJS.Signals | number | null,
     ): void => {
       if (registration.status !== 'running') return; // already settled
 
@@ -640,16 +630,79 @@ class MonitorToolInvocation extends BaseToolInvocation<
       }
     };
 
-    child.on('exit', onExit);
-    child.on('close', onClose);
-    child.on('error', onError);
-    child.removeListener('error', captureEarlySpawnError);
+    child?.on('exit', onExit);
+    child?.on('close', onClose);
+    child?.on('error', onError);
+    child?.removeListener('error', captureEarlySpawnError);
+
+    if (sandboxed) {
+      try {
+        const shellExecutionConfig = this.config.getShellExecutionConfig();
+        const handle = await executeRuntimeShell(
+          this.config,
+          command,
+          this.params.directory || this.config.getTargetDir(),
+          (event) => {
+            if (event.type === 'binary_detected') {
+              if (registration.status === 'running') {
+                registry.fail(monitorId, 'Binary output detected');
+                entryAc.abort();
+              }
+            } else if (
+              event.type === 'data' &&
+              typeof event.chunk === 'string'
+            ) {
+              processLines(
+                event.stream === 'stderr' ? stderrBuf : stdoutBuf,
+                event.chunk,
+              );
+            }
+          },
+          entryAc.signal,
+          false,
+          {
+            ...shellExecutionConfig,
+            maxBufferedOutputBytes: Math.min(
+              shellExecutionConfig.maxBufferedOutputBytes ??
+                PARTIAL_LINE_BUFFER_CAP,
+              PARTIAL_LINE_BUFFER_CAP,
+            ),
+          },
+          { streamStdout: true },
+        );
+        registration.pid = handle.pid;
+        void handle.result.then(
+          (result) => {
+            exited = true;
+            cleanup();
+            if (result.error) {
+              if (registration.status === 'running')
+                registry.fail(monitorId, result.error.message);
+            } else {
+              settleFromExit(result.exitCode, result.signal);
+            }
+          },
+          (error: unknown) =>
+            onError(error instanceof Error ? error : new Error(String(error))),
+        );
+      } catch (error) {
+        onError(error instanceof Error ? error : new Error(String(error)));
+        const message = `Monitor failed to start: ${getErrorMessage(error)}`;
+        return {
+          llmContent: message,
+          returnDisplay: `Monitor failed: ${getErrorMessage(error)}`,
+          error: { message, type: ToolErrorType.EXECUTION_FAILED },
+        };
+      }
+    }
 
     if (earlySpawnError) {
       onError(earlySpawnError);
+      const message = `Monitor failed to start: ${getErrorMessage(earlySpawnError)}`;
       return {
-        llmContent: `Monitor failed to start: ${getErrorMessage(earlySpawnError)}`,
+        llmContent: message,
         returnDisplay: `Monitor failed: ${getErrorMessage(earlySpawnError)}`,
+        error: { message, type: ToolErrorType.EXECUTION_FAILED },
       };
     }
 
@@ -664,6 +717,11 @@ class MonitorToolInvocation extends BaseToolInvocation<
         `Events will be delivered as notifications. ` +
         `The monitor auto-stops after ${maxEvents} events or ${idleTimeoutMs}ms of silence.\n` +
         `To inspect: /tasks (text) or the interactive Background tasks dialog (focus the footer Background tasks pill, then Enter — detail view + live updates).`,
+      ...codeModeFields(() => ({
+        task_id: monitorId,
+        max_events: maxEvents,
+        idle_timeout_ms: idleTimeoutMs,
+      })),
       returnDisplay: `Monitor started: ${displayDescription} (${monitorId})`,
     };
   }
@@ -673,13 +731,16 @@ export class MonitorTool extends BaseDeclarativeTool<
   MonitorToolParams,
   ToolResult
 > {
+  override readonly alwaysListsWhenToUse = true;
+  override readonly codeModeResultSignature =
+    'task_id?: string; max_events?: number; idle_timeout_ms?: number; truncated?: boolean';
   static readonly Name = ToolNames.MONITOR;
 
   constructor(private readonly config: Config) {
     super(
       MonitorTool.Name,
       ToolDisplayNames.MONITOR,
-      'Starts a long-running shell command and streams its stdout/stderr as event notifications back to you.\n\n' +
+      'Runs a command and pushes each output line to you as an event (logs, watch builds, polling loops); is_background notifies you only once, when it exits.\n\n' +
         'Use this tool for:\n' +
         '- Watching log files: `tail -f /var/log/app.log`\n' +
         '- Monitoring build output: `npm run build --watch`\n' +
@@ -720,7 +781,7 @@ export class MonitorTool extends BaseDeclarativeTool<
           directory: {
             type: 'string',
             description:
-              '(OPTIONAL) The absolute path of the directory to run the command in. If not provided, the project root directory is used. Must be within the workspace.',
+              '(OPTIONAL) The absolute path of the directory to run the command in. If not provided, the project root directory is used. A directory outside the workspace requires approval.',
           },
         },
         required: ['command'],
@@ -781,13 +842,15 @@ export class MonitorTool extends BaseDeclarativeTool<
       if (isSubpaths(userSkillsDirs, resolvedDirectoryPath)) {
         return 'Explicitly running monitor commands from within the user skills directory is not allowed. Please use absolute paths for command parameter instead.';
       }
-      // Use WorkspaceContext.isPathWithinWorkspace so the check canonicalises
-      // the path, resolves symlinks, and matches on path segments rather than
-      // raw string prefix (prevents e.g. '/tmp/project-evil' from slipping
-      // past a '/tmp/project' workspace).
-      const ws = this.config.getWorkspaceContext();
-      if (!ws.isPathWithinWorkspace(params.directory)) {
-        return `Directory '${params.directory}' is not within any of the registered workspace directories.`;
+      // The sandbox refuses any other cwd at run time, so reject now rather
+      // than ask for approval of a command that cannot start.
+      const sandbox = this.config.getShellExecutionSandbox?.();
+      if (sandbox) {
+        try {
+          assertShellSandboxCwd(sandbox, params.directory);
+        } catch {
+          return `Directory '${params.directory}' must be an existing directory inside the execution sandbox workspace.`;
+        }
       }
     }
     return null;

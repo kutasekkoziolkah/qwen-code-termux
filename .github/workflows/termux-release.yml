@@ -1,0 +1,117 @@
+name: Termux Release
+
+# Builds the Termux package on GitHub Actions and attaches the exact tarball
+# plus a SHA-256 checksum to a GitHub Release. No npm registry publish is
+# performed; users install the attached tarball.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to create or update (e.g. v0.30.9-termux)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & release Termux package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      QWEN_SKIP_PREPARE: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          package-manager-cache: false
+
+      - name: Cache pnpm store
+        uses: ./.github/actions/pnpm-store-cache
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: Verify Termux patches
+        run: bash scripts/check-termux-patches.sh
+
+      - name: Build
+        run: npm run build
+
+      - name: Bundle
+        run: npm run bundle
+
+      - name: Prepare npm package
+        run: npm run prepare:package
+
+      - name: Pack exact artifact
+        id: pack
+        working-directory: dist
+        run: |
+          pack_json="$(npm pack --json)"
+          printf '%s\n' "${pack_json}"
+          filename="$(node -e 'process.stdout.write(JSON.parse(process.argv[1])[0].filename)' "${pack_json}")"
+          tarball="${PWD}/${filename}"
+          sha256="$(sha256sum "${tarball}" | cut -d' ' -f1)"
+          printf 'filename=%s\n' "${filename}" >> "${GITHUB_OUTPUT}"
+          printf 'tarball=%s\n' "${tarball}" >> "${GITHUB_OUTPUT}"
+          printf 'sha256=%s\n' "${sha256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Write checksum
+        run: |
+          printf '%s  %s\n' '${{ steps.pack.outputs.sha256 }}' '${{ steps.pack.outputs.filename }}' > "${RUNNER_TEMP}/SHA256SUMS"
+          cat "${RUNNER_TEMP}/SHA256SUMS"
+
+      - name: Smoke installed package
+        run: |
+          set -euo pipefail
+          smoke_prefix="${RUNNER_TEMP}/qwen-global"
+          npx --yes npm@12.0.2 install --global \
+            --prefix "${smoke_prefix}" \
+            --foreground-scripts \
+            --dangerously-allow-all-scripts \
+            "${{ steps.pack.outputs.tarball }}"
+          expected="$(node -p "require('./dist/package.json').version")"
+          actual="$("${smoke_prefix}/bin/qwen" --version)"
+          test "${actual}" = "${expected}"
+          "${smoke_prefix}/bin/qwen" --help >/dev/null
+
+      - name: Upload artifact to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.pack.outputs.filename }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          notes=$(printf '%s\n' \
+            "Qwen Code Termux ${version}" \
+            "" \
+            "Fork of [QwenLM/qwen-code v0.30.9](https://github.com/QwenLM/qwen-code/releases/tag/v0.30.9) with the Android/Termux compatibility delta." \
+            "" \
+            "Install on Termux (Android ARM64):" \
+            "" \
+            '```bash' \
+            "npm install -g --allow-scripts=@kutasekkoziolkah/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp ./${VERSION}" \
+            '```')
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${{ steps.pack.outputs.tarball }}" \
+              "${RUNNER_TEMP}/SHA256SUMS" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "${{ steps.pack.outputs.tarball }}" \
+              "${RUNNER_TEMP}/SHA256SUMS" \
+              --title "${TAG}" \
+              --notes "${notes}"
+          fi

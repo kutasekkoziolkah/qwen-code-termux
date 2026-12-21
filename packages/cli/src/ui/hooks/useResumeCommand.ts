@@ -5,16 +5,20 @@
  */
 
 import { useState, useCallback } from 'react';
-import {
-  SessionService,
-  buildSessionRecoveryPlan,
-  type Config,
-  type ResumedSessionData,
-  type SessionListItem,
+import type { WorkflowModeSnapshot } from '@qwen-code/qwen-code-core/core/workflow-mode.js';
+import { getInteractiveModSession } from '../../services/interactive-mod-session.js';
+import type {
+  Config,
+  ResumedSessionData,
+  SessionListItem,
 } from '@qwen-code/qwen-code-core';
+import { buildSessionRecoveryPlan } from '@qwen-code/qwen-code-core/core/session-recovery.js';
+import { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
 import {
   buildResumedHistoryItems,
   applyCollapsePolicyAndSummary,
+  computeResumedPromptCountSeed,
+  computeResumedUserTurnCount,
 } from '../utils/resumeHistoryUtils.js';
 import type { UseHistoryManagerReturn } from './useHistoryManager.js';
 import { MessageType, type HistoryItemWithoutId } from '../types.js';
@@ -25,6 +29,7 @@ import {
 } from '../utils/backgroundWorkUtils.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import { waitForGoalRuntime } from '../utils/goal-runtime.js';
+import { flushRunUsageOnSessionSwap } from '../../utils/usage-persistence.js';
 
 export interface UseResumeCommandOptions {
   config: Config | null;
@@ -41,6 +46,7 @@ export interface UseResumeCommandOptions {
    */
   loadHistory?: UseHistoryManagerReturn['loadHistory'];
   startNewSession: (sessionId: string) => void;
+  seedPromptCount: (count: number, userPromptCountSeed?: number) => void;
   clearPendingState?: () => void;
   setSessionName?: (name: string | null) => void;
   remount?: () => void;
@@ -91,6 +97,7 @@ export function useResumeCommand(
     historyManager,
     loadHistory: loadHistoryOverride,
     startNewSession,
+    seedPromptCount,
     clearPendingState,
     setSessionName,
     remount,
@@ -132,7 +139,7 @@ export function useResumeCommand(
       // not open.
       let swapOpened = false;
       const telemetrySwapOpened =
-        config.getGeminiClient()?.beginTelemetrySwap?.() ?? true;
+        config.getLlmClient()?.beginTelemetrySwap?.() ?? true;
       if (!telemetrySwapOpened) {
         addItem(
           {
@@ -150,25 +157,28 @@ export function useResumeCommand(
       // the user is on, and rolling back against that stale id would land
       // on a session the UI never shows (#9844).
       const oldSessionId = config.getSessionId();
+      let oldWorkflowMode: WorkflowModeSnapshot | undefined;
       let coreSwapped = false;
       let uiSwapped = false;
+      let toolsInvalidated = false;
       let recoveredBackgroundAgentsNotice: string | null = null;
 
       try {
+        oldWorkflowMode = await config.captureWorkflowModeState?.();
         const cwd = config.getTargetDir();
-        const sessionService = new SessionService(cwd);
+        const sessionService = new SessionService(cwd, {
+          worktreeRoot: config.getWorktreeRoot?.(),
+        });
+        sessionService.assertLegacySessionExecution(sessionId);
         const sessionData = await sessionService.loadSession(sessionId);
 
         if (!sessionData) {
           // Close the transaction this attempt opened; nothing was replayed.
           // Forgetting this would leave the single slot occupied and every
           // later swap rejected (#9844).
-          config.getGeminiClient()?.commitTelemetrySwap?.();
+          config.getLlmClient()?.commitTelemetrySwap?.();
           return;
         }
-
-        // Restore session name tag from custom title.
-        const customTitle = sessionService.getSessionTitle(sessionId);
 
         // Build UI history items.
         const recoveryPlan = buildSessionRecoveryPlan({
@@ -207,6 +217,9 @@ export function useResumeCommand(
         //    opened above covers the initialize() replay (#9833; see
         //    beginTelemetrySwap's JSDoc in core client.ts).
         resetBackgroundStateForSessionSwitch(config);
+        const modSession = getInteractiveModSession(config);
+        modSession?.invalidateTools();
+        toolsInvalidated = modSession !== undefined;
         config.startNewSession(sessionId, sessionData);
         coreSwapped = true;
         await waitForGoalRuntime(config);
@@ -214,7 +227,7 @@ export function useResumeCommand(
         config
           .getChatRecordingService()
           ?.rebuildTurnBoundaries(sessionData.conversation.messages);
-        await config.getGeminiClient()?.initialize?.();
+        await config.getLlmClient()?.initialize?.();
 
         const recovered = await config.loadPausedBackgroundAgents(sessionId);
         if (recovered.length > 0) {
@@ -233,12 +246,30 @@ export function useResumeCommand(
         //    The remaining steps (name, history items, notice) are display
         //    state for a swap that has already committed.
         startNewSession(sessionId);
+        // startNewSession resets the counter, so seed afterward.
+        seedPromptCount(
+          computeResumedPromptCountSeed(
+            sessionData.conversation.messages,
+            sessionId,
+          ),
+          computeResumedUserTurnCount(sessionData.conversation.messages),
+        );
         uiSwapped = true;
-        config.getGeminiClient()?.commitTelemetrySwap?.();
-        setSessionName?.(customTitle ?? null);
+        // Past the commit point: a failed switch rolls back before here,
+        // so the session it returns to keeps its watch tasks.
+        // A resume onto the session already current is not a transition:
+        // its watch is still its own, so there is nothing to drop.
+        if (oldSessionId !== sessionId) {
+          config.dropSessionWatchTasks(oldSessionId);
+        }
+        flushRunUsageOnSessionSwap(config, oldSessionId);
+        config.getLlmClient()?.commitTelemetrySwap?.();
+        await getInteractiveModSession(config)?.syncSession('resume');
+        // Read after initialize(): a SessionStart hook may have renamed it.
+        setSessionName?.(sessionService.getSessionTitle(sessionId) ?? null);
         clearPendingState?.();
         clearItems();
-        loadHistory(uiHistoryItems);
+        loadHistory(uiHistoryItems, sessionId);
         if (recoveredBackgroundAgentsNotice) {
           addItem(
             {
@@ -273,11 +304,15 @@ export function useResumeCommand(
             try {
               prevSessionData = await new SessionService(
                 config.getTargetDir(),
+                { worktreeRoot: config.getWorktreeRoot?.() },
               ).loadSession(oldSessionId);
             } catch {
               // Best-effort — see above.
             }
+            getInteractiveModSession(config)?.invalidateTools();
             config.startNewSession(oldSessionId, prevSessionData);
+            if (oldWorkflowMode)
+              config.restoreWorkflowModeState(oldWorkflowMode);
             // Re-hydrate the client against the restored session, mirroring
             // /branch's rollback: without it the client's chat stays on the
             // abandoned session's replayed history, and the abort below
@@ -289,7 +324,7 @@ export function useResumeCommand(
             // already contains it (#9844 review). Best-effort: if this
             // throws too, sessionId + recorder are still back on the old
             // session, which is the load-bearing invariant.
-            await config.getGeminiClient()?.initialize?.();
+            await config.getLlmClient()?.initialize?.();
             // The forward path cleared the old session's in-memory
             // background agents (resetBackgroundStateForSessionSwitch above,
             // ~L158) before swapping core. After rolling core back to the old
@@ -316,7 +351,10 @@ export function useResumeCommand(
           // replays the old session's history on top of the abandoned
           // session's replay, and restore overwrites rather than subtracts,
           // so the final state is exactly pre-swap (#9833).
-          config.getGeminiClient()?.abortTelemetrySwap?.();
+          if (toolsInvalidated && config.getSessionId() === oldSessionId) {
+            await getInteractiveModSession(config)?.restoreTools();
+          }
+          config.getLlmClient()?.abortTelemetrySwap?.();
         } else if (swapOpened) {
           // Either the core swap never happened (nothing was replayed — the
           // transaction is unarmed) or the UI already committed (the replay
@@ -325,7 +363,14 @@ export function useResumeCommand(
           // attempt did not open — the shared slot may hold a different
           // in-flight swap (#9844). See beginTelemetrySwap's JSDoc in core
           // client.ts.
-          config.getGeminiClient()?.commitTelemetrySwap?.();
+          if (
+            toolsInvalidated &&
+            !uiSwapped &&
+            config.getSessionId() === oldSessionId
+          ) {
+            await getInteractiveModSession(config)?.restoreTools();
+          }
+          config.getLlmClient()?.commitTelemetrySwap?.();
         }
         addItem(
           {
@@ -345,6 +390,7 @@ export function useResumeCommand(
       clearItems,
       loadHistory,
       startNewSession,
+      seedPromptCount,
       clearPendingState,
       setSessionName,
       remount,

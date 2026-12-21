@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { authCommandMetadata } from './auth-command-metadata.js';
 import type { Argv, CommandModule } from 'yargs';
 import { t } from '../i18n/index.js';
 
@@ -27,6 +28,9 @@ export const buildRemovalNotice = (): string =>
     `  ${cyan(t('Coding Plan'))}   →  ${t('set BAILIAN_CODING_PLAN_API_KEY and use the Coding Plan base URL for your region')}`,
     `                     ${t('China: https://coding.dashscope.aliyuncs.com/v1')}`,
     `                     ${t('International: https://coding-intl.dashscope.aliyuncs.com/v1')}`,
+    `  ${cyan(t('Token Plan'))}    →  ${t('set BAILIAN_TOKEN_PLAN_API_KEY and use the Token Plan base URL for your region')}`,
+    `                     ${t('China: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1')}`,
+    `                     ${t('International: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1')}`,
     `  ${cyan(t('OpenRouter'))}    →  ${t('set OPENROUTER_API_KEY and OPENAI_BASE_URL=https://openrouter.ai/api/v1')}`,
     `  ${cyan(t('Requesty'))}      →  ${t('set REQUESTY_API_KEY and OPENAI_BASE_URL=https://router.requesty.ai/v1')}`,
     `  ${cyan(t('Qwen OAuth'))}    →  ${t('run qwen interactively and use /auth; OAuth cannot be configured with env vars alone')}`,
@@ -50,8 +54,7 @@ const legacySubcommands = [
 ];
 
 export const authCommand: CommandModule = {
-  command: 'auth',
-  describe: t('Configure authentication (removed)'),
+  ...authCommandMetadata,
   builder: (yargs: Argv) => {
     let y = yargs.version(false).strict(false);
     for (const name of legacySubcommands) {

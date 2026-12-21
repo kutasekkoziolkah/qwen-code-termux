@@ -8,17 +8,19 @@ import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DurableCronTask } from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 import {
-  Storage,
   readCronTasks,
-  SessionService,
   updateCronTasks,
-  type DurableCronTask,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/services/cronTasksFile.js';
+import { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
+import { SystemOverloadedError } from '@qwen-code/acp-bridge/bridgeErrors';
 import {
   startScheduledTaskKeepalive,
   rehydrateScheduledTaskSessions,
 } from './scheduled-task-keepalive.js';
+import { registerScheduledTaskDelivery } from './routes/scheduled-tasks.js';
 import { ChannelDeliveryAuthorizationStore } from './channel-delivery-authorization.js';
 
 function task(over: Partial<DurableCronTask>): DurableCronTask {
@@ -235,7 +237,9 @@ describe('scheduled-task keepalive', () => {
         condition: 'files_changed',
       } as unknown as Partial<DurableCronTask>),
     ]);
-    const names: Array<[string, { displayName?: string }]> = [];
+    const names: Array<
+      [string, { displayName?: string; titleSource?: 'manual' | 'auto' }]
+    > = [];
     const naming = {
       ...bridge,
       recordHeartbeat: () => {
@@ -243,7 +247,10 @@ describe('scheduled-task keepalive', () => {
         // be attempted for this session in the first place.
         throw new Error('unexpected heartbeat for legacy session');
       },
-      updateSessionMetadata: (id: string, m: { displayName?: string }) => {
+      updateSessionMetadata: (
+        id: string,
+        m: { displayName?: string; titleSource?: 'manual' | 'auto' },
+      ) => {
         names.push([id, m]);
       },
     };
@@ -254,7 +261,7 @@ describe('scheduled-task keepalive', () => {
     });
     await ka.tick();
     ka.stop();
-    expect(names).toEqual([]); // legacy task never gets the ⏰ rename
+    expect(names).toEqual([]); // legacy task is never renamed
   });
 
   it('heartbeats nothing (and does not throw) when there are no tasks', async () => {
@@ -263,8 +270,13 @@ describe('scheduled-task keepalive', () => {
       boundWorkspace: workspace,
       intervalMs: 60_000,
     });
-    await expect(ka.tick()).resolves.toBeUndefined();
+    expect(ka.activeWork).toBe(false);
+    const tick = ka.tick();
+    expect(ka.activeWork).toBe(true);
     ka.stop();
+    expect(ka.activeWork).toBe(true);
+    await expect(tick).resolves.toBeUndefined();
+    expect(ka.activeWork).toBe(false);
     expect(beats).toEqual([]);
   });
 
@@ -474,6 +486,153 @@ describe('scheduled-task keepalive', () => {
     expect(() => ka.stop()).not.toThrow();
   });
 
+  it('revives through the worktree-aware restore callback when provided', async () => {
+    await updateCronTasks(workspace, () => [
+      task({ id: 'a', sessionId: 'sess-1', sessionOwnedByTask: false }),
+    ]);
+    const restoreSession = vi.fn().mockResolvedValue(undefined);
+    const resumeSession = vi
+      .fn()
+      .mockRejectedValue(new Error('raw resume bypassed worktree restore'));
+    const ka = startScheduledTaskKeepalive({
+      bridge: {
+        ...bridge,
+        recordHeartbeat: () => {
+          throw new Error('not resident');
+        },
+        resumeSession,
+      },
+      restoreSession,
+      boundWorkspace: workspace,
+      intervalMs: 60_000,
+    });
+    try {
+      await ka.tick();
+      expect(restoreSession).toHaveBeenCalledWith({
+        sessionId: 'sess-1',
+        workspaceCwd: workspace,
+      });
+      expect(resumeSession).not.toHaveBeenCalled();
+    } finally {
+      ka.stop();
+    }
+  });
+
+  it('retries at the next tick after load refusals and keeps the failure count', async () => {
+    vi.useFakeTimers();
+    try {
+      await updateCronTasks(workspace, () => [
+        task({ id: 'a', sessionId: 'sess-1', sessionOwnedByTask: false }),
+      ]);
+      // Phase-accurate cadence test:
+      // 1. Seed one genuine failure (failures -> 1, backoff 1x interval).
+      // 2. After that backoff elapses, hit two load refusals whose settle
+      //    takes 40 ms. Advance to the NEXT tick's exact phase (intervalMs
+      //    after tick start, i.e. intervalMs - 40 after settle): arming
+      //    nextAttemptAt at `Date.now() + intervalMs` would skip a whole tick.
+      // 3. Follow with a second genuine failure: keeping the seeded count
+      //    raises failures 1 -> 2 (backoff 2x interval = 20_000 ms); resetting
+      //    failures to 0 on a load refusal would only back off 1x (10_000 ms).
+      const attemptTimes: number[] = [];
+      const outcomes: Array<'genuine' | 'load' | 'ok'> = [
+        'genuine',
+        'load',
+        'load',
+        'genuine',
+        'ok',
+      ];
+      let step = 0;
+      const restoreSession = vi.fn(async () => {
+        attemptTimes.push(Date.now());
+        vi.setSystemTime(Date.now() + 40);
+        const outcome = outcomes[step++] ?? 'ok';
+        if (outcome === 'load') {
+          throw new SystemOverloadedError('cpu_load', 2.5, 20);
+        }
+        if (outcome === 'genuine') {
+          throw new Error('transcript gone');
+        }
+        return undefined;
+      });
+      const ka = startScheduledTaskKeepalive({
+        bridge: {
+          ...bridge,
+          recordHeartbeat: () => {
+            throw new Error('not resident');
+          },
+        },
+        restoreSession,
+        boundWorkspace: workspace,
+        intervalMs: 10_000,
+      });
+      ka.stop();
+      // Tick 1 at T=0: genuine failure #1 (settles at T+40 -> nextAttemptAt T+10_040).
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(1);
+
+      // Tick 2 at T=10_040 (past 1x backoff): load refusal #1 (settles T+10_080).
+      vi.setSystemTime(attemptTimes[0] + 10_040);
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(2);
+
+      // Tick 3 at exact next cadence (T+20_040 = tick2Start + 10_000, only
+      // 9_960 ms after settle): load refusal #2 must NOT be skipped.
+      vi.setSystemTime(attemptTimes[1] + 10_000);
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(3);
+
+      // Tick 4 at exact next cadence (tick3Start + 10_000): genuine failure #2
+      // (settles at +40 ms; failures 1 -> 2 => backoff 20_000 ms).
+      vi.setSystemTime(attemptTimes[2] + 10_000);
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(4);
+      const secondGenuineAt = attemptTimes[3];
+
+      // One interval + settle later (10_040 ms): still suppressed because
+      // failures stayed at 1 through the load refusals and became 2 (20_000 ms).
+      vi.setSystemTime(secondGenuineAt + 10_040);
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(4);
+
+      // Two intervals + settle later (20_040 ms): now allowed and succeeds.
+      vi.setSystemTime(secondGenuineAt + 20_040);
+      await ka.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attemptTimes).toHaveLength(5);
+      ka.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rehydrates through the worktree-aware restore callback when provided', async () => {
+    await updateCronTasks(workspace, () => [
+      task({ id: 'a', sessionId: 'sess-1' }),
+    ]);
+    const restoreSession = vi.fn().mockResolvedValue(undefined);
+    const resumeSession = vi
+      .fn()
+      .mockRejectedValue(new Error('raw resume bypassed worktree restore'));
+
+    const res = await rehydrateScheduledTaskSessions({
+      bridge: { resumeSession },
+      restoreSession,
+      boundWorkspace: workspace,
+    });
+
+    expect(res).toEqual({ loaded: ['sess-1'], failed: [] });
+    expect(restoreSession).toHaveBeenCalledWith({
+      sessionId: 'sess-1',
+      workspaceCwd: workspace,
+    });
+    expect(resumeSession).not.toHaveBeenCalled();
+  });
+
   it('rehydrate loads each distinct bound session, skipping unbound', async () => {
     await updateCronTasks(workspace, () => [
       task({ id: 'a', sessionId: 'sess-1' }),
@@ -549,6 +708,28 @@ describe('scheduled-task keepalive', () => {
       boundWorkspace: workspace,
     });
     expect(res).toEqual({ loaded: [], failed: [] });
+  });
+
+  it('skips load-admission refusals during rehydrate without recording failure or alerting', async () => {
+    await updateCronTasks(workspace, () => [
+      task({ id: 'a', sessionId: 'sess-1' }),
+      task({ id: 'b', sessionId: 'sess-2' }),
+    ]);
+    const onError = vi.fn();
+    const res = await rehydrateScheduledTaskSessions({
+      bridge: {
+        resumeSession: async ({ sessionId }) => {
+          if (sessionId === 'sess-1') {
+            throw new SystemOverloadedError('cpu_load', 3.0, 5);
+          }
+        },
+      },
+      boundWorkspace: workspace,
+      onError,
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(res.failed).toEqual([]);
+    expect(res.loaded).toEqual(['sess-2']);
   });
 
   it('rehydrates in bounded batches, not all sessions at once', async () => {
@@ -665,7 +846,9 @@ describe('scheduled-task keepalive', () => {
       task({ id: 'unbound-1', prompt: 'check build' }),
     ]);
     const spawns: unknown[] = [];
-    const names: Array<[string, { displayName?: string }]> = [];
+    const names: Array<
+      [string, { displayName?: string; titleSource?: 'manual' | 'auto' }]
+    > = [];
     const binding = {
       ...bridge,
       spawnOrAttach: async (req: unknown) => {
@@ -673,7 +856,10 @@ describe('scheduled-task keepalive', () => {
         return { sessionId: 'new-sess-1' };
       },
       closeSession: async () => {},
-      updateSessionMetadata: (id: string, m: { displayName?: string }) => {
+      updateSessionMetadata: (
+        id: string,
+        m: { displayName?: string; titleSource?: 'manual' | 'auto' },
+      ) => {
         names.push([id, m]);
       },
     };
@@ -693,7 +879,8 @@ describe('scheduled-task keepalive', () => {
     });
     expect(names).toHaveLength(1);
     expect(names[0]![0]).toBe('new-sess-1');
-    expect(names[0]![1].displayName).toContain('⏰');
+    expect(names[0]![1].displayName).toBe('check build');
+    expect(names[0]![1].titleSource).toBe('auto');
     const tasks = await readCronTasks(workspace);
     expect(tasks[0]!.sessionId).toBe('new-sess-1');
   });
@@ -707,10 +894,15 @@ describe('scheduled-task keepalive', () => {
         sessionOwnedByTask: false,
       }),
     ]);
-    const names: Array<[string, { displayName?: string }]> = [];
+    const names: Array<
+      [string, { displayName?: string; titleSource?: 'manual' | 'auto' }]
+    > = [];
     const naming = {
       ...bridge,
-      updateSessionMetadata: (id: string, m: { displayName?: string }) => {
+      updateSessionMetadata: (
+        id: string,
+        m: { displayName?: string; titleSource?: 'manual' | 'auto' },
+      ) => {
         names.push([id, m]);
       },
     };
@@ -724,7 +916,8 @@ describe('scheduled-task keepalive', () => {
     ka.stop();
     expect(names).toHaveLength(1);
     expect(names[0]![0]).toBe('existing-sess');
-    expect(names[0]![1].displayName).toContain('⏰');
+    expect(names[0]![1].displayName).toBe('lint');
+    expect(names[0]![1].titleSource).toBe('auto');
   });
 
   it('does not bind disabled unbound tasks', async () => {
@@ -941,6 +1134,22 @@ describe('scheduled-task keepalive', () => {
           target: { channelName: 'dingtalk', type: 'user', id: 'user-1' },
         },
       }),
+      task({
+        id: 'multi',
+        sessionId: 'sess-multi',
+        recurring: true,
+        lastFiredAt: 1_700_000_000_000,
+        deliveries: [
+          {
+            kind: 'channel',
+            target: { channelName: 'group-A', type: 'chat', id: 'default' },
+          },
+          {
+            kind: 'channel',
+            target: { channelName: 'group-B', type: 'chat', id: 'default' },
+          },
+        ],
+      }),
       task({ id: 'no-del', sessionId: 'sess-plain' }),
     ]);
 
@@ -949,22 +1158,27 @@ describe('scheduled-task keepalive', () => {
       boundWorkspace: workspace,
       onTasksRead: (tasks) => {
         for (const t of tasks) {
-          if (!t.delivery || !t.sessionId) continue;
-          authorizations.registerScheduledTask(workspace, {
-            sessionId: t.sessionId,
-            taskId: t.id,
-            target: t.delivery.target,
-            recurring: t.recurring,
-            ...(typeof t.lastFiredAt === 'number'
-              ? { lastFiredAt: t.lastFiredAt }
-              : {}),
-          });
+          registerScheduledTaskDelivery(authorizations, workspace, t);
         }
       },
     });
 
     expect(result.loaded).toContain('sess-del');
     const firedAt = 1_700_000_000_000 + 60_000;
+    expect(result.loaded).toContain('sess-multi');
+    expect(
+      authorizations.consume(workspace, {
+        sessionId: 'sess-multi',
+        deliveryId: `multi:${firedAt}`,
+        source: 'scheduled',
+        taskId: 'multi',
+        firedAt,
+        targets: [
+          { channelName: 'group-A', type: 'chat', id: 'default' },
+          { channelName: 'group-B', type: 'chat', id: 'default' },
+        ],
+      }),
+    ).toBe(true);
     expect(
       authorizations.consume(workspace, {
         sessionId: 'sess-del',

@@ -3,6 +3,7 @@
  * Copyright 2025 Qwen
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { cleanup, render } from '@testing-library/react';
 import type { ReadonlyFrame } from 'ink';
@@ -11,7 +12,10 @@ import { useMouseEvents } from '../hooks/useMouseEvents.js';
 import type { MouseEvent } from '../utils/mouse.js';
 import { copyToClipboard } from '../utils/commandUtils.js';
 import { getScreenBuffer, type ScreenBuffer } from './screen-buffer.js';
-import { TextSelectionController } from './use-text-selection.js';
+import {
+  TextSelectionController,
+  type SelectionQuery,
+} from './use-text-selection.js';
 
 const mocks = vi.hoisted(() => ({
   stdout: { rows: 10 },
@@ -26,14 +30,9 @@ vi.mock('ink', async (importOriginal) => {
   };
 });
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    createDebugLogger: () => ({ warn: mocks.warn }),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
+  createDebugLogger: () => ({ warn: mocks.warn }),
+}));
 
 vi.mock('../hooks/useMouseEvents.js', () => ({ useMouseEvents: vi.fn() }));
 vi.mock('../utils/commandUtils.js', () => ({ copyToClipboard: vi.fn() }));
@@ -194,9 +193,118 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 4,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('hello');
   });
+
+  it.each([false, true])(
+    'switches input/history selection without clearing the new owner (reversed=%s)',
+    (reversed) => {
+      frame = makeTwoLineFrame('hello', 'input');
+      const historyQuery = { current: null as SelectionQuery | null };
+      const inputQuery = { current: null as SelectionQuery | null };
+      render(
+        <>
+          <TextSelectionController
+            isActive
+            getViewportRect={() => ({ x: 0, y: 0, width: 5, height: 1 })}
+            getScrollState={() => scrollState}
+            hitTestScrollbar={() => false}
+            selectionQueryRef={historyQuery}
+          />
+          <TextSelectionController
+            isActive
+            getViewportRect={() => ({ x: 0, y: 1, width: 5, height: 1 })}
+            getScrollState={() => scrollState}
+            hitTestScrollbar={() => false}
+            selectionQueryRef={inputQuery}
+          />
+        </>,
+      );
+      const handlers = vi
+        .mocked(useMouseEvents)
+        .mock.calls.map((call) => call[0]);
+      if (reversed) handlers.reverse();
+      const drag = (row: number) => {
+        for (const event of [
+          makeEvent('left-press', 1, row),
+          makeEvent('move', 5, row),
+          makeEvent('left-release', 5, row),
+        ]) {
+          for (const handler of handlers) handler(event);
+        }
+      };
+      drag(2);
+      drag(1);
+      drag(2);
+      expect(setSelection).toHaveBeenLastCalledWith({
+        sx: 0,
+        sy: 1,
+        ex: 4,
+        ey: 1,
+        bounds: { x: 0, y: 1, width: 5, height: 1 },
+      });
+      expect(copyToClipboard).toHaveBeenNthCalledWith(1, 'input');
+      expect(copyToClipboard).toHaveBeenNthCalledWith(2, 'hello');
+      expect(copyToClipboard).toHaveBeenNthCalledWith(3, 'input');
+      expect(historyQuery.current?.getRange()).toBeNull();
+      expect(inputQuery.current?.getRange()?.sy).toBe(1);
+      expect(inputQuery.current?.getBounds()).toEqual({
+        x: 0,
+        y: 1,
+        width: 5,
+        height: 1,
+      });
+    },
+  );
+
+  it.each(['outside press', 'unmount', 'frame invalidation'])(
+    'does not let an old controller clear its successor on %s',
+    async (action) => {
+      frame = makeTwoLineFrame('hello', 'input');
+      const history = render(
+        <TextSelectionController
+          isActive
+          getViewportRect={() => ({ x: 0, y: 0, width: 5, height: 1 })}
+          getScrollState={() => scrollState}
+          hitTestScrollbar={() => false}
+        />,
+      );
+      const historyHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+      const historyListener = listener!;
+      selectHello(historyHandler);
+      render(
+        <TextSelectionController
+          isActive
+          getViewportRect={() => ({ x: 0, y: 1, width: 5, height: 1 })}
+          getScrollState={() => scrollState}
+          hitTestScrollbar={() => false}
+        />,
+      );
+      const inputHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+      inputHandler(makeEvent('left-press', 1, 2));
+      inputHandler(makeEvent('move', 5, 2));
+      inputHandler(makeEvent('left-release', 5, 2));
+      expect(setSelection).toHaveBeenLastCalledWith({
+        sx: 0,
+        sy: 1,
+        ex: 4,
+        ey: 1,
+        bounds: { x: 0, y: 1, width: 5, height: 1 },
+      });
+      setSelection.mockClear();
+      if (action === 'unmount') {
+        history.unmount();
+      } else if (action === 'frame invalidation') {
+        historyListener(makeTwoLineFrame('hullo', 'input'));
+        await flushMicrotasks();
+      } else {
+        historyHandler(makeEvent('left-press', 1, 2));
+      }
+      expect(setSelection).not.toHaveBeenCalled();
+    },
+  );
 
   it('includes the release cell when no move event is emitted', () => {
     const handler = mount();
@@ -208,6 +316,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 4,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('hello');
   });
@@ -227,6 +336,7 @@ describe('TextSelectionController', () => {
       sy: 1,
       ex: 5,
       ey: 1,
+      bounds: additionalSelectableRects[0],
     });
     expect(copyToClipboard).toHaveBeenCalledWith('status');
   });
@@ -246,6 +356,7 @@ describe('TextSelectionController', () => {
       sy: 1,
       ex: 2,
       ey: 1,
+      bounds: additionalSelectableRects[0],
     });
     expect(copyToClipboard).toHaveBeenCalledWith('sta');
   });
@@ -300,6 +411,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 2,
       ey: 0,
+      bounds: viewportRect,
     });
     handler(makeEvent('move', 10)); // drag to "baz"
     handler(makeEvent('left-release', 10));
@@ -310,6 +422,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 10,
       ey: 0,
+      bounds: viewportRect,
     });
     // The press-time copy survives so a repaint before release cannot lose
     // the word; the release overwrites it with the grown range.
@@ -337,6 +450,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 5,
       ey: 1,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('hello\nworld!');
   });
@@ -360,6 +474,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 6,
       ey: 1,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('foo bar\nbaz qux');
   });
@@ -380,6 +495,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 0,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('a');
     expect(copyToClipboard).toHaveBeenCalledTimes(2);
@@ -419,6 +535,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 0,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('x');
   });
@@ -454,6 +571,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 6,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('history');
   });
@@ -498,6 +616,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 4,
       ey: 1,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('hello\nworld');
   });
@@ -517,6 +636,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 10,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('foo bar baz');
   });
@@ -537,6 +657,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 10,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('foo bar baz');
   });
@@ -560,6 +681,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 5,
       ey: 1,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('hello\nworld!');
   });
@@ -583,6 +705,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 2,
       ey: 1,
+      bounds: viewportRect,
     });
     // Covered rows keep written trailing spaces (getSelectedText contract);
     // only the final row ends at the line span's trimmed last content column.
@@ -605,6 +728,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 3,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('foo ');
   });
@@ -628,6 +752,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 10,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenLastCalledWith('foo bar baz');
   });
@@ -644,6 +769,7 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 3,
       ey: 0,
+      bounds: viewportRect,
     });
     expect(copyToClipboard).toHaveBeenCalledWith('中b');
   });
@@ -681,6 +807,28 @@ describe('TextSelectionController', () => {
     await flushMicrotasks();
 
     expect(setSelection).toHaveBeenCalledWith(null);
+  });
+
+  it('clears the painted highlight when the controller unmounts', () => {
+    const handler = mount();
+    selectHello(handler);
+    // The painted range lives on the per-stdout frame controller, which outlives
+    // this component. Without an unmount teardown, a view that replaces this one
+    // (switching away from a teammate tab, or between teammates) re-stamps the
+    // highlight over cells the user never selected there — and no successor can
+    // repair it, because `clearSelection()` early-returns on an empty own
+    // selection, which is what every fresh controller starts with.
+    expect(setSelection).toHaveBeenLastCalledWith({
+      sx: 0,
+      sy: 0,
+      ex: 4,
+      ey: 0,
+      bounds: viewportRect,
+    });
+
+    cleanup();
+
+    expect(setSelection).toHaveBeenLastCalledWith(null);
   });
 
   it('keeps a selection across its own highlight repaint', () => {
@@ -771,6 +919,7 @@ describe('TextSelectionController', () => {
       sy: 1,
       ex: 4,
       ey: 1,
+      bounds: additionalSelectableRects[0],
     });
   });
 
@@ -796,6 +945,190 @@ describe('TextSelectionController', () => {
       sy: 0,
       ex: 4,
       ey: 0,
+      bounds: viewportRect,
+    });
+  });
+
+  const renderController = (eventsPaused: boolean) =>
+    render(
+      <TextSelectionController
+        isActive
+        eventsPaused={eventsPaused}
+        getViewportRect={() => viewportRect}
+        getScrollState={() => scrollState}
+        hitTestScrollbar={() => false}
+      />,
+    );
+
+  it('does not start a selection while eventsPaused', () => {
+    renderController(true);
+    const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    handler(makeEvent('left-press', 1));
+    handler(makeEvent('move', 5));
+    handler(makeEvent('left-release', 5));
+
+    expect(setSelection).not.toHaveBeenCalled();
+    expect(copyToClipboard).not.toHaveBeenCalled();
+  });
+
+  it('preserves an existing selection when eventsPaused flips on', () => {
+    const { rerender } = renderController(false);
+    const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    selectHello(handler);
+    expect(setSelection).toHaveBeenLastCalledWith({
+      sx: 0,
+      sy: 0,
+      ex: 4,
+      ey: 0,
+      bounds: viewportRect,
+    });
+    setSelection.mockClear();
+
+    rerender(
+      <TextSelectionController
+        isActive
+        eventsPaused
+        getViewportRect={() => viewportRect}
+        getScrollState={() => scrollState}
+        hitTestScrollbar={() => false}
+      />,
+    );
+    const pausedHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    pausedHandler(makeEvent('left-press', 1));
+    pausedHandler(makeEvent('left-release', 1));
+
+    // No clear (setSelection(null)) and no new selection — the range survives.
+    expect(setSelection).not.toHaveBeenCalled();
+    expect(copyToClipboard).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the selection on a wheel tick while not paused', () => {
+    const handler = mount();
+    selectHello(handler);
+    setSelection.mockClear();
+
+    handler(makeEvent('scroll-down', 1));
+
+    expect(setSelection).toHaveBeenCalledWith(null);
+  });
+
+  it('drops a wheel tick while eventsPaused instead of clearing', () => {
+    const { rerender } = renderController(false);
+    const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    selectHello(handler);
+    setSelection.mockClear();
+
+    rerender(
+      <TextSelectionController
+        isActive
+        eventsPaused
+        getViewportRect={() => viewportRect}
+        getScrollState={() => scrollState}
+        hitTestScrollbar={() => false}
+      />,
+    );
+    const pausedHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    pausedHandler(makeEvent('scroll-down', 1));
+
+    // Nothing scrolled while the menu owns the pointer — the selection the
+    // menu's Copy Selection offers must survive the wheel tick.
+    expect(setSelection).not.toHaveBeenCalled();
+  });
+
+  it('finishes an in-flight drag when the release lands while eventsPaused', () => {
+    const { rerender } = renderController(false);
+    const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    handler(makeEvent('left-press', 1));
+    handler(makeEvent('move', 3));
+
+    // The context menu opens mid-drag and pauses events before the release.
+    rerender(
+      <TextSelectionController
+        isActive
+        eventsPaused
+        getViewportRect={() => viewportRect}
+        getScrollState={() => scrollState}
+        hitTestScrollbar={() => false}
+      />,
+    );
+    const pausedHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    pausedHandler(makeEvent('left-release', 4));
+    setSelection.mockClear();
+    vi.mocked(copyToClipboard).mockClear();
+
+    // After resume, a bare release (no press) must not resurrect the stale
+    // drag and copy a range the user never selected.
+    rerender(
+      <TextSelectionController
+        isActive
+        getViewportRect={() => viewportRect}
+        getScrollState={() => scrollState}
+        hitTestScrollbar={() => false}
+      />,
+    );
+    const resumedHandler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+    resumedHandler(makeEvent('left-release', 5));
+
+    expect(setSelection).not.toHaveBeenCalled();
+    expect(copyToClipboard).not.toHaveBeenCalled();
+  });
+
+  describe('selectionQueryRef', () => {
+    const mountWithQuery = () => {
+      const selectionQueryRef = { current: null as SelectionQuery | null };
+      render(
+        <TextSelectionController
+          isActive
+          getViewportRect={() => viewportRect}
+          getScrollState={() => scrollState}
+          hitTestScrollbar={() => false}
+          selectionQueryRef={selectionQueryRef}
+        />,
+      );
+      const handler = vi.mocked(useMouseEvents).mock.calls.at(-1)![0];
+      return { selectionQueryRef, handler };
+    };
+
+    it('reports the normalized range of a drag selection', () => {
+      const { selectionQueryRef, handler } = mountWithQuery();
+      expect(selectionQueryRef.current).not.toBeNull();
+      selectHello(handler);
+      expect(selectionQueryRef.current!.getRange()).toEqual({
+        sx: 0,
+        sy: 0,
+        ex: 4,
+        ey: 0,
+      });
+    });
+
+    it('reports null for a bare collapsed click', () => {
+      const { selectionQueryRef, handler } = mountWithQuery();
+      handler(makeEvent('left-press', 2));
+      handler(makeEvent('left-release', 2));
+      expect(selectionQueryRef.current!.getRange()).toBeNull();
+    });
+
+    it('still reports a collapsed word span from a single-cell double-click', () => {
+      frame = makeFrame('x = 5');
+      vi.spyOn(Date, 'now').mockReturnValueOnce(1000).mockReturnValueOnce(1100);
+      const { selectionQueryRef, handler } = mountWithQuery();
+      handler(makeEvent('left-press', 5));
+      handler(makeEvent('left-press', 5));
+      // The isolated '5' is a one-cell word span: collapsed but carrying
+      // text, so Copy Selection must still be offered.
+      expect(selectionQueryRef.current!.getRange()).toEqual({
+        sx: 4,
+        sy: 0,
+        ex: 4,
+        ey: 0,
+      });
+    });
+
+    it('clears the ref on unmount', () => {
+      const { selectionQueryRef } = mountWithQuery();
+      expect(selectionQueryRef.current).not.toBeNull();
+      cleanup();
+      expect(selectionQueryRef.current).toBeNull();
     });
   });
 });

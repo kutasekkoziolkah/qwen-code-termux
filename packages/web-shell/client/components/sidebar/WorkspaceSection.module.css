@@ -4,6 +4,7 @@
 }
 
 .headerRow {
+  position: relative;
   display: flex;
   align-items: center;
   width: 100%;
@@ -17,13 +18,15 @@
   flex: 1 1 auto;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 5px;
+  padding-block: 5px;
+  padding-inline: 8px 4px;
   border: none;
   background: transparent;
   color: var(--sidebar-foreground);
-  font-size: 14px;
-  text-align: left;
+  font-size: var(--web-shell-text-sm, 13px);
+  font-weight: 500;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -58,6 +61,27 @@
   display: block;
 }
 
+.folderIconWrap {
+  position: relative;
+  display: inline-flex;
+  width: 16px;
+  height: 15px;
+  align-items: center;
+}
+
+.folderRemoteBadge {
+  position: absolute;
+  inset-inline-end: -1px;
+  bottom: -1px;
+  width: 8px;
+  height: 8px;
+  padding: 1px;
+  border-radius: 50%;
+  background: var(--sidebar-background);
+  color: var(--agent-blue-500);
+  stroke-width: 2;
+}
+
 .chevronOpen {
   color: var(--sidebar-foreground);
 }
@@ -71,73 +95,96 @@
 }
 
 .badge {
-  font-size: 10px;
+  font-size: var(--web-shell-text-3xs, 10px);
   color: var(--muted-foreground);
   background: var(--sidebar-accent);
   padding: 1px 5px;
   border-radius: 4px;
 }
 
-/* Live git chip in the folder header. */
-.gitPill {
-  --git-branch-icon-size: 12px;
-  --git-branch-badge-size: 5px;
-  --git-branch-badge-offset: -1px;
-
+.selectionToggle {
   display: inline-flex;
-  flex: 0 0 24px;
-  width: 24px;
-  padding: 0;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-height: 28px;
+  margin-inline-end: 4px;
+  padding: 0 8px;
   border: none;
-  background: none;
-  font: inherit;
-  color: inherit;
-  text-align: inherit;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--web-shell-text-2xs, 11px);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.gitPill [data-web-shell-git-branch] {
-  width: 24px;
-  max-width: 24px;
-  flex-basis: 24px;
-  padding: 0 5px;
+@media (pointer: coarse) {
+  .selectionToggle {
+    min-height: 36px;
+    min-width: 44px;
+  }
 }
 
-/* Keep the icon directly after the folder name. */
-.headerRow:has(.gitPill) .header {
-  flex-grow: 0;
+.selectionToggle:hover:not(:disabled) {
+  color: var(--sidebar-foreground);
+  background: var(--sidebar-accent);
+}
+
+.selectionToggle:focus-visible {
+  outline: 2px solid var(--ring, var(--accent-color));
+  outline-offset: -2px;
+}
+
+.selectionToggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* Trusted sessions use the sidebar's shared row with its own left indent;
    read-only rows apply the same indent below. */
 .sessions {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   margin-bottom: 12px;
 }
 
 .empty {
-  padding: 4px 8px 4px 26px;
-  font-size: 12px;
+  padding-block: 4px;
+  padding-inline: 30px 8px;
+  font-size: var(--web-shell-text-xs, 12px);
   color: var(--muted-foreground);
 }
 
 .error {
-  padding: 4px 8px 4px 26px;
+  padding-block: 4px;
+  padding-inline: 30px 8px;
   color: var(--error-color);
-  font-size: 13px;
+  font-size: var(--web-shell-text-sm, 13px);
 }
 
 .sessionItemReadOnly {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-left: 26px;
+  margin-inline-start: 22px;
   padding: 4px 8px;
   border-radius: 8px;
   color: var(--muted-foreground);
   cursor: default;
+}
+
+.sessionItemReadOnly:where([data-session-reorder]) {
+  background: var(--session-reorder-bg, var(--sidebar-background));
+}
+
+.sessionItemReadOnly:where([data-session-reorder='promoted']) {
+  z-index: 1;
 }
 
 .sessionName {
@@ -152,6 +199,15 @@
   mask-image: linear-gradient(to right, #000 calc(100% - 10px), transparent);
   -webkit-mask-image: linear-gradient(
     to right,
+    #000 calc(100% - 10px),
+    transparent
+  );
+}
+
+:global([dir='rtl']) .sessionName[data-web-shell-title-overflow] {
+  mask-image: linear-gradient(to left, #000 calc(100% - 10px), transparent);
+  -webkit-mask-image: linear-gradient(
+    to left,
     #000 calc(100% - 10px),
     transparent
   );
@@ -173,8 +229,85 @@
   }
 }
 
+@keyframes sessionTitleScrollRtl {
+  to {
+    transform: translateX(var(--session-title-scroll-distance, 0px));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :global([dir='rtl']) .sessionItemReadOnly:hover .sessionNameInner {
+    animation-name: sessionTitleScrollRtl;
+  }
+}
+
+.stickyHeader {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--sidebar-background);
+}
+
+.headerRowTouch {
+  min-height: 44px;
+}
+
+.headerRowTouch .header {
+  min-height: 44px;
+  padding-block: 8px;
+}
+
+@media (pointer: coarse) {
+  .headerRow {
+    min-height: 44px;
+  }
+
+  .header {
+    min-height: 44px;
+    padding-block: 8px;
+  }
+}
+
+.skeletonList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-block: 6px 8px;
+  padding-inline: 26px 10px;
+}
+
+.skeletonRow {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.skeletonBar {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--muted-foreground) 16%, transparent);
+  animation: workspaceSkeletonPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes workspaceSkeletonPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+/* Declared after the base .skeletonBar rule so the same-specificity override
+   wins the cascade; an @media block does not change source order. */
 @media (prefers-reduced-motion: reduce) {
   .sessionItemReadOnly:hover .sessionNameInner {
+    animation: none;
+  }
+
+  .skeletonBar {
     animation: none;
   }
 }

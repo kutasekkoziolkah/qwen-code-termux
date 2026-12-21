@@ -9,17 +9,12 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { computeDiffColumnWidths, diffCommand } from './diffCommand.js';
 import { type CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
-import { fetchGitDiff, type GitDiffResult } from '@qwen-code/qwen-code-core';
+import type { GitDiffResult } from '@qwen-code/qwen-code-core';
+import { fetchGitDiff } from '@qwen-code/qwen-code-core/utils/gitDiff.js';
 
-vi.mock('@qwen-code/qwen-code-core', async () => {
-  const actual = await vi.importActual<
-    typeof import('@qwen-code/qwen-code-core')
-  >('@qwen-code/qwen-code-core');
-  return {
-    ...actual,
-    fetchGitDiff: vi.fn(),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/gitDiff.js', () => ({
+  fetchGitDiff: vi.fn(),
+}));
 
 function makeContextWithCwd(cwd = '/tmp/repo'): CommandContext {
   // Non-interactive by default here because these tests assert on the
@@ -59,6 +54,23 @@ describe('diffCommand', () => {
     mockFetchGitDiff = vi.mocked(fetchGitDiff);
     mockContext = makeContextWithCwd();
   });
+
+  it.each(['interactive', 'non_interactive'] as const)(
+    'rejects the host Git preview in sandboxed %s mode',
+    async (executionMode) => {
+      const context = makeContextWithCwd();
+      context.executionMode = executionMode;
+      context.services.config!.getShellExecutionSandbox = vi
+        .fn()
+        .mockReturnValue({ network: 'closed' });
+      expect(await diffCommand.action!(context, '')).toMatchObject({
+        type: 'message',
+        messageType: 'error',
+        content: expect.stringContaining('Run git diff through the Shell tool'),
+      });
+      expect(mockFetchGitDiff).not.toHaveBeenCalled();
+    },
+  );
 
   it('errors when config is unavailable', async () => {
     if (!diffCommand.action) throw new Error('Command has no action');

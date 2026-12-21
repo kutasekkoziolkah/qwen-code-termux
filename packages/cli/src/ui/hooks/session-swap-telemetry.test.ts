@@ -3,6 +3,7 @@
  * Copyright 2025 Qwen Code
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 /**
  * Regression tests for #9833: a /resume or /branch that fails AFTER the
@@ -10,7 +11,7 @@
  * must not leave that replay in the process-wide usage aggregate (and must
  * not let the rollback's own re-initialize add a second copy on top).
  *
- * These tests drive the REAL hooks against the REAL GeminiClient and the
+ * These tests drive the REAL hooks against the REAL LlmClient and the
  * REAL UiTelemetryService singleton — only the startChat side of the client
  * and the session-service I/O are stubbed — so the assertions observe the
  * actual aggregate the /stats display and persistSessionUsage read.
@@ -23,11 +24,22 @@ import { useBranchCommand } from './useBranchCommand.js';
 import { useResumeCommand } from './useResumeCommand.js';
 import type { LoadedSettings } from '../../config/settings.js';
 
-// Replace only SessionService (file I/O); keep GeminiClient and the real
+// Replace only SessionService (file I/O); keep LlmClient and the real
 // uiTelemetryService singleton intact.
 const sessionServiceMocks = vi.hoisted(() => ({
   sessions: new Map<string, { conversation: unknown }>(),
 }));
+const persistUsageMock = vi.hoisted(() => vi.fn());
+
+vi.mock(
+  '@qwen-code/qwen-code-core/services/usageHistoryService.js',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('@qwen-code/qwen-code-core/services/usageHistoryService.js')
+    >()),
+    persistSessionUsage: persistUsageMock,
+  }),
+);
 
 // Fault injection for the pre-UI-commit "history swap" step: both hooks
 // build the resumed history items AFTER the client initialized but BEFORE
@@ -53,32 +65,40 @@ vi.mock('../utils/resumeHistoryUtils.js', async (importOriginal) => {
   };
 });
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const original =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  class SessionService {
-    constructor(_cwd: string) {}
-    async loadSession(sessionId: string) {
-      return sessionServiceMocks.sessions.get(sessionId);
+vi.mock(
+  '@qwen-code/qwen-code-core/services/sessionService.js',
+  async (importOriginal) => {
+    const original =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/services/sessionService.js')
+      >();
+    class SessionService {
+      constructor(_cwd: string) {}
+      assertLegacySessionExecution = vi.fn();
+      async loadSession(sessionId: string) {
+        return sessionServiceMocks.sessions.get(sessionId);
+      }
+      getSessionTitle(_sessionId: string) {
+        return undefined;
+      }
     }
-    getSessionTitle(_sessionId: string) {
-      return undefined;
-    }
-  }
-  return {
-    ...original,
-    SessionService,
-  };
-});
+    return {
+      ...original,
+      SessionService,
+    };
+  },
+);
 
-import {
-  GeminiClient,
-  uiTelemetryService,
-  EVENT_API_RESPONSE,
-  type Config,
-  type ResumedSessionData,
-  type UiEvent,
+import type {
+  Config,
+  ResumedSessionData,
+  UiEvent,
 } from '@qwen-code/qwen-code-core';
+import { LlmClient } from '@qwen-code/qwen-code-core/core/client.js';
+import { persistSessionUsage } from '@qwen-code/qwen-code-core/services/usageHistoryService.js';
+import { EVENT_API_RESPONSE } from '@qwen-code/qwen-code-core/telemetry/constants.js';
+import { uiTelemetryService } from '@qwen-code/qwen-code-core/telemetry/uiTelemetry.js';
+import { persistRunUsageOnExit } from '../../utils/usage-persistence.js';
 
 const SESSION_A = 'session-A';
 const SESSION_B = 'session-B';
@@ -158,7 +178,7 @@ function promptTokens(): number {
 }
 
 /**
- * A stateful fake Config wired to a REAL GeminiClient. Tracks the live
+ * A stateful fake Config wired to a REAL LlmClient. Tracks the live
  * session id + resumed data exactly like Config.startNewSession does, so
  * client.initialize() sees the same facts the hooks set.
  */
@@ -169,6 +189,7 @@ function makeFakeEnv() {
   const fakeChat = {
     seedResumeTokenCounts: vi.fn(),
     setLastPromptTokenCount: vi.fn(),
+    setCompletedToolCallIds: vi.fn(),
   };
 
   // One shared session-service object: every getSessionService() call sees
@@ -183,7 +204,6 @@ function makeFakeEnv() {
         return { filePath: `/tmp/${to}.jsonl`, copiedCount: 2 };
       }),
     loadSession: async (id: string) => sessionServiceMocks.sessions.get(id),
-    getSessionDisplayName: vi.fn().mockResolvedValue(undefined),
     // Realistic like SessionService.removeSession (deletes the fork JSONL):
     // the branch hook calls it in exactly the failure path these tests
     // drive (forkCreated && !uiSwapped), so the fork must not survive in
@@ -194,18 +214,26 @@ function makeFakeEnv() {
     }),
     renameSession: vi.fn().mockResolvedValue(true),
     findSessionTitlesByPrefix: vi.fn().mockResolvedValue([]),
+    // Exactly ONE copy, deliberately: the duplicate-key cleanup (#10022 on
+    // main, its twin on this branch) each removed a DIFFERENT copy of this
+    // member, and the clean merge of the two resolved to zero — the /branch
+    // hook then TypeError'd on the absent method and three tests here went
+    // red (R17-1).
+    getSessionDisplayName: vi.fn().mockResolvedValue(undefined),
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const config: any = {
     getSessionId: () => currentSessionId,
     getResumedSessionData: () => sessionData,
+    getProjectRoot: () => '/tmp/project',
     getTargetDir: () => '/tmp/project',
     startNewSession: (sessionId?: string, data?: ResumedSessionData) => {
       currentSessionId = sessionId ?? currentSessionId;
       sessionData = data;
       return currentSessionId;
     },
+    dropSessionWatchTasks: vi.fn(),
     getChatRecordingService: () => ({
       finalize: vi.fn(),
       flush: vi.fn().mockResolvedValue(undefined),
@@ -252,12 +280,12 @@ function makeFakeEnv() {
     }),
   };
 
-  const client = new GeminiClient(config as Config);
-  config.getGeminiClient = () => client;
+  const client = new LlmClient(config as Config);
+  config.getLlmClient = () => client;
   // initialize() rebuilds the chat through startChat; stub only that side
   // effect so the replay path (the unit under test) stays real.
   vi.spyOn(client, 'startChat').mockImplementation(async function (
-    this: GeminiClient,
+    this: LlmClient,
   ) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (this as any).chat = fakeChat;
@@ -299,6 +327,28 @@ describe('session swap telemetry accounting (#9833)', () => {
     return { config, client, sessionService };
   }
 
+  it('a resumed session persists only its own usage, not the replayed history', async () => {
+    await establishLiveSessionA(100);
+
+    // The display aggregate legitimately carries the conversation's history.
+    expect(totalRequests()).toBe(2);
+    expect(promptTokens()).toBe(105);
+
+    // Cross-session usage history bills only the turn this run made. Billing
+    // the replay again is what made a short resume of a long conversation look
+    // like it spent the whole conversation's tokens.
+    const live = uiTelemetryService.getLiveMetrics();
+    expect(
+      Object.values(live.models).reduce(
+        (sum, m) => sum + m.api.totalRequests,
+        0,
+      ),
+    ).toBe(1);
+    expect(
+      Object.values(live.models).reduce((sum, m) => sum + m.tokens.prompt, 0),
+    ).toBe(5);
+  });
+
   it('a failed /branch restores the process-wide aggregate', async () => {
     const { config, sessionService } = await establishLiveSessionA(100);
     const preSwap = structuredClone(uiTelemetryService.getMetrics());
@@ -320,6 +370,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           addItem,
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -392,6 +443,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           loadHistory: vi.fn(),
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -421,7 +473,7 @@ describe('session swap telemetry accounting (#9833)', () => {
     );
   });
 
-  it('a successful /branch keeps the replayed usage', async () => {
+  it('a successful /branch persists the outgoing run and keeps the replayed display', async () => {
     const { config } = await establishLiveSessionA(100);
 
     const { result } = renderHook(() =>
@@ -435,6 +487,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           addItem: vi.fn(),
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -450,7 +503,96 @@ describe('session swap telemetry accounting (#9833)', () => {
     // replay + live); the fork's single stored event adds one more.
     expect(totalRequests()).toBe(3);
     expect(promptTokens()).toBe(205);
+    // The outgoing run was written under A, without its replayed history.
+    expect(persistSessionUsage).toHaveBeenCalledTimes(1);
+    const outgoing = vi.mocked(persistSessionUsage).mock.calls[0]?.[0];
+    expect(outgoing?.sessionId).toBe(SESSION_A);
+    expect(outgoing?.metrics.models['test-model']?.api.totalRequests).toBe(1);
+    expect(outgoing?.metrics.models['test-model']?.tokens.prompt).toBe(5);
+    // The next run starts with an empty live bucket; replay stays display-only.
+    expect(uiTelemetryService.getLiveMetrics().models).toEqual({});
     // A later failed swap of a THIRD session must not undo this commit.
+  });
+
+  it('persists a skills-only run when a branch happens before any API response', async () => {
+    const { config } = await establishLiveSessionA(100);
+    uiTelemetryService.resetLiveMetrics();
+    uiTelemetryService.recordSkillInvocation('review', true, SESSION_A);
+
+    const { result } = renderHook(() =>
+      useBranchCommand({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        config: config as any,
+        settings: mockSettings,
+        historyManager: {
+          clearItems: vi.fn(),
+          loadHistory: vi.fn(),
+          addItem: vi.fn(),
+        },
+        startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
+        clearPendingState: vi.fn(),
+        setSessionName: vi.fn(),
+        remount: vi.fn(),
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleBranch();
+    });
+
+    expect(persistSessionUsage).toHaveBeenCalledTimes(1);
+    const outgoing = vi.mocked(persistSessionUsage).mock.calls[0]?.[0];
+    expect(outgoing?.sessionId).toBe(SESSION_A);
+    expect(outgoing?.metrics.models).toEqual({});
+    expect(outgoing?.metrics.skills?.totalCalls).toBe(1);
+    expect(uiTelemetryService.getLiveMetrics().skills?.totalCalls).toBe(0);
+    expect(uiTelemetryService.getMetrics().skills?.totalCalls).toBe(1);
+  });
+
+  it('a successful /resume separates the outgoing and incoming run records', async () => {
+    const { config } = await establishLiveSessionA(100);
+    sessionServiceMocks.sessions.set(SESSION_B, {
+      conversation: { ...conversationWith(100), sessionId: SESSION_B },
+    });
+
+    const { result } = renderHook(() =>
+      useResumeCommand({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        config: config as any,
+        settings: mockSettings,
+        historyManager: {
+          addItem: vi.fn(),
+          clearItems: vi.fn(),
+          loadHistory: vi.fn(),
+        },
+        startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleResume(SESSION_B);
+    });
+    expect(config.getSessionId()).toBe(SESSION_B);
+    expect(totalRequests()).toBe(3);
+    expect(promptTokens()).toBe(205);
+
+    uiTelemetryService.addEvent(storedApiEvent(7), SESSION_B);
+    persistRunUsageOnExit(config);
+
+    expect(persistSessionUsage).toHaveBeenCalledTimes(2);
+    const [outgoing, incoming] = vi
+      .mocked(persistSessionUsage)
+      .mock.calls.map(([record]) => record);
+    expect(outgoing?.sessionId).toBe(SESSION_A);
+    expect(outgoing?.metrics.models['test-model']?.tokens.prompt).toBe(5);
+    expect(incoming?.sessionId).toBe(SESSION_B);
+    expect(incoming?.metrics.models['test-model']?.api.totalRequests).toBe(1);
+    expect(incoming?.metrics.models['test-model']?.tokens.prompt).toBe(7);
+    expect(incoming?.startTime.getTime()).toBeGreaterThanOrEqual(
+      outgoing!.endTime.getTime(),
+    );
   });
 
   it('a failure after the UI re-key does not roll back or undo', async () => {
@@ -475,6 +617,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           addItem,
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -525,6 +668,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           loadHistory: vi.fn(),
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -589,6 +733,7 @@ describe('session swap telemetry accounting (#9833)', () => {
             loadHistory: vi.fn(),
           },
           startNewSession: vi.fn(),
+          seedPromptCount: vi.fn(),
           clearPendingState: vi.fn(),
           setSessionName: vi.fn(),
           remount: vi.fn(),
@@ -688,6 +833,7 @@ describe('session swap telemetry accounting (#9833)', () => {
             loadHistory: vi.fn(),
           },
           startNewSession: vi.fn(),
+          seedPromptCount: vi.fn(),
           clearPendingState: vi.fn(),
           setSessionName: vi.fn(),
           remount: vi.fn(),
@@ -706,6 +852,7 @@ describe('session swap telemetry accounting (#9833)', () => {
             addItem: addItemMock,
           },
           startNewSession: vi.fn(),
+          seedPromptCount: vi.fn(),
           clearPendingState: vi.fn(),
           setSessionName: vi.fn(),
           remount: vi.fn(),
@@ -794,6 +941,7 @@ describe('session swap telemetry accounting (#9833)', () => {
             loadHistory: vi.fn(),
           },
           startNewSession: vi.fn(),
+          seedPromptCount: vi.fn(),
           clearPendingState: vi.fn(),
           setSessionName: vi.fn(),
           remount: vi.fn(),
@@ -856,6 +1004,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           loadHistory: vi.fn(),
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),
@@ -902,6 +1051,7 @@ describe('session swap telemetry accounting (#9833)', () => {
           loadHistory: vi.fn(),
         },
         startNewSession: vi.fn(),
+        seedPromptCount: vi.fn(),
         clearPendingState: vi.fn(),
         setSessionName: vi.fn(),
         remount: vi.fn(),

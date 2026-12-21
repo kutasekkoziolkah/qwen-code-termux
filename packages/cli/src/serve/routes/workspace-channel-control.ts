@@ -7,7 +7,7 @@
 import type { Application, Request, RequestHandler, Response } from 'express';
 import { redactLogCredentials } from '@qwen-code/acp-bridge/logRedaction';
 import { MAX_WORKSPACE_PATH_LENGTH } from '@qwen-code/acp-bridge/workspacePaths';
-import { sanitizeLogText } from '@qwen-code/channel-base';
+import { sanitizeLogText } from '@qwen-code/channel-base/sanitize';
 import { normalizeServeChannelSelection } from '../channel-selection.js';
 import {
   MAX_CHANNEL_STARTUP_FAILURES,
@@ -217,6 +217,10 @@ function sendChannelControlError(
   }
   if (code === 'untrusted_workspace') {
     res.status(403).json({ error: message, code });
+    return true;
+  }
+  if (code === 'channel_control_workspace_limit_reached') {
+    res.status(409).json({ error: message, code });
     return true;
   }
   if (code === 'channel_service_conflict') {

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as tls from 'node:tls';
+import yargs from 'yargs/yargs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelWebhookTask } from '@qwen-code/channel-base';
 import {
@@ -20,8 +21,11 @@ import {
   CHANNEL_DELIVERY_IPC_TIMEOUT_MS,
   MAX_CHANNEL_DELIVERIES_IN_FLIGHT,
   type ChannelDeliveryRequest,
-} from '../runtime/channel-delivery-ipc.js';
+} from '@qwen-code/serve/support/runtime/channel-delivery-ipc.js';
+import { expectWithinLatencyBudget } from '@qwen-code/serve/support/test-utils/latency-budget.js';
+import { daemonWorkerCommand } from '../commands/channel/daemon-worker.js';
 
+// The full command graph is evaluated before individual test budgets start.
 // `tls.getCACertificates` arrives in Node 22.15, while engines still allow
 // 22.0: there the loader oracle answers `legacy` and the inspection throws,
 // so merge tests that drive the real oracle skip instead of failing.
@@ -147,6 +151,38 @@ describe('createChannelWorkerSupervisor', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
+  });
+
+  it('passes flag-shaped channel names through the real worker parser as values', async () => {
+    const child = new FakeChild();
+    const spawnWorker = vi.fn((_execPath: string, _argv: string[]) => child);
+    const supervisor = createChannelWorkerSupervisor({
+      cliEntryPath: '/repo/dist/index.js',
+      daemonUrl: 'http://127.0.0.1:4170',
+      daemonToken: 'secret-token',
+      workspace: '/workspace',
+      selection: { mode: 'names', names: ['--insecure'] },
+      spawnWorker,
+    });
+    const started = supervisor.start();
+    child.emit('message', {
+      type: 'ready',
+      pid: child.pid,
+      channels: ['--insecure'],
+    });
+    await started;
+    try {
+      const handler = vi.fn();
+      const parsed = await yargs(spawnWorker.mock.calls[0]![1].slice(3))
+        .exitProcess(false)
+        .command({ ...daemonWorkerCommand, command: '$0', handler })
+        .parseAsync();
+      expect(handler).toHaveBeenCalledOnce();
+      expect(parsed['channel']).toEqual(['--insecure']);
+      expect(parsed).not.toHaveProperty('insecure');
+    } finally {
+      await supervisor.stop();
+    }
   });
 
   it('accepts loop MCP registration before the worker ready signal', async () => {
@@ -278,6 +314,7 @@ describe('createChannelWorkerSupervisor', () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', 'serve-token');
     vi.stubEnv('QWEN_DAEMON_TOKEN', 'stale-daemon-token');
     vi.stubEnv('QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN', 'guard-secret');
+    vi.stubEnv('QWEN_MANAGED_RUNTIME_BROKER_TOKEN', 'broker-secret');
     vi.stubEnv('OPENAI_API_KEY', 'openai-secret');
     vi.stubEnv('ANTHROPIC_API_KEY', 'anthropic-secret');
     vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'aws-secret');
@@ -313,10 +350,8 @@ describe('createChannelWorkerSupervisor', () => {
         '/repo/dist/index.js',
         'channel',
         'daemon-worker',
-        '--channel',
-        'telegram',
-        '--channel',
-        'feishu',
+        '--channel=telegram',
+        '--channel=feishu',
       ],
       expect.objectContaining({
         env: expect.objectContaining({
@@ -335,6 +370,7 @@ describe('createChannelWorkerSupervisor', () => {
       .env;
     expect(env).not.toHaveProperty('QWEN_SERVER_TOKEN');
     expect(env).not.toHaveProperty('QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN');
+    expect(env).not.toHaveProperty('QWEN_MANAGED_RUNTIME_BROKER_TOKEN');
     expect(env).toHaveProperty('CUSTOM', 'value');
     expect(env).toHaveProperty('QWEN_DAEMON_TOKEN', 'secret-token');
     expect(env).toHaveProperty('OPENAI_API_KEY', 'openai-secret');
@@ -3128,7 +3164,15 @@ describe('createChannelWorkerSupervisor', () => {
     const started = supervisor.start();
     const startedAt = Date.now();
     child.stderr.emit('data', Buffer.from('a.'.repeat(33_000)));
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    // The duration is the property: 66 KB of `a.` is an adversarial input for
+    // the credential-redaction regex, and a backtracking regression shows up
+    // as time, not as a wrong value — the other assertions in this case check
+    // truncation and would stay green through one. Kept asserting on the pool
+    // at 20x, which is well clear of the ~5x contention there and still far
+    // under a quadratic blowup, and under the 60s lane timeout.
+    expectWithinLatencyBudget(Date.now() - startedAt, 1_000, {
+      poolMultiplier: 20,
+    });
     child.emit('message', {
       type: 'ready',
       pid: 12345,

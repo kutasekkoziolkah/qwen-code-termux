@@ -28,6 +28,15 @@ export interface DebugLogger {
   info: (...args: unknown[]) => void;
   warn: (...args: unknown[]) => void;
   error: (...args: unknown[]) => void;
+  /**
+   * Best-effort WARN that reports whether this particular write reached the
+   * debug log file. Optional so logger mocks that only implement the base
+   * methods keep working.
+   */
+  warnWithDelivery?: (
+    onDelivery: (delivered: boolean) => void,
+    ...args: unknown[]
+  ) => void;
 }
 
 let ensureDebugDirPromise: Promise<void> | null = null;
@@ -35,6 +44,8 @@ let ensuredDebugDirPath: string | null = null;
 let hasWriteFailure = false;
 let globalSession: DebugLogSession | null = null;
 let lastAliasedKey: string | null = null;
+let aliasGeneration = 0;
+let aliasFailureStreak = 0;
 let aliasChain: Promise<void> = Promise.resolve();
 const sessionContext = new AsyncLocalStorage<DebugLogSession | false>();
 
@@ -61,6 +72,13 @@ function getActiveSession(): DebugLogSession | null {
   }
 
   return globalSession;
+}
+
+export function getActiveDebugSessionLogPath(): string | null {
+  const activeSessionId = getActiveSession()?.getSessionId();
+  return activeSessionId === undefined
+    ? null
+    : Storage.getDebugLogPath(activeSessionId);
 }
 
 function ensureDebugDirExists(): Promise<void> {
@@ -116,13 +134,28 @@ function writeLog(
   level: LogLevel,
   tag: string | undefined,
   args: unknown[],
+  onDelivery?: (delivered: boolean) => void,
 ): void {
   if (!isDebugLogFileEnabled()) {
+    onDelivery?.(false);
     return;
   }
 
   const sessionId = session.getSessionId();
-  const logFilePath = Storage.getDebugLogPath(sessionId);
+  let logFilePath: string;
+  try {
+    logFilePath = Storage.getDebugLogPath(sessionId);
+  } catch {
+    // The log path resolves through the home directory, which an unusable
+    // `$HOME` makes throw rather than return '' (`uv_os_homedir` fails with
+    // ENOBUFS past the platform path limit). Diagnostics are best-effort, so
+    // degrade here instead of turning a warning about a broken environment
+    // into the crash it was reporting. `getGlobalDebugDir` below resolves the
+    // same way, so nothing further on this path can throw for that reason.
+    hasWriteFailure = true;
+    onDelivery?.(false);
+    return;
+  }
   const message = formatArgs(args);
   const traceCtx = getTraceContext();
   const line = buildLogLine(level, message, tag, traceCtx);
@@ -131,6 +164,13 @@ function writeLog(
   // Keep the `latest` alias pointed at the file that is actually receiving
   // logs right now, not just the last Config that was constructed.
   updateLatestDebugLogAlias(sessionId);
+
+  let reportedDelivery = false;
+  const reportDelivery = (delivered: boolean) => {
+    if (reportedDelivery) return;
+    reportedDelivery = true;
+    onDelivery?.(delivered);
+  };
 
   void ensureDebugDirExists()
     // Debug logs are best-effort diagnostic output: 1050+ call sites,
@@ -142,9 +182,15 @@ function writeLog(
     // (JSONL session writes via writeLine/writeLineSync DO use
     // flush:true — those are the actual closure target.)
     .then(() => fs.appendFile(logFilePath, line, 'utf8'))
-    .catch(() => {
-      hasWriteFailure = true;
-    });
+    .then(
+      () => reportDelivery(true),
+      () => {
+        hasWriteFailure = true;
+        reportDelivery(false);
+      },
+    )
+    // A throwing delivery observer is not a failed filesystem append.
+    .catch(() => {});
 }
 
 /**
@@ -164,22 +210,34 @@ export function resetDebugLoggingState(): void {
   ensureDebugDirPromise = null;
   ensuredDebugDirPath = null;
   lastAliasedKey = null;
+  aliasGeneration += 1;
+  aliasFailureStreak = 0;
   aliasChain = Promise.resolve();
 }
 
 const DEBUG_LATEST_ALIAS = 'latest';
 const SESSION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// After this many consecutive alias-update failures the dedup marker stays
+// sticky (one attempt per session change, the pre-retry behavior) instead of
+// retrying on every write — bounds the cost on hosts where symlinks always
+// fail. A single success resets the streak.
+const MAX_CONSECUTIVE_ALIAS_FAILURES = 3;
 
-function doUpdateLatestDebugLogAlias(sessionId: string): Promise<void> {
+async function doUpdateLatestDebugLogAlias(
+  sessionId: string,
+): Promise<boolean> {
   const aliasPath = path.join(Storage.getGlobalDebugDir(), DEBUG_LATEST_ALIAS);
   const targetPath = Storage.getDebugLogPath(sessionId);
 
-  return ensureDebugDirExists()
-    .then(() => updateSymlink(aliasPath, targetPath, { fallbackCopy: false }))
-    .catch(() => {
-      // Best-effort; don't degrade overall logging
-    });
+  await ensureDebugDirExists();
+  await updateSymlink(aliasPath, targetPath, { fallbackCopy: false });
+  try {
+    const actualTarget = await fs.readlink(aliasPath);
+    return actualTarget === path.relative(path.dirname(aliasPath), targetPath);
+  } catch {
+    return false;
+  }
 }
 
 function updateLatestDebugLogAlias(sessionId: string): void {
@@ -197,17 +255,40 @@ function updateLatestDebugLogAlias(sessionId: string): void {
     return;
   }
   lastAliasedKey = key;
+  const generation = ++aliasGeneration;
 
   // Serialize alias updates so interleaved writes from different sessions
   // don't race unlink/symlink into an inconsistent state.
-  aliasChain = aliasChain.then(() => doUpdateLatestDebugLogAlias(sessionId));
+  aliasChain = aliasChain.then(async () => {
+    let updated = false;
+    try {
+      updated = await doUpdateLatestDebugLogAlias(sessionId);
+    } catch {
+      // Best-effort; don't degrade overall logging
+    }
+    if (updated) {
+      aliasFailureStreak = 0;
+      return;
+    }
+    // Clearing the marker lets the session's next write retry a transient
+    // failure — but only below the streak cap: where symlinks never work
+    // (e.g. Windows without symlink privilege) the marker must stay sticky,
+    // or every debug line would re-run a doomed unlink/symlink cycle.
+    aliasFailureStreak += 1;
+    if (
+      aliasFailureStreak < MAX_CONSECUTIVE_ALIAS_FAILURES &&
+      aliasGeneration === generation
+    ) {
+      lastAliasedKey = null;
+    }
+  });
 }
 
 /**
  * Sets the process-wide debug log session used by createDebugLogger().
  *
- * This is the default session used when there is no async-local session bound
- * via runWithDebugLogSession().
+ * This is the fallback used when neither runWithDebugLogSession() nor
+ * sessionIdContext has bound an async-local session.
  */
 export function setDebugLogSession(
   session: DebugLogSession | null | undefined,
@@ -221,8 +302,8 @@ export function setDebugLogSession(
 /**
  * Runs a function with a session bound to the current async context.
  *
- * This is optional; createDebugLogger() falls back to the process-wide session
- * set via setDebugLogSession().
+ * This overrides both sessionIdContext and the process-wide session set via
+ * setDebugLogSession().
  */
 export function runWithDebugLogSession<T>(
   session: DebugLogSession,
@@ -260,6 +341,14 @@ export function createDebugLogger(tag?: string): DebugLogger {
       const session = getActiveSession();
       if (!session) return;
       writeLog(session, 'WARN', tag, args);
+    },
+    warnWithDelivery: (onDelivery, ...args) => {
+      const session = getActiveSession();
+      if (!session) {
+        onDelivery(false);
+        return;
+      }
+      writeLog(session, 'WARN', tag, args, onDelivery);
     },
     error: (...args: unknown[]) => {
       const session = getActiveSession();

@@ -16,11 +16,11 @@ import type {
   WorkspaceRuntime,
 } from '../workspace-registry.js';
 import { isLiveTaskToolName, LiveTaskService } from './live-task-service.js';
-import { LIVE_SESSION_SOURCE_PREFIX } from '../../runtime/live-session-source.js';
+import { LIVE_SESSION_SOURCE_PREFIX } from '@qwen-code/serve/support/runtime/live-session-source.js';
 import { StandaloneSessionServiceError } from '../conversations/standalone-session-service.js';
 import { ConversationRuntimeOwnershipError } from '../conversations/conversation-runtime-errors.js';
 import { DaemonDrainingError } from '../server/session-archive.js';
-import { normalizeSessionIdForLookup } from '../../config/session-id.js';
+import { normalizeSessionIdForLookup } from '@qwen-code/serve/support/config/session-id.js';
 
 const persistedSessions = vi.hoisted(() => new Map<string, unknown>());
 const persistedSessionOwners = vi.hoisted(() => new Map<string, string>());
@@ -39,68 +39,76 @@ const removeSessionMock = vi.hoisted(() =>
 const removeSessionRuntimeBaseDirs = vi.hoisted(() => new Array<string>());
 const listWorkspaceSessionsForResponse = vi.hoisted(() => vi.fn());
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    SessionService: class {
-      constructor(private readonly cwd: string) {}
+vi.mock(
+  '@qwen-code/qwen-code-core/services/sessionService.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/services/sessionService.js')
+      >();
+    const { Storage } = await import(
+      '@qwen-code/qwen-code-core/config/storage.js'
+    );
+    return {
+      ...actual,
+      SessionService: class {
+        constructor(private readonly cwd: string) {}
 
-      async loadSession(sessionId: string) {
-        const delay = persistedSessionLoadDelays.get(sessionId) ?? 0;
-        if (delay > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delay));
+        async loadSession(sessionId: string) {
+          const delay = persistedSessionLoadDelays.get(sessionId) ?? 0;
+          if (delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+          return persistedSessions.get(sessionId);
         }
-        return persistedSessions.get(sessionId);
-      }
 
-      async findSessionIdIgnoringCase(sessionId: string) {
-        return [...persistedSessions.keys()].find(
-          (candidate) => candidate.toLowerCase() === sessionId.toLowerCase(),
-        );
-      }
+        async findSessionIdIgnoringCase(sessionId: string) {
+          return [...persistedSessions.keys()].find(
+            (candidate) => candidate.toLowerCase() === sessionId.toLowerCase(),
+          );
+        }
 
-      sessionExists(sessionId: string) {
-        return Promise.resolve(
-          persistedSessions.has(sessionId) &&
-            persistedSessionOwners.get(sessionId) === this.cwd,
-        );
-      }
+        sessionExists(sessionId: string) {
+          return Promise.resolve(
+            persistedSessions.has(sessionId) &&
+              persistedSessionOwners.get(sessionId) === this.cwd,
+          );
+        }
 
-      async getSessionLocation(sessionId: string) {
-        return (await this.sessionExists(sessionId)) ? 'active' : undefined;
-      }
+        async getSessionLocation(sessionId: string) {
+          return (await this.sessionExists(sessionId)) ? 'active' : undefined;
+        }
 
-      readParentSessionId(sessionId: string) {
-        return Promise.resolve(parentSessions.get(sessionId));
-      }
+        readParentSessionId(sessionId: string) {
+          return Promise.resolve(parentSessions.get(sessionId));
+        }
 
-      readCreationMetadata(sessionId: string) {
-        return Promise.resolve(
-          sessionSources.get(sessionId) ?? {
-            ...(parentSessions.has(sessionId)
-              ? { parentSessionId: parentSessions.get(sessionId) }
-              : {}),
-          },
-        );
-      }
+        readCreationMetadata(sessionId: string) {
+          return Promise.resolve(
+            sessionSources.get(sessionId) ?? {
+              ...(parentSessions.has(sessionId)
+                ? { parentSessionId: parentSessions.get(sessionId) }
+                : {}),
+            },
+          );
+        }
 
-      async readCreationMetadataIfReadable(
-        sessionId: string,
-        _state: 'active' | 'archived',
-      ) {
-        if (!(await this.sessionExists(sessionId))) return undefined;
-        return this.readCreationMetadata(sessionId);
-      }
+        async readCreationMetadataIfReadable(
+          sessionId: string,
+          _state: 'active' | 'archived',
+        ) {
+          if (!(await this.sessionExists(sessionId))) return undefined;
+          return this.readCreationMetadata(sessionId);
+        }
 
-      removeSession(sessionId: string) {
-        removeSessionRuntimeBaseDirs.push(actual.Storage.getRuntimeBaseDir());
-        return removeSessionMock(sessionId);
-      }
-    },
-  };
-});
+        removeSession(sessionId: string) {
+          removeSessionRuntimeBaseDirs.push(Storage.getRuntimeBaseDir());
+          return removeSessionMock(sessionId);
+        }
+      },
+    };
+  },
+);
 
 vi.mock('../server/session-list.js', () => ({
   listWorkspaceSessionsForResponse,
@@ -284,15 +292,27 @@ function makeHarness() {
     workspaceCwd: '/conversations',
     sessionRuntimeBaseDir: '/runtime/conversations',
     provenance: 'live-conversation',
+    trusted: true,
+    env: {
+      mode: 'parent-process',
+      overlayKeys: [],
+      effectiveEnv: process.env,
+    },
     bridge,
-  } as WorkspaceRuntime;
+  } as unknown as WorkspaceRuntime;
   const projectBridge = { ...bridge } as AcpSessionBridge;
   const projectRuntime = {
     workspaceId: 'project-1',
     workspaceCwd: '/project',
     sessionRuntimeBaseDir: '/runtime/project',
+    trusted: true,
+    env: {
+      mode: 'parent-process',
+      overlayKeys: [],
+      effectiveEnv: process.env,
+    },
     bridge: projectBridge,
-  } as WorkspaceRuntime;
+  } as unknown as WorkspaceRuntime;
   const registry = {
     list: () => [projectRuntime],
     listAll: () => [runtime, projectRuntime],
@@ -307,7 +327,7 @@ function makeHarness() {
     async (sessionId: string) => `/conversations/${sessionId}`,
   );
   const standaloneSessionService = {
-    get: vi.fn(async (targetSessionId: string) => {
+    getForInternalTask: vi.fn(async (targetSessionId: string) => {
       const canonicalSessionId = normalizeSessionIdForLookup(targetSessionId);
       const storageSessionId = [...persistedSessions.keys()].find(
         (candidate) =>
@@ -379,7 +399,7 @@ function makeHarness() {
         workingDirectory: { state: 'ready' as const },
       }),
     ),
-    resume: vi.fn(async (sessionId: string) => {
+    resumeForInternalTask: vi.fn(async (sessionId: string) => {
       const canonicalSessionId = normalizeSessionIdForLookup(sessionId);
       resident.add(canonicalSessionId);
       return {
@@ -500,7 +520,9 @@ describe('LiveTaskService', () => {
     };
     persistedSessions.set(sessionId, persisted(sessionId));
     persistedSessionOwners.set(sessionId, '/project');
-    harness.standaloneSessionService.get.mockRejectedValueOnce(makeError());
+    harness.standaloneSessionService.getForInternalTask.mockRejectedValueOnce(
+      makeError(),
+    );
     listWorkspaceSessionsForResponse.mockResolvedValue({
       sessions: [summary],
     });
@@ -572,19 +594,50 @@ describe('LiveTaskService', () => {
       expect.objectContaining({
         conversationKind: 'standalone-top-level',
       }),
-      { runtimeBaseDir: '/runtime/conversations' },
+      {
+        runtimeBaseDir: '/runtime/conversations',
+      },
     );
     expect(listWorkspaceSessionsForResponse).toHaveBeenNthCalledWith(
       2,
       harness.projectBridge,
       '/project',
       expect.objectContaining({ view: 'organized', group: 'all' }),
-      { runtimeBaseDir: '/runtime/project' },
+      {
+        runtimeBaseDir: '/runtime/project',
+        worktreeRoot: '.qwen/worktrees',
+      },
     );
     expect(listWorkspaceSessionsForResponse.mock.calls[1]?.[0]).toBe(
       harness.projectBridge,
     );
     expect(harness.bridge.spawnOrAttach).not.toHaveBeenCalled();
+  });
+
+  it('passes allowSidecarWrite: false when listing an untrusted project runtime (R2-3)', async () => {
+    const harness = makeHarness();
+    (harness.projectRuntime as { trusted: boolean }).trusted = false;
+    listWorkspaceSessionsForResponse
+      .mockResolvedValueOnce({ sessions: [] })
+      .mockResolvedValueOnce({ sessions: [] });
+
+    await harness.service.handle({
+      callerSessionId: 'live-root',
+      name: 'list_threads',
+      arguments: { limit: 10 },
+    });
+
+    expect(listWorkspaceSessionsForResponse).toHaveBeenNthCalledWith(
+      2,
+      harness.projectBridge,
+      '/project',
+      expect.objectContaining({ view: 'organized', group: 'all' }),
+      {
+        runtimeBaseDir: '/runtime/project',
+        allowSidecarWrite: false,
+        worktreeRoot: '.qwen/worktrees',
+      },
+    );
   });
 
   it('returns every pinned task while applying limit only to ordinary tasks', async () => {
@@ -836,6 +889,138 @@ describe('LiveTaskService', () => {
         ]),
       }),
     ]);
+  });
+
+  it('does not wake on a background terminal while the user prompt is active', async () => {
+    const harness = makeHarness();
+    harness.summaries.set('task-1', {
+      sessionId: 'task-1',
+      workspaceCwd: '/conversations',
+      createdAt: '2026-07-30T00:00:00.000Z',
+      clientCount: 1,
+      hasActivePrompt: true,
+    });
+    harness.resident.add('task-1');
+    persistedSessions.set('task-1', persisted('task-1'));
+    const originalSubscribe = harness.bridge.subscribeEvents;
+    vi.spyOn(harness.bridge, 'subscribeEvents').mockImplementation(
+      async function* (sessionId, options) {
+        yield {
+          v: 1,
+          eventId: 8,
+          type: 'turn_complete',
+          sessionId,
+          timestamp: '2026-07-30T00:00:05.000Z',
+          data: {
+            promptId: 'background-1',
+            backgroundTurn: { turnId: 'background-1' },
+          },
+        };
+        yield* originalSubscribe(sessionId, options);
+      },
+    );
+    const result = await harness.service.handle({
+      callerSessionId: 'live-root',
+      name: 'wait_threads',
+      arguments: { targets: [{ threadId: 'task-1' }], timeoutMs: 20 },
+    });
+    expect(result).toMatchObject({ timedOut: true });
+    expect(result['wake']).toBeNull();
+  });
+
+  it('wakes when the background turn was the only remaining active work', async () => {
+    const harness = makeHarness();
+    const backgroundTurn = {
+      turnId: 'background-1',
+      taskId: 'agent-1',
+      kind: 'agent' as const,
+      startedAt: 1_785_369_603_000,
+    };
+    const summary: BridgeSessionSummary = {
+      sessionId: 'task-1',
+      workspaceCwd: '/conversations',
+      createdAt: '2026-07-30T00:00:00.000Z',
+      clientCount: 1,
+      hasActivePrompt: true,
+      backgroundTurn,
+    };
+    harness.summaries.set('task-1', summary);
+    harness.resident.add('task-1');
+    persistedSessions.set('task-1', persisted('task-1'));
+    const originalSubscribe = harness.bridge.subscribeEvents;
+    vi.spyOn(harness.bridge, 'subscribeEvents').mockImplementation(
+      async function* (sessionId, options) {
+        harness.summaries.set('task-1', {
+          ...summary,
+          hasActivePrompt: false,
+          backgroundTurn: undefined,
+        });
+        yield {
+          v: 1,
+          eventId: 8,
+          type: 'turn_complete',
+          sessionId,
+          timestamp: '2026-07-30T00:00:05.000Z',
+          data: { promptId: backgroundTurn.turnId, backgroundTurn },
+        };
+        yield* originalSubscribe(sessionId, options);
+      },
+    );
+    const result = await harness.service.handle({
+      callerSessionId: 'live-root',
+      name: 'wait_threads',
+      arguments: { targets: [{ threadId: 'task-1' }], timeoutMs: 20 },
+    });
+    expect(result).toMatchObject({
+      timedOut: false,
+      wake: { reason: 'turnCompleted', threadId: 'task-1', hostId: 'local' },
+    });
+  });
+
+  it('wakes on a background terminal when the session left the bridge mid-stream', async () => {
+    const harness = makeHarness();
+    const backgroundTurn = {
+      turnId: 'background-1',
+      taskId: 'agent-1',
+      kind: 'agent' as const,
+      startedAt: 1_785_369_603_000,
+    };
+    harness.summaries.set('task-1', {
+      sessionId: 'task-1',
+      workspaceCwd: '/conversations',
+      createdAt: '2026-07-30T00:00:00.000Z',
+      clientCount: 1,
+      hasActivePrompt: true,
+      backgroundTurn,
+    });
+    harness.resident.add('task-1');
+    persistedSessions.set('task-1', persisted('task-1'));
+    const originalSubscribe = harness.bridge.subscribeEvents;
+    vi.spyOn(harness.bridge, 'subscribeEvents').mockImplementation(
+      async function* (sessionId, options) {
+        // The session leaves the bridge after the wait has subscribed; the
+        // wake-suppression summary lookup then throws SessionNotFoundError.
+        harness.resident.delete('task-1');
+        yield {
+          v: 1,
+          eventId: 8,
+          type: 'turn_complete',
+          sessionId,
+          timestamp: '2026-07-30T00:00:05.000Z',
+          data: { promptId: backgroundTurn.turnId, backgroundTurn },
+        };
+        yield* originalSubscribe(sessionId, options);
+      },
+    );
+    const result = await harness.service.handle({
+      callerSessionId: 'live-root',
+      name: 'wait_threads',
+      arguments: { targets: [{ threadId: 'task-1' }], timeoutMs: 20 },
+    });
+    expect(result).toMatchObject({
+      timedOut: false,
+      wake: { reason: 'turnCompleted', threadId: 'task-1', hostId: 'local' },
+    });
   });
 
   it('returns inactive snapshots and per-target errors without creating tasks', async () => {
@@ -1147,11 +1332,40 @@ describe('LiveTaskService', () => {
     });
 
     expect(result).toEqual({ threadId: 'task-1' });
-    expect(harness.standaloneSessionService.resume).toHaveBeenCalledWith(
-      'task-1',
-    );
+    expect(
+      harness.standaloneSessionService.resumeForInternalTask,
+    ).toHaveBeenCalledWith('task-1');
     expect(harness.bridge.resumeSession).not.toHaveBeenCalled();
     expect(harness.bridge.changeSessionCwd).not.toHaveBeenCalled();
+    expect(harness.sendPrompt).toHaveBeenCalledOnce();
+  });
+
+  it('locates and resumes a cold child standalone task', async () => {
+    const harness = makeHarness();
+    const childSessionId = '22222222-2222-4222-8222-222222222222';
+    persistedSessions.set(childSessionId, persisted(childSessionId));
+    persistedSessionOwners.set(childSessionId, '/conversations');
+    sessionSources.set(childSessionId, {
+      sourceType: 'standalone',
+      parentSessionId: '11111111-1111-4111-8111-111111111111',
+    });
+
+    const result = await harness.service.handle({
+      callerSessionId: 'live-root',
+      name: 'send_message_to_thread',
+      arguments: {
+        threadId: childSessionId,
+        prompt: 'continue this child task',
+      },
+    });
+
+    expect(result).toEqual({ threadId: childSessionId });
+    expect(
+      harness.standaloneSessionService.getForInternalTask,
+    ).toHaveBeenCalledWith(childSessionId);
+    expect(
+      harness.standaloneSessionService.resumeForInternalTask,
+    ).toHaveBeenCalledWith(childSessionId);
     expect(harness.sendPrompt).toHaveBeenCalledOnce();
   });
 
@@ -1193,7 +1407,10 @@ describe('LiveTaskService', () => {
     expect(harness.bridge.changeSessionCwd).not.toHaveBeenCalled();
     expect(harness.sendPrompt).toHaveBeenCalledWith(
       sessionId,
-      expect.objectContaining({ sessionId }),
+      expect.objectContaining({
+        sessionId,
+        _meta: { 'qwen.daemon.followupSuggestionCount': 0 },
+      }),
       undefined,
       expect.any(Object),
     );
@@ -1298,9 +1515,9 @@ describe('LiveTaskService', () => {
       },
     });
 
-    expect(harness.standaloneSessionService.resume).toHaveBeenCalledWith(
-      sessionId,
-    );
+    expect(
+      harness.standaloneSessionService.resumeForInternalTask,
+    ).toHaveBeenCalledWith(sessionId);
     expect(harness.bridge.resumeSession).not.toHaveBeenCalled();
     expect(harness.materializeConversationDirectory).not.toHaveBeenCalled();
     expect(harness.bridge.changeSessionCwd).not.toHaveBeenCalled();
@@ -1309,7 +1526,10 @@ describe('LiveTaskService', () => {
     ).toHaveBeenCalledWith(persistedSessionId, expect.any(Function));
     expect(harness.sendPrompt).toHaveBeenCalledWith(
       sessionId,
-      expect.objectContaining({ sessionId }),
+      expect.objectContaining({
+        sessionId,
+        _meta: { 'qwen.daemon.followupSuggestionCount': 0 },
+      }),
       undefined,
       expect.any(Object),
     );
@@ -1370,9 +1590,9 @@ describe('LiveTaskService', () => {
       arguments: { threadId: 'task-1', prompt: 'continue standalone' },
     });
 
-    expect(harness.standaloneSessionService.resume).toHaveBeenCalledWith(
-      'task-1',
-    );
+    expect(
+      harness.standaloneSessionService.resumeForInternalTask,
+    ).toHaveBeenCalledWith('task-1');
     expect(
       harness.standaloneSessionService.dispatchPrompt,
     ).toHaveBeenCalledWith('task-1', expect.any(Function));

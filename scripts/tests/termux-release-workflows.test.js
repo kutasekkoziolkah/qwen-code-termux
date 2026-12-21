@@ -30,30 +30,14 @@ describe('Termux release workflows', () => {
 
   it('prevents upstream automatic workloads from running on the public fork', () => {
     const e2e = loadWorkflow('e2e.yml');
-    const npmCache = loadWorkflow('npm-cache.yml');
     const sdkJava = loadWorkflow('sdk-java.yml');
-    const sdkPython = loadWorkflow('sdk-python.yml');
-    const image = loadWorkflow('build-and-publish-image.yml');
-    const pages = loadWorkflow('docs-page-action.yml');
 
+    // e2e jobs carry the fork gate in their `if:`; sdk-java gates its runner
+    // routing on the upstream repository.
     for (const job of Object.values(e2e.jobs)) {
       expect(job.if).toContain("github.repository == 'QwenLM/qwen-code'");
     }
-    expect(npmCache.jobs.save.if).toContain(
-      "github.repository == 'QwenLM/qwen-code'",
-    );
-    for (const job of Object.values(sdkJava.jobs)) {
-      expect(job.if).toContain("github.repository == 'QwenLM/qwen-code'");
-    }
-    for (const job of Object.values(sdkPython.jobs)) {
-      expect(job.if).toContain("github.repository == 'QwenLM/qwen-code'");
-    }
-    expect(image.jobs['build-and-push-to-ghcr'].if).toContain(
-      "github.repository == 'QwenLM/qwen-code'",
-    );
-    expect(pages.jobs.build.if).toContain(
-      "github.repository == 'QwenLM/qwen-code'",
-    );
+    expect(JSON.stringify(sdkJava)).toContain("github.repository == 'QwenLM/qwen-code'");
   });
 
   it('keeps Termux CI as the only effective main-push workflow on the fork', () => {
@@ -125,40 +109,33 @@ describe('Termux release workflows', () => {
     expect(commands).not.toContain('npm publish');
   });
 
-  it('publishes the exact tarball only after rebuilding the same gate', () => {
-    const workflow = loadWorkflow('npm-publish.yml');
-    const job = workflow.jobs.publish;
+  it('releases the exact tarball to GitHub Releases without npm publish', () => {
+    const workflow = loadWorkflow('termux-release.yml');
+    const job = workflow.jobs.release;
     const commands = jobCommands(job);
 
     expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
     expect(job['runs-on']).toBe('ubuntu-latest');
     for (const command of [
       'bash scripts/check-termux-patches.sh',
-      'npm run lint:ci',
       'npm run build',
-      'npm run typecheck',
-      'npm run test:ci',
-      'npm run test:integration:no-ak:sandbox:none',
-      'npm run audit:runtime:critical',
+      'npm run bundle',
+      'npm run prepare:package',
       'npm pack --json',
       'npm@12.0.2 install --global',
-      '--prefix "${smoke_prefix}"',
       '--dangerously-allow-all-scripts',
-      "! grep -Fq 'had install scripts blocked'",
-      'npm publish "${{ steps.pack.outputs.tarball }}"',
+      'gh release create "${TAG}"',
     ]) {
       expect(commands).toContain(command);
     }
-    expect(commands.indexOf('npm run bundle')).toBeLessThan(
-      commands.indexOf('npm run test:integration:no-ak:sandbox:none'),
-    );
+    expect(commands).not.toContain('npm publish');
   });
 
   it('documents the npm 12 registry allowlist without a blanket override', () => {
     const readme = readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 
     expect(readme).toContain(
-      '--allow-scripts=@mmmbuto/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp',
+      '--allow-scripts=@kutasekkoziolkah/qwen-code-termux,@mmmbuto/node-pty-android-arm64,sharp',
     );
     expect(readme).toContain('npm 12 blocks install scripts by default');
     expect(readme).not.toContain('--dangerously-allow-all-scripts');

@@ -2,7 +2,11 @@
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DaemonTranscriptBlock } from '@qwen-code/sdk/daemon';
+import type {
+  DaemonSessionArtifact,
+  DaemonTranscriptBlock,
+} from '@qwen-code/sdk/daemon';
+import type { ArtifactActionsRenderInfo } from '../customization';
 import { WebShellTranscript } from './WebShellTranscript';
 
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
@@ -53,6 +57,156 @@ afterEach(() => {
 });
 
 describe('WebShellTranscript DOM integration', () => {
+  it('renders host actions in read-only mode and ignores artifacts in document mode', () => {
+    const workspaceArtifact: DaemonSessionArtifact = {
+      id: 'workspace-artifact',
+      title: 'report.html',
+      kind: 'html',
+      storage: 'workspace',
+      status: 'available',
+      workspacePath: 'report.html',
+    } as DaemonSessionArtifact;
+    const linkArtifact: DaemonSessionArtifact = {
+      id: 'link-artifact',
+      title: 'External docs',
+      kind: 'link',
+      storage: 'external_url',
+      status: 'available',
+      url: 'https://example.com/docs',
+    } as DaemonSessionArtifact;
+    const renderActions = vi.fn((info: ArtifactActionsRenderInfo) => (
+      <>
+        <button type="button">Share {info.artifact.title}</button>
+        {info.defaultOpenAction}
+      </>
+    ));
+    const props = {
+      language: 'en' as const,
+      blocks: [
+        block({ id: 'prompt', kind: 'user', text: 'Make a report' }),
+        block({ id: 'answer', kind: 'assistant', text: 'Done' }, 2),
+      ],
+      sourceSessionId: 'saved-session',
+      turnArtifacts: new Map([['prompt', [workspaceArtifact, linkArtifact]]]),
+      artifact: { renderActions },
+    };
+    const { container } = render(<WebShellTranscript {...props} />);
+
+    expect(container.textContent).toContain('Share report.html');
+    expect(container.querySelector('button:disabled')).toBeNull();
+    expect(
+      container.querySelector('a[href="https://example.com/docs"]')
+        ?.textContent,
+    ).toBe('Open');
+    expect(renderActions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        artifact: workspaceArtifact,
+        turnId: 'prompt',
+        sourceSessionId: 'saved-session',
+        canOpen: false,
+        open: undefined,
+        openBlockedReason: undefined,
+        isPreview: true,
+        defaultOpenAction: null,
+        canDownload: false,
+      }),
+    );
+    expect(renderActions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        artifact: linkArtifact,
+        canOpen: true,
+        open: expect.any(Function),
+      }),
+    );
+
+    renderActions.mockClear();
+    const { container: documentContainer } = render(
+      <WebShellTranscript {...props} renderMode="document" />,
+    );
+    expect(documentContainer.textContent).toContain('Make a report');
+    expect(documentContainer.textContent).not.toContain('report.html');
+    expect(renderActions).not.toHaveBeenCalled();
+  });
+
+  function statusBlocks(servers: unknown[], tasks: unknown[]) {
+    return [
+      block({
+        id: 'mcp',
+        kind: 'status',
+        text:
+          'web-shell:mcp-status:v1:' + JSON.stringify({ status: { servers } }),
+      }),
+      block(
+        {
+          id: 'tasks',
+          kind: 'status',
+          text:
+            'web-shell:tasks-status:v1:' +
+            JSON.stringify({ snapshot: { tasks } }),
+        },
+        2,
+      ),
+    ];
+  }
+
+  it.each(['readonly', 'document'] as const)(
+    'shows saved status without daemon providers in %s mode',
+    (renderMode) => {
+      const { container } = render(
+        <WebShellTranscript
+          blocks={statusBlocks(
+            [
+              { name: 'example-server', mcpStatus: 'connected' },
+              { name: 'booting-server', mcpStatus: 'connecting' },
+            ],
+            // Payload order differs from panel order on purpose: the saved
+            // list must render active-first, like the live panel.
+            [
+              {
+                id: 'done',
+                kind: 'agent',
+                label: 'Finished job',
+                status: 'completed',
+              },
+              {
+                id: 'job',
+                kind: 'agent',
+                label: 'Review docs',
+                status: 'running',
+              },
+            ],
+          )}
+          renderMode={renderMode}
+          language="en"
+        />,
+      );
+      expect(
+        Array.from(container.querySelectorAll('li'), (row) => row.textContent),
+      ).toEqual([
+        'example-server — connected',
+        'booting-server — Starting... (first startup may take longer)',
+        'Review docs — Running',
+        'Finished job — Completed',
+      ]);
+    },
+  );
+
+  it.each(['readonly', 'document'] as const)(
+    'shows empty saved status lists without daemon providers in %s mode',
+    (renderMode) => {
+      const { container } = render(
+        <WebShellTranscript
+          blocks={statusBlocks([], [])}
+          renderMode={renderMode}
+          language="en"
+        />,
+      );
+      expect(container.querySelector('ul')).toBeNull();
+      expect(container.textContent).toContain('No MCP servers configured.');
+      expect(container.textContent).toContain('No tasks currently running');
+    },
+  );
+
   it('renders representative transcript blocks without daemon providers', () => {
     const blocks: DaemonTranscriptBlock[] = [
       block({ id: 'u1', kind: 'user', text: 'Inspect the project' }, 1),
@@ -122,7 +276,7 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.textContent).toContain('Verify the design');
     expect(container.textContent).toContain('Historical status');
     expect(container.textContent).toContain('Historical error');
-    expect(container.textContent).toContain('You cancelled this request');
+    expect(container.textContent).toContain('Request stopped');
   });
 
   it('derives task detail from todo_write transcript snapshots', () => {
@@ -342,15 +496,211 @@ describe('WebShellTranscript DOM integration', () => {
       <WebShellTranscript blocks={blocks} collapseCompletedTurns={false} />,
     );
 
-    const summary = container.querySelector('button')!;
+    expect(container.querySelector('[class*="chatBubble"]')).toBeNull();
+    const summary = container.querySelector<HTMLButtonElement>(
+      'button[aria-expanded]',
+    )!;
     expect(summary.textContent).toContain('Asked 1 question');
-    expect(summary.getAttribute('aria-expanded')).toBe('false');
-
     act(() => summary.click());
-
-    expect(container.textContent).toContain('Ask user 1 question');
     expect(container.textContent).toContain('User answer: Staging');
     expect(container.querySelector('button[type="submit"]')).toBeNull();
+  });
+
+  it.each(['readonly', 'document'] as const)(
+    'keeps question and multiline answers visible in %s mode',
+    (renderMode) => {
+      const questions = [
+        { header: 'Choice', question: 'Which target?', options: [], raw: {} },
+        { header: 'Choice', question: 'Which code?', options: [], raw: {} },
+      ];
+      const answer = '```ts\nconst value = 1;\nconsole.log(value);\n```';
+      const text = `User has provided the following answers:\n\n**Choice**: Staging\n**Choice**: ${answer}`;
+      const answers = [
+        { question: 'Which target?', answer: 'Staging' },
+        { question: 'Which code?', answer },
+      ];
+      const { container } = render(
+        <WebShellTranscript
+          renderMode={renderMode}
+          blocks={[
+            block({ id: 'u1', kind: 'user', text: 'Configure the project' }),
+            block(
+              {
+                id: 'read',
+                kind: 'tool',
+                toolCallId: 'read-1',
+                title: 'read_file',
+                toolName: 'read_file',
+                status: 'completed',
+                preview: { kind: 'file_read', path: 'package.json' },
+              },
+              2,
+            ),
+            block(
+              {
+                id: 'ask',
+                kind: 'tool',
+                toolCallId: 'ask-1',
+                title: 'ask_user_question',
+                toolName: 'ask_user_question',
+                status: 'completed',
+                preview: { kind: 'ask_user_question', questions },
+                rawInput: { questions },
+                rawOutput: { type: 'ask_user_question_answers', text, answers },
+                resultPreview: { kind: 'question_answers', text, answers },
+              },
+              3,
+            ),
+            block({ id: 'a1', kind: 'assistant', text: 'Configured.' }, 4),
+          ]}
+        />,
+      );
+      const bubble = container.querySelector(
+        '[data-transcript-tool-call-id="ask-1"]',
+      )!;
+      expect(bubble).not.toBeNull();
+      expect(
+        [...bubble.querySelectorAll('dt')].map((el) => el.textContent),
+      ).toEqual(['Which target?', 'Which code?']);
+      expect(
+        [...bubble.querySelectorAll('dd')].map((el) => el.textContent),
+      ).toEqual(['Staging', answer]);
+      expect(bubble.querySelector('button')).toBeNull();
+      if (renderMode === 'readonly') {
+        expect(
+          container.querySelector('[data-transcript-tool-call-id="read-1"]'),
+        ).toBeNull();
+      }
+    },
+  );
+
+  it.each([undefined, '', '   \n'])(
+    'omits empty question bubbles: %s',
+    (text) => {
+      const { container } = render(
+        <WebShellTranscript
+          blocks={[
+            block({
+              id: 'ask',
+              kind: 'tool',
+              toolCallId: 'ask-1',
+              toolName: 'ask_user_question',
+              title: 'ask_user_question',
+              status: 'completed',
+              preview: { kind: 'generic' },
+              rawOutput: text,
+            }),
+          ]}
+        />,
+      );
+      expect(
+        container.querySelector('[data-transcript-tool-call-id="ask-1"]'),
+      ).toBeNull();
+    },
+  );
+
+  it.each(['readonly', 'document'] as const)(
+    'uses structured partial answers without parsing text in %s mode',
+    (renderMode) => {
+      const text = 'Display wording can change independently.';
+      const answer = 'first\n**B**: embedded';
+      const answers = [{ question: 'Question A?', answer }];
+      const { container } = render(
+        <WebShellTranscript
+          renderMode={renderMode}
+          blocks={[
+            block({
+              id: 'ask',
+              kind: 'tool',
+              toolCallId: 'ask-1',
+              title: 'ask_user_question',
+              toolName: 'ask_user_question',
+              status: 'completed',
+              preview: { kind: 'generic' },
+              rawInput: { questions: [] },
+              rawOutput: { type: 'ask_user_question_answers', text, answers },
+              resultPreview: { kind: 'question_answers', text, answers },
+            }),
+          ]}
+        />,
+      );
+      expect(
+        [...container.querySelectorAll('dt')].map((el) => el.textContent),
+      ).toEqual(['Question A?']);
+      expect(
+        [...container.querySelectorAll('dd')].map((el) => el.textContent),
+      ).toEqual([answer]);
+      expect(container.textContent).not.toContain(text);
+    },
+  );
+
+  it.each([
+    'User declined to answer the questions.',
+    'User has provided the following answers:\n\nNo valid answers were provided.',
+    'User has provided the following answers:\n\n**Target**: answer\n**Example**: literal answer text',
+    'User has provided answers to all questions:\n\n**Target**: answer',
+  ])('keeps unstructured results in the left tool display: %s', (text) => {
+    const { container } = render(
+      <WebShellTranscript
+        blocks={[
+          block({
+            id: 'ask',
+            kind: 'tool',
+            toolCallId: 'ask-1',
+            title: 'ask_user_question',
+            toolName: 'ask_user_question',
+            status: 'completed',
+            preview: { kind: 'generic' },
+            rawInput: {
+              questions: [{ header: 'Target', question: 'Which target?' }],
+            },
+            rawOutput: text,
+          }),
+        ]}
+      />,
+    );
+    expect(container.querySelector('[class*="chatBubble"]')).toBeNull();
+    expect(container.querySelector('dl')).toBeNull();
+    const summary = container.querySelector<HTMLButtonElement>(
+      'button[aria-expanded]',
+    )!;
+    expect(summary.getAttribute('aria-expanded')).toBe('false');
+    act(() => summary.click());
+    expect(container.textContent).toContain(text.split('\n')[0]);
+  });
+
+  it.each([
+    {
+      type: 'ask_user_question_answers',
+      text: 'Invalid answer data',
+      answers: [{ question: 'A?', answer: 1 }],
+    },
+    { type: 'ask_user_question_answers', text: 'No answers', answers: [] },
+  ])('handles empty or invalid structured answers: $text', (result) => {
+    const { container } = render(
+      <WebShellTranscript
+        blocks={[
+          block({
+            id: 'ask',
+            kind: 'tool',
+            toolCallId: 'ask-1',
+            title: 'ask_user_question',
+            toolName: 'ask_user_question',
+            status: 'completed',
+            preview: { kind: 'generic' },
+            rawOutput: result,
+          }),
+        ]}
+      />,
+    );
+    expect(container.querySelector('dl')).toBeNull();
+    if (result.answers.length) {
+      expect(container.querySelector('[class*="chatBubble"]')).toBeNull();
+    } else {
+      expect(
+        container.querySelector('[class*="chatBubble"]')?.textContent,
+      ).toBe(result.text);
+    }
   });
 
   it('keeps MessageList turn expansion as a local viewing interaction', () => {
@@ -443,6 +793,22 @@ describe('WebShellTranscript DOM integration', () => {
     expect(
       document.body.querySelector('[data-web-shell-portal-root]'),
     ).toBeNull();
+  });
+
+  it('applies dir="rtl" and lang="ar" to both root and portal root for Arabic', () => {
+    const { container, unmount } = render(
+      <WebShellTranscript blocks={[]} theme="light" language="ar" />,
+    );
+    const root = container.querySelector<HTMLElement>('[data-web-shell-root]');
+    const portal = document.body.querySelector<HTMLElement>(
+      '[data-web-shell-portal-root]',
+    );
+    expect(root?.lang).toBe('ar');
+    expect(root?.dir).toBe('rtl');
+    expect(portal?.lang).toBe('ar');
+    expect(portal?.dir).toBe('rtl');
+
+    unmount();
   });
 
   it('falls back to the built-in Markdown renderer when customization throws', () => {

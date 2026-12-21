@@ -14,7 +14,7 @@ import {
   SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT,
   TelemetryTarget,
   isValidSensitiveSpanAttributeMaxLength,
-} from './index.js';
+} from './constants.js';
 import type { ResourceAttributeWarnings } from './resource-attributes.js';
 import {
   coerceStringResourceAttributes,
@@ -30,6 +30,60 @@ export function parseBooleanEnvFlag(
 ): boolean | undefined {
   if (value === undefined) return undefined;
   return value === 'true' || value === '1';
+}
+
+/**
+ * Resolve the usage-statistics opt-in with the same precedence as the main
+ * session config: `QWEN_USAGE_STATISTICS_ENABLED` env, then
+ * `settings.privacy.usageStatisticsEnabled`, then default true.
+ *
+ * Standalone entrypoints (extension CLI commands, the serve daemon's
+ * extension controller) do not build a session Config; they must route
+ * through this so the opt-out reaches `QwenLogger.getInstance` (#12770).
+ */
+export function resolveUsageStatisticsEnabled(
+  settingsValue: boolean | undefined,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    parseBooleanEnvFlag(env['QWEN_USAGE_STATISTICS_ENABLED']) ??
+    settingsValue ??
+    true
+  );
+}
+
+/**
+ * Resolve the proxy for extension lifecycle telemetry uploads with the
+ * settings-then-env precedence of the main session chain
+ * (`settings.proxy`, then `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` /
+ * `http_proxy`), minus the leading CLI-flag term: `--proxy` is deprecated
+ * in favor of `settings.proxy` and never reaches the extension command
+ * handlers (`qwen extensions ...` exits before `loadCliConfig`).
+ *
+ * Returns the RAW first match; normalization (and the SOCKS rejection a
+ * session would fail on at startup) happens in
+ * `ExtensionManager.getTelemetryConfig`, which drops an unsupported value
+ * instead of aborting the extension mutation.
+ *
+ * `env` is injectable so a long-lived host (the `qwen serve` daemon) can pass
+ * the resolved environment of the runtime that owns the workspace being
+ * resolved, rather than an ambient `process.env` that per-workspace settings
+ * loads may have polluted. A host that cannot attribute an env to the
+ * workspace in hand must pass `{}` rather than fall back to the ambient one —
+ * the daemon's extensions controller does exactly that for every workspace
+ * other than the one it is bound to.
+ */
+export function resolveExtensionTelemetryProxy(
+  settingsProxy: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  return (
+    settingsProxy ||
+    env['HTTPS_PROXY'] ||
+    env['https_proxy'] ||
+    env['HTTP_PROXY'] ||
+    env['http_proxy']
+  );
 }
 
 /**
@@ -148,20 +202,37 @@ export async function resolveTelemetrySettings(options: {
     env['OTEL_EXPORTER_OTLP_ENDPOINT'] ??
     settings.otlpEndpoint;
 
-  const rawProtocol =
+  const parseOtlpProtocol = (
+    value: string | undefined,
+  ): 'grpc' | 'http' | undefined => {
+    const normalized =
+      typeof value === 'string' ? value.trim().toLowerCase() : undefined;
+    if (normalized === 'grpc') {
+      return 'grpc';
+    }
+    if (
+      normalized === 'http' ||
+      normalized === 'http/json' ||
+      normalized === 'http/protobuf'
+    ) {
+      return 'http';
+    }
+    return undefined;
+  };
+  const explicitRawProtocol =
     (argv.telemetryOtlpProtocol as string | undefined) ??
     env['QWEN_TELEMETRY_OTLP_PROTOCOL'] ??
     settings.otlpProtocol;
-  const otlpProtocol = (['grpc', 'http'] as const).find(
-    (p) => p === rawProtocol,
-  );
-  if (rawProtocol !== undefined && otlpProtocol === undefined) {
+  const explicitProtocol = parseOtlpProtocol(explicitRawProtocol);
+  if (explicitRawProtocol !== undefined && explicitProtocol === undefined) {
     throw new FatalConfigError(
       `Invalid telemetry OTLP protocol: ${String(
-        rawProtocol,
+        explicitRawProtocol,
       )}. Valid values are: grpc, http`,
     );
   }
+  const otlpProtocol: 'grpc' | 'http' | undefined =
+    explicitProtocol ?? parseOtlpProtocol(env['OTEL_EXPORTER_OTLP_PROTOCOL']);
 
   const logPrompts =
     argv.telemetryLogPrompts ??

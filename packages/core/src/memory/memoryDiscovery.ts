@@ -9,7 +9,7 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
 import {
-  getAllGeminiMdFilenames,
+  getAllMemoryFilenames,
   LOCAL_CONTEXT_FILENAME,
 } from '../utils/memory-constants.js';
 import type { FileDiscoveryService } from '../services/fileDiscoveryService.js';
@@ -19,15 +19,27 @@ import { stripAnsiAndControl } from '../utils/textUtils.js';
 import { Storage } from '../config/storage.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { findProjectRoot } from '../utils/projectRoot.js';
-import { loadRules, type RuleFile } from '../config/rulesDiscovery.js';
+import {
+  loadRules,
+  type ExtensionRuleSource,
+  type RuleFile,
+} from '../config/rulesDiscovery.js';
 import type {
   InstructionLoadReason,
   InstructionMemoryType,
 } from '../hooks/types.js';
+import {
+  buildHierarchicalMemoryCacheKey,
+  collectDirectoryTreePathsForWatch,
+  HIERARCHICAL_MAX_WATCHED_PATHS,
+  lookupHierarchicalMemorySnapshot,
+  resolveMemoryCacheScope,
+  storeHierarchicalMemorySnapshot,
+} from './memory-bootstrap-cache.js';
 
 const logger = createDebugLogger('MEMORY_DISCOVERY');
 
-interface GeminiFileContent {
+interface MemoryFileContent {
   filePath: string;
   content: string | null;
 }
@@ -40,19 +52,20 @@ export interface InstructionsLoadedNotification {
   parentFilePath?: string;
 }
 
-async function getGeminiMdFilePathsInternal(
+async function getMemoryFilePathsInternal(
   currentWorkingDirectory: string,
-  includeDirectoriesToReadGemini: readonly string[],
+  includeDirectoriesToReadMemory: readonly string[],
   userHomePath: string,
   fileService: FileDiscoveryService,
   extensionContextFilePaths: string[] = [],
   folderTrust: boolean,
   implicitDiscoveryEnabled: boolean = true,
+  watchedDirs?: Set<string>,
 ): Promise<string[]> {
   const dirs = new Set<string>(
     implicitDiscoveryEnabled
-      ? [...includeDirectoriesToReadGemini, currentWorkingDirectory]
-      : [...includeDirectoriesToReadGemini],
+      ? [...includeDirectoriesToReadMemory, currentWorkingDirectory]
+      : [...includeDirectoriesToReadMemory],
   );
 
   // Process directories in parallel with concurrency limit to prevent EMFILE errors
@@ -63,13 +76,14 @@ async function getGeminiMdFilePathsInternal(
   for (let i = 0; i < dirsArray.length; i += CONCURRENT_LIMIT) {
     const batch = dirsArray.slice(i, i + CONCURRENT_LIMIT);
     const batchPromises = batch.map((dir) =>
-      getGeminiMdFilePathsInternalForEachDir(
+      getMemoryFilePathsInternalForEachDir(
         dir,
         userHomePath,
         fileService,
         extensionContextFilePaths,
         folderTrust,
         implicitDiscoveryEnabled,
+        watchedDirs,
       ),
     );
 
@@ -91,44 +105,49 @@ async function getGeminiMdFilePathsInternal(
   return Array.from(new Set<string>(paths));
 }
 
-async function getGeminiMdFilePathsInternalForEachDir(
+async function getMemoryFilePathsInternalForEachDir(
   dir: string,
   userHomePath: string,
   fileService: FileDiscoveryService,
   extensionContextFilePaths: string[] = [],
   folderTrust: boolean,
   implicitDiscoveryEnabled: boolean = true,
+  watchedDirs?: Set<string>,
 ): Promise<string[]> {
   const allPaths = new Set<string>();
-  const geminiMdFilenames = getAllGeminiMdFilenames();
+  const memoryFilenames = getAllMemoryFilenames();
 
-  for (const geminiMdFilename of geminiMdFilenames) {
+  for (const memoryFilename of memoryFilenames) {
     const resolvedHome = path.resolve(userHomePath);
     const globalQwenDir = Storage.getGlobalQwenDir();
-    const globalMemoryPath = path.join(globalQwenDir, geminiMdFilename);
+    const globalMemoryPath = path.join(globalQwenDir, memoryFilename);
 
     // Handle the case where we're in the home directory (dir is empty string or home path)
     const resolvedDir = dir ? path.resolve(dir) : resolvedHome;
     const isHomeDirectory = resolvedDir === resolvedHome;
 
     if (!implicitDiscoveryEnabled) {
-      const explicitContextPath = path.join(resolvedDir, geminiMdFilename);
+      watchedDirs?.add(resolvedDir);
+      const explicitContextPath = path.join(resolvedDir, memoryFilename);
+      watchedDirs?.add(explicitContextPath);
       try {
         await fs.access(explicitContextPath, fsSync.constants.R_OK);
         allPaths.add(explicitContextPath);
         logger.debug(
-          `Found readable explicit ${geminiMdFilename}: ${explicitContextPath}`,
+          `Found readable explicit ${memoryFilename}: ${explicitContextPath}`,
         );
       } catch {
         // Not found, which is okay for explicit-only discovery.
       }
     } else {
       // This part that finds the global file always runs.
+      watchedDirs?.add(globalQwenDir);
+      watchedDirs?.add(globalMemoryPath);
       try {
         await fs.access(globalMemoryPath, fsSync.constants.R_OK);
         allPaths.add(globalMemoryPath);
         logger.debug(
-          `Found readable global ${geminiMdFilename}: ${globalMemoryPath}`,
+          `Found readable global ${memoryFilename}: ${globalMemoryPath}`,
         );
       } catch {
         // It's okay if it's not found.
@@ -141,13 +160,15 @@ async function getGeminiMdFilePathsInternalForEachDir(
 
     if (isHomeDirectory) {
       // For home directory, only check for QWEN.md directly in the home directory
-      const homeContextPath = path.join(resolvedHome, geminiMdFilename);
+      watchedDirs?.add(resolvedHome);
+      const homeContextPath = path.join(resolvedHome, memoryFilename);
+      watchedDirs?.add(homeContextPath);
       try {
         await fs.access(homeContextPath, fsSync.constants.R_OK);
         if (homeContextPath !== globalMemoryPath) {
           allPaths.add(homeContextPath);
           logger.debug(
-            `Found readable home ${geminiMdFilename}: ${homeContextPath}`,
+            `Found readable home ${memoryFilename}: ${homeContextPath}`,
           );
         }
       } catch {
@@ -158,7 +179,7 @@ async function getGeminiMdFilePathsInternalForEachDir(
       // if a valid currentWorkingDirectory is provided and it's not the home directory.
       const resolvedCwd = path.resolve(dir);
       logger.debug(
-        `Searching for ${geminiMdFilename} starting from CWD: ${resolvedCwd}`,
+        `Searching for ${memoryFilename} starting from CWD: ${resolvedCwd}`,
       );
 
       const projectRoot = await findProjectRoot(resolvedCwd);
@@ -166,9 +187,7 @@ async function getGeminiMdFilePathsInternalForEachDir(
 
       const upwardPaths: string[] = [];
       let currentDir = resolvedCwd;
-      const ultimateStopDir = projectRoot
-        ? path.dirname(projectRoot)
-        : path.dirname(resolvedHome);
+      const ultimateStopDir = projectRoot ?? path.dirname(resolvedHome);
 
       while (currentDir && currentDir !== path.dirname(currentDir)) {
         if (
@@ -178,7 +197,11 @@ async function getGeminiMdFilePathsInternalForEachDir(
           break;
         }
 
-        const potentialPath = path.join(currentDir, geminiMdFilename);
+        watchedDirs?.add(currentDir);
+        const potentialPath = path.join(currentDir, memoryFilename);
+        // Record the probed candidate even when it is absent or unreadable:
+        // creating or chmod-ing it later must invalidate a cached snapshot.
+        watchedDirs?.add(potentialPath);
         try {
           await fs.access(potentialPath, fsSync.constants.R_OK);
           if (potentialPath !== globalMemoryPath) {
@@ -206,7 +229,7 @@ async function getGeminiMdFilePathsInternalForEachDir(
   const finalPaths = Array.from(allPaths);
 
   logger.debug(
-    `Final ordered ${getAllGeminiMdFilenames()} paths to read: ${JSON.stringify(
+    `Final ordered ${getAllMemoryFilenames()} paths to read: ${JSON.stringify(
       finalPaths,
     )}`,
   );
@@ -225,9 +248,10 @@ async function getGeminiMdFilePathsInternalForEachDir(
  */
 async function dedupeByCanonicalIdentity(
   filePaths: string[],
-): Promise<string[]> {
+): Promise<{ filePaths: string[]; topLevelFiles: Set<string> }> {
   const seenIdentities = new Set<string>();
   const dedupedPaths: string[] = [];
+  const topLevelFiles = new Set<string>();
   for (const filePath of filePaths) {
     let identity = path.resolve(filePath);
     try {
@@ -239,23 +263,27 @@ async function dedupeByCanonicalIdentity(
     if (!seenIdentities.has(identity)) {
       seenIdentities.add(identity);
       dedupedPaths.push(filePath);
+      topLevelFiles.add(path.resolve(filePath));
+      topLevelFiles.add(identity);
     }
   }
-  return dedupedPaths;
+  return { filePaths: dedupedPaths, topLevelFiles };
 }
 
-async function readGeminiMdFiles(
+async function readMemoryFiles(
   filePaths: string[],
+  topLevelFiles: ReadonlySet<string>,
   importFormat: 'flat' | 'tree' = 'tree',
   getMemoryType: (filePath: string) => InstructionMemoryType,
   onInstructionsLoaded?: (
     notification: InstructionsLoadedNotification,
   ) => void | Promise<void>,
   loadReason: Exclude<InstructionLoadReason, 'include'> = 'session_start',
-): Promise<GeminiFileContent[]> {
+  onImportAttempt?: (filePath: string) => void,
+): Promise<MemoryFileContent[]> {
   // Process files in parallel with concurrency limit to prevent EMFILE errors
   const CONCURRENT_LIMIT = 20; // Higher limit for file reads as they're typically faster
-  const results: GeminiFileContent[] = [];
+  const results: MemoryFileContent[] = [];
   const notifyInstructionsLoaded = async (
     notification: InstructionsLoadedNotification,
   ) => {
@@ -272,7 +300,7 @@ async function readGeminiMdFiles(
   for (let i = 0; i < filePaths.length; i += CONCURRENT_LIMIT) {
     const batch = filePaths.slice(i, i + CONCURRENT_LIMIT);
     const batchPromises = batch.map(
-      async (filePath): Promise<GeminiFileContent> => {
+      async (filePath): Promise<MemoryFileContent> => {
         try {
           const content = await fs.readFile(filePath, 'utf-8');
 
@@ -282,6 +310,7 @@ async function readGeminiMdFiles(
             path.dirname(filePath),
             {
               processedFiles: new Set([path.resolve(filePath)]),
+              topLevelFiles,
               maxDepth: 5,
               currentDepth: 0,
               currentFile: path.resolve(filePath),
@@ -300,6 +329,7 @@ async function readGeminiMdFiles(
                   parentFilePath,
                 });
               },
+              ...(onImportAttempt ? { onImportAttempt } : {}),
             },
           );
           await notifyInstructionsLoaded({
@@ -319,7 +349,7 @@ async function readGeminiMdFiles(
             const message =
               error instanceof Error ? error.message : String(error);
             logger.warn(
-              `Warning: Could not read ${getAllGeminiMdFilenames()} file at ${filePath}. Error: ${message}`,
+              `Warning: Could not read ${getAllMemoryFilenames()} file at ${filePath}. Error: ${message}`,
             );
           }
           logger.debug(`Failed to read: ${filePath}`);
@@ -378,12 +408,12 @@ export function formatContextFileDisplayPath(
 // The attachment rule for the system prompt: only non-blank string content
 // reaches it. Shared by concatenateInstructions and contextFilePaths so the
 // "displayed = attached" property holds by construction.
-function hasAttachedContent(item: GeminiFileContent): boolean {
+function hasAttachedContent(item: MemoryFileContent): boolean {
   return typeof item.content === 'string' && item.content.trim().length > 0;
 }
 
 function concatenateInstructions(
-  instructionContents: GeminiFileContent[],
+  instructionContents: MemoryFileContent[],
   // CWD is needed to resolve relative paths for display markers
   currentWorkingDirectoryForDisplay: string,
 ): string {
@@ -423,6 +453,16 @@ export interface LoadServerHierarchicalMemoryResponse {
   ruleCount: number;
   /** Conditional rules (with `paths:`) for turn-level lazy injection. */
   conditionalRules: RuleFile[];
+  /**
+   * Extension rules dropped for having no `paths:`, by display path.
+   *
+   * Present only when at least one was dropped. An empty list and an absent
+   * field mean the same thing to every consumer (Config reads it with `?? []`),
+   * and omitting it keeps this response's shape — asserted whole with `toEqual`
+   * in a dozen `memoryDiscovery` tests that have no opinion about extension
+   * rules — unchanged for every session that has none.
+   */
+  ignoredExtensionRules?: string[];
   /** Effective project root used for glob matching. */
   projectRoot: string;
 }
@@ -430,6 +470,12 @@ export interface LoadServerHierarchicalMemoryResponse {
 export interface LoadServerHierarchicalMemoryOptions {
   explicitOnly?: boolean;
   loadReason?: Exclude<InstructionLoadReason, 'include'>;
+  /**
+   * Active extensions' `rules/` directories. Arrives in the options object
+   * rather than as a ninth positional parameter. Only conditional rules are
+   * taken from them; see `loadRules`.
+   */
+  extensionRuleSources?: readonly ExtensionRuleSource[];
   onInstructionsLoaded?: (
     notification: InstructionsLoadedNotification,
   ) => void | Promise<void>;
@@ -492,7 +538,7 @@ function createMemoryTypeClassifier(
  */
 export async function loadServerHierarchicalMemory(
   currentWorkingDirectory: string,
-  includeDirectoriesToReadGemini: readonly string[],
+  includeDirectoriesToReadMemory: readonly string[],
   fileService: FileDiscoveryService,
   extensionContextFilePaths: string[] = [],
   folderTrust: boolean,
@@ -508,20 +554,86 @@ export async function loadServerHierarchicalMemory(
   // For the server, homedir() refers to the server process's home.
   // This is consistent with how MemoryTool already finds the global path.
   const userHomePath = homedir();
-  const filePaths = await getGeminiMdFilePathsInternal(
+  const globalQwenDir = Storage.getGlobalQwenDir();
+  const callerLoadReason = options.loadReason ?? 'session_start';
+  const scope = await resolveMemoryCacheScope(currentWorkingDirectory);
+  const cacheKey = buildHierarchicalMemoryCacheKey({
     currentWorkingDirectory,
-    includeDirectoriesToReadGemini,
+    includeDirectories: includeDirectoriesToReadMemory,
+    userHomePath,
+    globalQwenDir,
+    extensionContextFilePaths,
+    folderTrust,
+    explicitOnly: Boolean(options.explicitOnly),
+    importFormat,
+    contextRuleExcludes,
+    extensionRuleSources: options.extensionRuleSources ?? [],
+    memoryFilenames: getAllMemoryFilenames(),
+    repositoryIdentity: scope.repositoryIdentity,
+    relativeWorkingDirectory: scope.relativeWorkingDirectory,
+  });
+  const cachedSnapshot = await lookupHierarchicalMemorySnapshot(
+    cacheKey,
+    Date.now(),
+    { projectRoot: scope.projectRoot, currentWorkingDirectory },
+  );
+  const loadStartedAtMs = Date.now();
+  if (cachedSnapshot) {
+    if (options.onInstructionsLoaded) {
+      for (const notification of cachedSnapshot.notifications) {
+        try {
+          await options.onInstructionsLoaded({
+            ...notification,
+            loadReason:
+              notification.loadReason === 'include'
+                ? 'include'
+                : callerLoadReason,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          logger.warn(
+            `InstructionsLoaded notification failed for ${notification.filePath}: ${message}`,
+          );
+        }
+      }
+    }
+    const { payload } = cachedSnapshot;
+    return {
+      memoryContent: payload.memoryContent,
+      fileCount: payload.fileCount,
+      contextFilePaths: [...payload.contextFilePaths],
+      ruleCount: payload.ruleCount,
+      conditionalRules: payload.conditionalRules.map((rule) => ({
+        ...rule,
+        ...(rule.paths ? { paths: [...rule.paths] } : {}),
+      })),
+      ...(payload.ignoredExtensionRules
+        ? { ignoredExtensionRules: [...payload.ignoredExtensionRules] }
+        : {}),
+      projectRoot: payload.projectRoot,
+    };
+  }
+
+  const watchedPaths = new Set<string>();
+  const filePaths = await getMemoryFilePathsInternal(
+    currentWorkingDirectory,
+    includeDirectoriesToReadMemory,
     userHomePath,
     fileService,
     extensionContextFilePaths,
     folderTrust,
     implicitDiscoveryEnabled,
+    watchedPaths,
   );
+  for (const extPath of extensionContextFilePaths) {
+    watchedPaths.add(path.resolve(extPath));
+  }
 
   // Resolve project root once — needed both for the QWEN.local.md slot
   // (below) and for rules discovery (further down).
   const resolvedCwd = path.resolve(currentWorkingDirectory);
-  const foundRoot = await findProjectRoot(resolvedCwd);
+  const foundRoot = scope.projectRoot;
   const effectiveRoot = foundRoot ?? resolvedCwd;
 
   // Append the per-developer local context file slot:
@@ -537,11 +649,10 @@ export async function loadServerHierarchicalMemory(
   //   * `cwd === homedir` resolves the slot path to `~/.qwen/QWEN.local.md`,
   //     colliding with the global Qwen directory.
   if (implicitDiscoveryEnabled && folderTrust && foundRoot) {
-    const localContextPath = path.join(
-      foundRoot,
-      QWEN_DIR,
-      LOCAL_CONTEXT_FILENAME,
-    );
+    const localContextDir = path.join(foundRoot, QWEN_DIR);
+    const localContextPath = path.join(localContextDir, LOCAL_CONTEXT_FILENAME);
+    watchedPaths.add(localContextDir);
+    watchedPaths.add(localContextPath);
     try {
       await fs.access(localContextPath, fsSync.constants.R_OK);
       if (!filePaths.includes(localContextPath)) {
@@ -559,25 +670,51 @@ export async function loadServerHierarchicalMemory(
   // (a workspace symlink aliasing an ancestor QWEN.md, an extension path
   // that duplicates a scanned path). Dedupe by canonical identity so the
   // file's content reaches the system prompt exactly once (#9597).
-  const dedupedFilePaths = await dedupeByCanonicalIdentity(filePaths);
+  const { filePaths: dedupedFilePaths, topLevelFiles } =
+    await dedupeByCanonicalIdentity(filePaths);
 
   let combinedInstructions = '';
   let fileCount = 0;
   let contextFilePaths: string[] = [];
+  let hasUnreadableFile = false;
+  const recordedNotifications: InstructionsLoadedNotification[] = [];
 
   if (dedupedFilePaths.length > 0) {
-    const loadReason = options.loadReason ?? 'session_start';
-    const contentsWithPaths = await readGeminiMdFiles(
+    const loadReason = callerLoadReason;
+    for (const filePath of dedupedFilePaths) {
+      const resolved = path.resolve(filePath);
+      watchedPaths.add(resolved);
+      watchedPaths.add(path.dirname(resolved));
+    }
+    const contentsWithPaths = await readMemoryFiles(
       dedupedFilePaths,
+      topLevelFiles,
       importFormat,
       createMemoryTypeClassifier(
         userHomePath,
         foundRoot,
         extensionContextFilePaths,
       ),
-      options.onInstructionsLoaded,
+      async (notification) => {
+        recordedNotifications.push(notification);
+        // Watch the containing directory too: deleting or renaming a file
+        // bumps that directory, which is the only signal when the file itself
+        // is gone (an @import may live in an otherwise unwatched subtree).
+        const resolved = path.resolve(notification.filePath);
+        watchedPaths.add(resolved);
+        watchedPaths.add(path.dirname(resolved));
+        await options.onInstructionsLoaded?.(notification);
+      },
       loadReason,
+      (attemptedPath) => {
+        // A missing import is part of this snapshot's result: watch the path
+        // (and its parent) so creating it later invalidates the snapshot.
+        const resolved = path.resolve(attemptedPath);
+        watchedPaths.add(resolved);
+        watchedPaths.add(path.dirname(resolved));
+      },
     );
+    hasUnreadableFile = contentsWithPaths.some((item) => item.content === null);
     // Pass CWD for relative path display in concatenated content
     combinedInstructions = concatenateInstructions(
       contentsWithPaths,
@@ -591,7 +728,7 @@ export async function loadServerHierarchicalMemory(
     // (/memory count vs announcement list) may differ; aligning them at
     // the display site is deferred as a follow-up.
     const memoryFilenames = new Set([
-      ...getAllGeminiMdFilenames(),
+      ...getAllMemoryFilenames(),
       LOCAL_CONTEXT_FILENAME,
     ]);
     const memoryItems = contentsWithPaths.filter((item) =>
@@ -619,9 +756,20 @@ export async function loadServerHierarchicalMemory(
     content: rulesContent,
     ruleCount,
     conditionalRules,
+    ignoredExtensionRules,
   } = options.explicitOnly
-    ? { content: '', ruleCount: 0, conditionalRules: [] }
-    : await loadRules(effectiveRoot, folderTrust, contextRuleExcludes);
+    ? {
+        content: '',
+        ruleCount: 0,
+        conditionalRules: [],
+        ignoredExtensionRules: [],
+      }
+    : await loadRules(
+        effectiveRoot,
+        folderTrust,
+        contextRuleExcludes,
+        options.extensionRuleSources ?? [],
+      );
 
   // Baseline rules go into the system prompt
   let memoryContent = combinedInstructions;
@@ -635,12 +783,54 @@ export async function loadServerHierarchicalMemory(
     logger.debug('No QWEN.md files or rules found.');
   }
 
-  return {
+  const response: LoadServerHierarchicalMemoryResponse = {
     memoryContent,
     fileCount,
     contextFilePaths,
     ruleCount,
     conditionalRules,
+    // See the field's doc comment: reported only when something was dropped.
+    ...(ignoredExtensionRules.length > 0 ? { ignoredExtensionRules } : {}),
     projectRoot: effectiveRoot,
   };
+
+  if (!hasUnreadableFile) {
+    let withinWatchLimit = watchedPaths.size <= HIERARCHICAL_MAX_WATCHED_PATHS;
+    if (withinWatchLimit && !options.explicitOnly) {
+      const rulesRoots: string[] = [path.join(globalQwenDir, 'rules')];
+      if (folderTrust) {
+        const projectQwenDir = path.join(effectiveRoot, QWEN_DIR);
+        watchedPaths.add(projectQwenDir);
+        rulesRoots.push(path.join(projectQwenDir, 'rules'));
+      }
+      for (const extRule of options.extensionRuleSources ?? []) {
+        rulesRoots.push(path.resolve(extRule.dir));
+      }
+      for (const rulesRoot of rulesRoots) {
+        if (
+          !(await collectDirectoryTreePathsForWatch(
+            rulesRoot,
+            watchedPaths,
+            HIERARCHICAL_MAX_WATCHED_PATHS,
+          ))
+        ) {
+          withinWatchLimit = false;
+          break;
+        }
+      }
+    }
+    if (withinWatchLimit) {
+      await storeHierarchicalMemorySnapshot(
+        cacheKey,
+        watchedPaths,
+        recordedNotifications,
+        response,
+        loadStartedAtMs,
+        Date.now(),
+        currentWorkingDirectory,
+      );
+    }
+  }
+
+  return response;
 }

@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import WebSocket from 'ws';
 import type { HttpAcpBridge } from '@qwen-code/acp-bridge/bridgeTypes';
-import { Storage } from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 import { type AcpHttpHandle, mountAcpHttp } from './index.js';
 import { DeviceFlowRegistry } from '../auth/device-flow.js';
 import { CdpTunnelRegistry } from '../cdp-tunnel/cdp-tunnel-registry.js';
@@ -26,19 +26,28 @@ import { ClientMcpSenderRegistry } from './client-mcp-sender-registry.js';
 import { WorkspaceRememberTaskLane } from '../workspace-remember.js';
 import type { WorkspaceFileSystemFactory } from '../fs/index.js';
 import type { DaemonWorkspaceService } from '../workspace-service/types.js';
-import { writeStderrLine } from '../../utils/stdioHelpers.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
 import { createSessionOrganizationService } from '../session-organization-helpers.js';
 import { SessionNotFoundError } from '../acp-session-bridge.js';
 import { SessionArchiveCoordinator } from '../server/session-archive.js';
 import { createRequestedSessionIdAdmission } from '../session-id-admission.js';
+import { resolveSseAdmissionCaps } from '../daemon-status.js';
+import { countSseStream, getSseOccupancy } from '../sse-occupancy.js';
 
 const setupGithubMock = vi.hoisted(() => vi.fn());
 
-vi.mock('../../utils/stdioHelpers.js', () => ({ writeStderrLine: vi.fn() }));
-vi.mock('../../services/setup-github.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../services/setup-github.js')>()),
-  setupGithub: setupGithubMock,
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
+  writeStderrLine: vi.fn(),
 }));
+vi.mock(
+  '@qwen-code/serve/support/services/setup-github.js',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('@qwen-code/serve/support/services/setup-github.js')
+    >()),
+    setupGithub: setupGithubMock,
+  }),
+);
 
 const PARENT_ENV: WorkspaceRuntimeEnvMetadata = {
   mode: 'parent-process',
@@ -74,10 +83,17 @@ function makeBridge(): HttpAcpBridge {
       exitCode: 0,
       output: 'ok',
       aborted: false,
+      timedOut: false,
     })),
     isWorkspaceMemoryRememberAvailable: vi.fn(async () => true),
     runWorkspaceMemoryRemember: vi.fn(async () => ({
       filesTouched: [],
+      touchedScopes: [],
+    })),
+    runWorkspaceMemoryForget: vi.fn(async () => ({
+      summary: 'forgot',
+      removedEntries: [],
+      touchedTopics: [],
       touchedScopes: [],
     })),
     publishWorkspaceEvent: vi.fn(),
@@ -90,13 +106,15 @@ function makeRuntime(input: {
   primary: boolean;
   trusted: boolean;
   bridge: HttpAcpBridge;
+  sessionRuntimeBaseDir?: string;
   env?: WorkspaceRuntimeEnvMetadata;
   provenance?: WorkspaceRuntime['provenance'];
 }): WorkspaceRuntime {
   return {
     workspaceId: input.id,
     workspaceCwd: input.cwd,
-    sessionRuntimeBaseDir: Storage.getRuntimeBaseDir(),
+    sessionRuntimeBaseDir:
+      input.sessionRuntimeBaseDir ?? Storage.getRuntimeBaseDir(),
     primary: input.primary,
     trusted: input.trusted,
     env: input.env ?? PARENT_ENV,
@@ -293,6 +311,17 @@ describe('workspace-qualified ACP (/workspaces/:workspace/acp)', () => {
         HTTPS_PROXY: 'http://primary-proxy.example:8080',
       },
       workspaceRegistry,
+      extraWsRoutes: [
+        {
+          path: '/test-extra',
+          bypassPrimaryDrain: true,
+          onConnection: (ws) => {
+            ws.send('extra-ready');
+            ws.close(1000, 'done');
+          },
+        },
+        { path: '/test-primary-extra', onConnection: () => {} },
+      ],
       deviceFlowRegistry,
       cdpTunnelOverWs: true,
       cdpTunnelRegistry: cdpRegistry,
@@ -780,6 +809,75 @@ describe('workspace-qualified ACP (/workspaces/:workspace/acp)', () => {
       requireZeroAttaches: true,
     });
   });
+
+  it.each(['load', 'resume'] as const)(
+    'restores session/%s in the selected runtime storage',
+    async (action) => {
+      const sessionId =
+        action === 'load'
+          ? '550e8400-e29b-41d4-a716-446655440191'
+          : '550e8400-e29b-41d4-a716-446655440192';
+      const replacementRuntimeBaseDir = path.join(
+        runtimeDir,
+        'replacement-runtime',
+      );
+      await Storage.runWithResolvedRuntimeBaseDir(
+        replacementRuntimeBaseDir,
+        () => writeStoredSession(sessionId, '/ws'),
+      );
+
+      const replacementBridge = makeBridge();
+      const restoreSession = vi.fn(
+        async (request: { workspaceCwd: string; clientId?: string }) => {
+          expect(Storage.getRuntimeBaseDir()).toBe(replacementRuntimeBaseDir);
+          return {
+            sessionId,
+            workspaceCwd: request.workspaceCwd,
+            attached: false,
+            clientId: request.clientId ?? 'replacement-client',
+            state: {},
+            hasActivePrompt: false,
+          };
+        },
+      );
+      Object.assign(replacementBridge, {
+        loadSession: action === 'load' ? restoreSession : vi.fn(),
+        resumeSession: action === 'resume' ? restoreSession : vi.fn(),
+        getSessionContextStatus: vi.fn(async () => ({ state: {} })),
+      });
+
+      const entry = workspaceRegistry.primaryEntry;
+      expect(workspaceRegistry.beginReplacement(entry, 'policy-2')).toBe(true);
+      workspaceRegistry.activateReplacement(
+        entry,
+        makeRuntime({
+          id: 'primary-id',
+          cwd: '/ws',
+          primary: true,
+          trusted: true,
+          bridge: replacementBridge,
+          sessionRuntimeBaseDir: replacementRuntimeBaseDir,
+        }),
+        'policy-2',
+      );
+
+      const response = await sendWsRequest('/acp', {
+        jsonrpc: '2.0',
+        id: 2,
+        method: `session/${action}`,
+        params: { sessionId, workspaceCwd: '/ws' },
+      });
+
+      expect(response['error']).toBeUndefined();
+      expect(response['result']).toMatchObject({
+        sessionId,
+        workspaceCwd: '/ws',
+        attached: false,
+        clientId: expect.any(String),
+      });
+      expect(restoreSession).toHaveBeenCalledOnce();
+    },
+  );
 
   it('rolls back session/new when its generation changes while building the response', async () => {
     const sessionId = '550e8400-e29b-41d4-a716-446655440183';
@@ -1745,6 +1843,41 @@ describe('workspace-qualified ACP (/workspaces/:workspace/acp)', () => {
     expect(response).toEqual({ status: 503, retryAfter: '5' });
   });
 
+  it('does not apply primary ACP drain to an extra WebSocket route', async () => {
+    handle!.beginWorkspaceDrain('primary-id');
+
+    const message = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/test-extra`, {
+        handshakeTimeout: 2000,
+      });
+      ws.on('message', (data: WebSocket.RawData) => resolve(data.toString()));
+      ws.on('error', reject);
+    });
+
+    expect(message).toBe('extra-ready');
+  });
+
+  it('keeps primary-scoped extra routes behind the primary drain gate', async () => {
+    handle!.beginWorkspaceDrain('primary-id');
+
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/test-primary-extra`, {
+        handshakeTimeout: 2000,
+      });
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode);
+        ws.terminate();
+      });
+      ws.on('open', () => {
+        ws.close();
+        reject(new Error('primary-scoped extra route should not open'));
+      });
+      ws.on('error', reject);
+    });
+
+    expect(status).toBe(503);
+  });
+
   it('rejects unowned and spoofed correlation frames during drain', async () => {
     const replies = await new Promise<Array<Record<string, unknown>>>(
       (resolve, reject) => {
@@ -1886,16 +2019,71 @@ describe('workspace-qualified ACP (/workspaces/:workspace/acp)', () => {
       jsonrpc: '2.0',
       id: 2,
       method: '_qwen/workspace/memory/remember',
-      params: { content: 'secondary-only memory' },
+      params: { content: 'shared memory', scope: 'user' },
     });
 
     await vi.waitFor(() => {
       expect(secondaryBridge.runWorkspaceMemoryRemember).toHaveBeenCalledWith({
-        content: 'secondary-only memory',
+        content: 'shared memory',
         contextMode: 'workspace',
+        scope: 'user',
       });
     });
     expect(primaryBridge.runWorkspaceMemoryRemember).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unsupported workspace remember scope before the bridge', async () => {
+    const reply = await sendWsRequest('/workspaces/secondary-id/acp', {
+      jsonrpc: '2.0',
+      id: 3,
+      method: '_qwen/workspace/memory/remember',
+      params: { content: 'wrong scope', scope: 'global' },
+    });
+
+    expect(reply).toMatchObject({
+      error: {
+        code: -32602,
+        message: '`scope` must be "project", "user", or omitted',
+      },
+    });
+    expect(secondaryBridge.runWorkspaceMemoryRemember).not.toHaveBeenCalled();
+  });
+
+  it('runs secondary workspace forget tasks on the secondary bridge with scope', async () => {
+    vi.mocked(
+      secondaryBridge.isWorkspaceMemoryRememberAvailable,
+    ).mockResolvedValue(false);
+    await sendWsRequest('/workspaces/secondary-id/acp', {
+      jsonrpc: '2.0',
+      id: 2,
+      method: '_qwen/workspace/memory/forget',
+      params: { query: 'old preference', scope: 'user' },
+    });
+
+    await vi.waitFor(() => {
+      expect(secondaryBridge.runWorkspaceMemoryForget).toHaveBeenCalledWith({
+        query: 'old preference',
+        scope: 'user',
+      });
+    });
+    expect(primaryBridge.runWorkspaceMemoryForget).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unsupported workspace forget scope before the bridge', async () => {
+    const reply = await sendWsRequest('/workspaces/secondary-id/acp', {
+      jsonrpc: '2.0',
+      id: 3,
+      method: '_qwen/workspace/memory/forget',
+      params: { query: 'wrong scope', scope: 'global' },
+    });
+
+    expect(reply).toMatchObject({
+      error: {
+        code: -32602,
+        message: '`scope` must be "project", "user", or omitted',
+      },
+    });
+    expect(secondaryBridge.runWorkspaceMemoryForget).not.toHaveBeenCalled();
   });
 
   it('rejects a WS upgrade to an unknown workspace selector', async () => {
@@ -1970,5 +2158,306 @@ describe('workspace-qualified ACP (/workspaces/:workspace/acp)', () => {
       ws.on('error', reject);
     });
     expect(cdpRegistry.hasActive()).toBe(false);
+  });
+});
+
+describe('extra WS routes under SSE admission saturation (issue #17554)', () => {
+  let server: Server;
+  let handle: AcpHttpHandle | undefined;
+  let port: number;
+
+  beforeEach(async () => {
+    const bridge = makeBridge();
+    const app = express();
+    app.use(express.json());
+    const archiveCoordinator = new SessionArchiveCoordinator();
+    handle = mountAcpHttp(app, bridge, {
+      boundWorkspace: '/ws',
+      workspace: {} as unknown as DaemonWorkspaceService,
+      enabled: true,
+      archiveCoordinator,
+      requestedSessionIdAdmission: createRequestedSessionIdAdmission({
+        archiveCoordinator,
+        getBridges: () => [bridge],
+        getPersistenceTargets: () => [],
+        getBridgeWorkspaceId: () => 'ws',
+      }),
+      workspaceRememberLane: new WorkspaceRememberTaskLane(bridge),
+      sseAdmissionCaps: resolveSseAdmissionCaps({
+        maxConnections: 10,
+        maxSseConnections: 1,
+      }),
+      extraWsRoutes: [
+        {
+          path: '/test-extra',
+          onConnection: (ws) => {
+            ws.send('extra-ready');
+            ws.close(1000, 'done');
+          },
+        },
+      ],
+    });
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        port = (server.address() as AddressInfo).port;
+        handle?.attachServer(server);
+        resolve();
+      });
+    });
+  });
+
+  afterEach(async () => {
+    handle?.dispose();
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
+
+  it('admits extra WS upgrades at saturation while ACP upgrades are refused', async () => {
+    // Extra WS surfaces (voice etc.) keep their own gates — the shared SSE
+    // cap must neither refuse nor count them (design non-goal, review R1-7).
+    const before = getSseOccupancy();
+    const release = countSseStream('restEvents', { socket: {} } as never);
+    try {
+      // Positive control: the ACP upgrade gate is live in this mount.
+      const acpStatus = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/acp`, {
+          handshakeTimeout: 2000,
+        });
+        ws.on('unexpected-response', (_req, res) => {
+          if (settled) return;
+          settled = true;
+          ws.terminate();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.on('open', () => {
+          if (settled) return;
+          settled = true;
+          ws.terminate();
+          reject(new Error('ACP upgrade admitted at saturation'));
+        });
+        ws.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+      expect(acpStatus).toBe(503);
+
+      // The extra route upgrades (101) and speaks its own protocol.
+      const extraMessage = await new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/test-extra`, {
+          handshakeTimeout: 2000,
+        });
+        ws.on('message', (data) => {
+          if (settled) return;
+          settled = true;
+          ws.close();
+          resolve(String(data));
+        });
+        ws.on('unexpected-response', (_req, res) => {
+          if (settled) return;
+          settled = true;
+          ws.terminate();
+          reject(new Error(`extra route refused: ${res.statusCode}`));
+        });
+        ws.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+      expect(extraMessage).toBe('extra-ready');
+      // Only the synthetic stream counts; the extra upgrade added nothing.
+      expect(getSseOccupancy().total).toBe(before.total + 1);
+    } finally {
+      release();
+    }
+  });
+});
+
+describe('plural ACP mounts under SSE admission (issue #17554, review R1-3/R1-4)', () => {
+  let server: Server;
+  let handle: AcpHttpHandle | undefined;
+  let base: string;
+
+  beforeEach(async () => {
+    const primaryBridge = makeBridge();
+    const secondaryBridge = makeBridge();
+    const registry = createWorkspaceRegistry([
+      makeRuntime({
+        id: 'primary-id',
+        cwd: '/ws',
+        primary: true,
+        trusted: true,
+        bridge: primaryBridge,
+        env: PARENT_ENV,
+      }),
+      makeRuntime({
+        id: 'secondary-id',
+        cwd: '/ws-b',
+        primary: false,
+        trusted: true,
+        bridge: secondaryBridge,
+        env: PARENT_ENV,
+      }),
+    ]);
+    const app = express();
+    app.use(express.json());
+    const archiveCoordinator = new SessionArchiveCoordinator();
+    handle = mountAcpHttp(app, primaryBridge, {
+      boundWorkspace: '/ws',
+      workspace: {} as unknown as DaemonWorkspaceService,
+      enabled: true,
+      archiveCoordinator,
+      requestedSessionIdAdmission: createRequestedSessionIdAdmission({
+        archiveCoordinator,
+        getBridges: () => registry.listManaged().map((r) => r.bridge),
+        getPersistenceTargets: () =>
+          registry.listManaged().map((r) => ({
+            workspaceCwd: r.workspaceCwd,
+            runtimeBaseDir: r.sessionRuntimeBaseDir,
+          })),
+        getBridgeWorkspaceId: (bridge) =>
+          registry
+            .listEntries()
+            .find((e) => e.current?.runtime.bridge === bridge)?.workspaceId,
+      }),
+      workspaceRegistry: registry,
+      workspaceRememberLane: new WorkspaceRememberTaskLane(primaryBridge),
+      sseAdmissionCaps: resolveSseAdmissionCaps({
+        maxConnections: 10,
+        maxSseConnections: 1,
+      }),
+    });
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        handle?.attachServer(server);
+        resolve();
+      });
+    });
+  });
+
+  afterEach(async () => {
+    handle?.dispose();
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
+
+  async function initialize(pathname: string): Promise<string> {
+    const res = await fetch(`${base}${pathname}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    expect(res.status).toBe(200);
+    const connId = res.headers.get('acp-connection-id');
+    expect(connId).toBeTruthy();
+    await res.json();
+    return connId!;
+  }
+
+  it('gates and counts the plural SSE mount like the primary', async () => {
+    // The issue's motivating shape: secondary workspace mounts must not
+    // bypass the shared gate/count just because they funnel through
+    // resolvePluralMount into the same handler.
+    const before = getSseOccupancy();
+    const connId = await initialize('/workspaces/secondary-id/acp');
+    const stream = await fetch(`${base}/workspaces/secondary-id/acp`, {
+      headers: {
+        accept: 'text/event-stream',
+        'acp-connection-id': connId,
+      },
+    });
+    expect(stream.status).toBe(200);
+    await vi.waitFor(
+      () => {
+        expect(getSseOccupancy().bySurface.acpSse).toBe(
+          before.bySurface.acpSse + 1,
+        );
+      },
+      { timeout: 5_000 },
+    );
+    // The cap is now full: a second plural stream is refused explicitly.
+    const connId2 = await initialize('/workspaces/secondary-id/acp');
+    const refused = await fetch(`${base}/workspaces/secondary-id/acp`, {
+      headers: {
+        accept: 'text/event-stream',
+        'acp-connection-id': connId2,
+      },
+    });
+    expect(refused.status).toBe(503);
+    expect(((await refused.json()) as { code: string }).code).toBe(
+      'sse_connection_limit_exceeded',
+    );
+    await stream.body!.cancel();
+    await vi.waitFor(
+      () => {
+        expect(getSseOccupancy().total).toBe(before.total);
+      },
+      { timeout: 5_000 },
+    );
+  });
+
+  it('refuses plural WS upgrades at the cap before the upgrade', async () => {
+    const release = countSseStream('restEvents', { socket: {} } as never);
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        const ws = new WebSocket(
+          `${base.replace('http', 'ws')}/workspaces/secondary-id/acp`,
+          { handshakeTimeout: 2000 },
+        );
+        ws.on('unexpected-response', (_req, res) => {
+          if (settled) return;
+          settled = true;
+          ws.terminate();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.on('open', () => {
+          if (settled) return;
+          settled = true;
+          ws.terminate();
+          reject(new Error('plural WS upgraded at saturation'));
+        });
+        ws.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+      });
+      expect(status).toBe(503);
+    } finally {
+      release();
+    }
+  });
+
+  it('keeps the session-ownership 403 terminal at saturation', async () => {
+    // Authorization precedes resource admission: a foreign session id must
+    // get its terminal 403 even when the cap is full — a retryable 503
+    // would loop the client forever against a request that can never
+    // succeed (review R1-3).
+    const connB = await initialize('/workspaces/secondary-id/acp');
+    const release = countSseStream('restEvents', { socket: {} } as never);
+    try {
+      const foreign = await fetch(`${base}/workspaces/secondary-id/acp`, {
+        headers: {
+          accept: 'text/event-stream',
+          'acp-connection-id': connB,
+          'acp-session-id': 'secondary-session',
+        },
+      });
+      expect(foreign.status).toBe(403);
+      expect(((await foreign.json()) as { error: string }).error).toBe(
+        'Session not owned by this connection',
+      );
+    } finally {
+      release();
+    }
   });
 });

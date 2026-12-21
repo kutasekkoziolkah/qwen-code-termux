@@ -28,11 +28,13 @@ import {
 // Hoisted mocks
 // ---------------------------------------------------------------------------
 
-const { mockRunExitCleanup } = vi.hoisted(() => ({
+const { mockRunExitCleanup, mockRegisterCleanup } = vi.hoisted(() => ({
   mockRunExitCleanup: vi.fn().mockResolvedValue(undefined),
+  mockRegisterCleanup: vi.fn(),
 }));
 vi.mock('../utils/cleanup.js', () => ({
   runExitCleanup: mockRunExitCleanup,
+  registerCleanup: mockRegisterCleanup,
 }));
 
 const { mockConnectionState } = vi.hoisted(() => {
@@ -75,9 +77,22 @@ vi.mock('@agentclientprotocol/sdk', async (importOriginal) => ({
   PROTOCOL_VERSION: '1.0.0',
 }));
 
-vi.mock('@qwen-code/acp-bridge/ndJsonStream', () => ({
-  ndJsonStream: vi.fn().mockReturnValue({}),
+vi.mock('./acp-output.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./acp-output.js')>()),
+  createAcpOutput: () => ({
+    stream: new WritableStream<Uint8Array>(),
+    close: () => Promise.resolve(),
+  }),
 }));
+
+vi.mock('@qwen-code/acp-bridge/ndJsonStream', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@qwen-code/acp-bridge/ndJsonStream')>();
+  return {
+    ...actual,
+    ndJsonStream: vi.fn().mockReturnValue({}),
+  };
+});
 
 vi.mock('node:stream', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:stream')>();
@@ -105,7 +120,15 @@ const { mockRestoreWorktreeContext, mockWithDaemonSpan } = vi.hoisted(() => {
   };
 });
 
-vi.mock('@qwen-code/qwen-code-core', () => ({
+// The agent imports the peer-messaging transport statically; its own core
+// imports would reach past this suite's exhaustive core mock. Messaging is
+// on by default, so the session settings below turn it off.
+vi.mock('../peerMessaging/peer-messaging.js', () => ({
+  PeerMessaging: { start: vi.fn() },
+}));
+vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
+  QWEN_DIR: '.qwen',
+  registerSession: vi.fn(),
   createDebugLogger: () => ({
     debug: vi.fn(),
     error: vi.fn(),
@@ -137,14 +160,37 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
     return config.getReasoningEffort() === effort;
   },
   REASONING_EFFORT_TIERS: ['low', 'medium', 'high', 'xhigh', 'max'],
+  clampReasoningEffort: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).clampReasoningEffort,
+  getGptReasoningCapabilities: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).getGptReasoningCapabilities,
+  isReasoningEffortPlaceholder: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).isReasoningEffortPlaceholder,
+  isOpenRouterHostname: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).isOpenRouterHostname,
+  // The real parser: `model-configuration` gates every reasoning control on it,
+  // and a stand-in would decide capability validity differently from the wire.
+  parseModelReasoningCapabilities: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).parseModelReasoningCapabilities,
   DEFAULT_STOP_HOOK_BLOCK_CAP: 8,
   DEFAULT_MAX_SUBAGENT_DEPTH: 5,
-  DEFAULT_MAX_TOOL_CALLS_PER_TURN: 100,
   DEFAULT_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH: 1024 * 1024,
   SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT: 100 * 1024 * 1024,
   DEFAULT_TOOL_RESULTS_TOTAL_CHARS_THRESHOLD: 500_000,
   DEFAULT_TRUNCATE_TOOL_OUTPUT_LINES: 1000,
   DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD: 25_000,
+  GOAL_CHECKPOINT_TIMEOUT_SECONDS_CAP: 900,
+  GOAL_MAX_TURNS_CAP: 10_000,
+  GOAL_MAX_ACTIVE_MINUTES_CAP: 10_080,
+  DEFAULT_WEB_SEARCH_TIMEOUT_MS: 120_000,
+  MAX_WEB_SEARCH_TIMEOUT_MS: 600_000,
+  DEFAULT_WEB_SEARCH_MAX_PER_SESSION: 200,
+  MAX_WEB_SEARCH_MAX_PER_SESSION: 10_000,
   PRIVATE_ACP_CAPABILITY_ENV: 'QWEN_CODE_PRIVATE_ACP_CAPABILITY',
   ApprovalMode: {
     DEFAULT: 'default',
@@ -157,6 +203,9 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
     JSON: 'json',
     STREAM_JSON: 'stream-json',
   },
+  ToolNames: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).ToolNames,
   Kind: {
     Read: 'read',
     Edit: 'edit',
@@ -215,6 +264,8 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
     snapshot: vi.fn(() => ({})),
   })),
   restoreWorktreeContext: mockRestoreWorktreeContext,
+  listWorkflowSnapshots: vi.fn().mockResolvedValue([]),
+  claimInterruptedWorkflowRuns: vi.fn().mockResolvedValue([]),
   HookEventName: {
     PreToolUse: 'PreToolUse',
     PostToolUse: 'PostToolUse',
@@ -236,6 +287,11 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
     TodoCreated: 'TodoCreated',
     TodoCompleted: 'TodoCompleted',
   },
+  // Real pass-through: newSessionConfig binds the session's debug-log context
+  // via sessionIdContext.run, so the mock must expose the actual store.
+  sessionIdContext: (
+    await importOriginal<typeof import('@qwen-code/qwen-code-core')>()
+  ).sessionIdContext,
 }));
 
 vi.mock('./runtimeOutputDirContext.js', () => ({
@@ -265,21 +321,27 @@ vi.mock('./authMethods.js', () => {
 vi.mock('./service/filesystem.js', () => ({
   AcpFileSystemService: vi.fn(),
 }));
-vi.mock('../config/settings.js', () => ({
+vi.mock('@qwen-code/settings/config/settings.js', () => ({
+  getOperatorTrustSettings: vi.fn(() => ({})),
   SettingScope: {},
   loadSettings: vi.fn(),
+  reloadEnvironment: vi.fn(() => ({ updatedKeys: [], removedKeys: [] })),
 }));
 // Passthrough: the real cache would serve the first mockReturnValue to every
 // later same-cwd call, breaking tests that re-point loadSettings per call.
 vi.mock('../config/settings-cache.js', async () => {
-  const settings = await import('../config/settings.js');
+  const settings = await import('@qwen-code/settings/config/settings.js');
   return {
     loadSettingsCached: (cwd: string) => settings.loadSettings(cwd),
   };
 });
-vi.mock('../config/config.js', () => ({
+vi.mock('@qwen-code/serve/support/config/config.js', () => ({
   loadCliConfig: vi.fn(),
   buildDisabledSkillNamesProvider: vi.fn(() => () => new Set<string>()),
+  buildEnabledSkillNamesProvider: vi.fn(() => () => new Set<string>()),
+  // newSessionConfig's catch narrows on this class; without the export an
+  // unrelated error in the try block surfaces as a confusing mock error.
+  SessionIdConflictError: class SessionIdConflictError extends Error {},
 }));
 vi.mock('./session/Session.js', () => ({
   Session: vi.fn(),
@@ -291,11 +353,11 @@ vi.mock('./session/Session.js', () => ({
 
 import { runAcpAgent } from './acpAgent.js';
 import type { Config } from '@qwen-code/qwen-code-core';
-import type { LoadedSettings } from '../config/settings.js';
+import type { LoadedSettings } from '@qwen-code/settings/config/settings.js';
 import type { CliArgs } from '../config/config.js';
 import { SessionService } from '@qwen-code/qwen-code-core';
 import { AgentSideConnection } from '@agentclientprotocol/sdk';
-import { loadSettings } from '../config/settings.js';
+import { loadSettings } from '@qwen-code/settings/config/settings.js';
 import { loadCliConfig } from '../config/config.js';
 import { Session } from './session/Session.js';
 
@@ -345,6 +407,7 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
     );
 
     return {
+      setArtifactSnapshotsEnabled: vi.fn(),
       initialize: vi.fn().mockResolvedValue(undefined),
       waitForMcpReady: vi.fn().mockResolvedValue(undefined),
       getModelsConfig: vi.fn().mockReturnValue({
@@ -355,9 +418,11 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
       getContentGeneratorConfig: vi.fn().mockReturnValue({}),
       getApprovalMode: vi.fn().mockReturnValue('default'),
       getSessionId: vi.fn().mockReturnValue(SESSION_ID),
+      getTargetDir: vi.fn().mockReturnValue('/fake/project'),
       getAuthType: vi.fn().mockReturnValue('api-key'),
       getAllConfiguredModels: vi.fn().mockReturnValue([]),
-      getGeminiClient: vi.fn().mockReturnValue({
+      setImageModel: vi.fn().mockResolvedValue(undefined),
+      getLlmClient: vi.fn().mockReturnValue({
         isInitialized: vi.fn().mockReturnValue(true),
         initialize: vi.fn().mockResolvedValue(undefined),
         waitForMcpReady: vi.fn().mockResolvedValue(undefined),
@@ -376,6 +441,7 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
         addDirectory: vi.fn(),
       }),
       getDebugMode: vi.fn().mockReturnValue(false),
+      storage: { getProjectRoot: vi.fn().mockReturnValue('/fake/project') },
       getMcpServers: vi.fn().mockReturnValue({}),
       setMcpBudgetEventCallback: vi.fn(),
     };
@@ -383,7 +449,12 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
 
   function makeSessionSettings() {
     return {
-      merged: { mcpServers: {} },
+      // Messaging is on by default, and on it registers every loaded
+      // session through a config this suite does not stage. The suite is
+      // about worktree restore, so it turns the switch off.
+      merged: { mcpServers: {}, agents: { crossSessionMessaging: false } },
+      user: { path: '/home/test/.qwen/settings.json' },
+      getSystemHooks: vi.fn().mockReturnValue(undefined),
       getUserHooks: vi.fn().mockReturnValue({}),
       getProjectHooks: vi.fn().mockReturnValue({}),
     } as unknown as LoadedSettings;
@@ -420,6 +491,8 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
         addDirectory: vi.fn(),
       }),
       getDebugMode: vi.fn().mockReturnValue(false),
+      getTargetDir: vi.fn().mockReturnValue('/tmp'),
+      storage: { getProjectRoot: vi.fn().mockReturnValue('/tmp') },
       getMcpServers: vi.fn().mockReturnValue({}),
       setMcpBudgetEventCallback: vi.fn(),
     } as unknown as Config;
@@ -461,8 +534,7 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
         getConfig: vi.fn().mockReturnValue(innerConfig),
         sendAvailableCommandsUpdate: vi.fn().mockResolvedValue(undefined),
         replayHistory: vi.fn().mockResolvedValue(undefined),
-        installRewriter: vi.fn(),
-        installGoalTerminalObserver: vi.fn(),
+        installMods: vi.fn(),
         startCronScheduler: vi.fn(),
         dispose: vi.fn(),
         pendingWorktreeNotice: null as string | null,
@@ -498,7 +570,11 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
       mcpServers: [],
     });
 
-    expect(mockRestoreWorktreeContext).toHaveBeenCalledWith(SIDECAR_PATH);
+    expect(mockRestoreWorktreeContext).toHaveBeenCalledWith(
+      SIDECAR_PATH,
+      expect.any(Function),
+      SESSION_ID,
+    );
     expect(lastSessionMock?.pendingWorktreeNotice).toBeNull();
 
     mockConnectionState.resolve();
@@ -530,7 +606,11 @@ describe('QwenAgent loadSession — Phase C worktree context restore', () => {
       mcpServers: [],
     });
 
-    expect(mockRestoreWorktreeContext).toHaveBeenCalledWith(SIDECAR_PATH);
+    expect(mockRestoreWorktreeContext).toHaveBeenCalledWith(
+      SIDECAR_PATH,
+      expect.any(Function),
+      SESSION_ID,
+    );
     expect(lastSessionMock?.pendingWorktreeNotice).toBe(contextMessage);
 
     mockConnectionState.resolve();

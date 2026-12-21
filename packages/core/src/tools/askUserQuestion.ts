@@ -18,31 +18,19 @@ import {
 } from './tools.js';
 import type { FunctionDeclaration } from '@google/genai';
 import type { Config } from '../config/config.js';
+import { canDeclareAsyncQuestions } from '../config/interaction-tools.js';
 import { ToolDisplayNames, ToolNames } from './tool-names.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { resolveInteractionMode } from '../core/prompts.js';
 import { InputFormat } from '../output/types.js';
+import { parseAnswerQuestionIndex } from '../permissions/trusted-user-answers.js';
 
 const debugLogger = createDebugLogger('ASK_USER_QUESTION');
-
-function parseAnswerQuestionIndex(
-  key: string,
-  questionCount: number,
-): number | undefined {
-  const index = Number(key);
-  if (
-    !Number.isSafeInteger(index) ||
-    index < 0 ||
-    index >= questionCount ||
-    String(index) !== key
-  ) {
-    return undefined;
-  }
-  return index;
-}
 
 export interface QuestionOption {
   label: string;
   description: string;
+  recommended?: boolean;
 }
 
 export interface Question {
@@ -59,21 +47,18 @@ export interface AskUserQuestionParams {
   };
 }
 
-const askUserQuestionToolDescription = `Use this tool when you need to ask the user questions during execution. This allows you to:
-1. Gather user preferences or requirements
-2. Clarify ambiguous instructions
-3. Get decisions on implementation choices as you work
-4. Offer choices to the user about what direction to take.
+const askUserQuestionToolDescription = `Ask the user questions during execution to gather requirements, clarify ambiguity, confirm implementation choices, or offer direction.
 
 Usage notes:
-- Users will always be able to select "Other" to provide custom text input
-- Use multiSelect: true to allow multiple answers to be selected for a question
-- If you recommend a specific option, make that the first option in the list and add "(Recommended)" at the end of the label
+- Users can always select "Other" for custom text input
+- Use multiSelect: true when choices are not mutually exclusive
+- If recommending an option, place it first with recommended: true (do not append "(Recommended)" to label; the UI localizes it)
+- Write questions, headers, option labels, and descriptions in the user's language
 
-Plan mode note: In plan mode, use this tool to clarify requirements or choose between approaches BEFORE finalizing your plan. Do NOT use this tool to ask "Is this plan ready?" or "Should I proceed?" - use ExitPlanMode for plan approval.
+Plan mode note: Use this tool to clarify requirements or approaches BEFORE finalizing your plan. Do NOT ask "Is this plan ready?" or "Should I proceed?" — use ExitPlanMode for plan approval.
 `;
 
-const askUserQuestionToolSchemaData: FunctionDeclaration = {
+export const askUserQuestionToolSchemaData: FunctionDeclaration = {
   name: 'ask_user_question',
   description: askUserQuestionToolDescription,
   parametersJsonSchema: {
@@ -116,6 +101,11 @@ const askUserQuestionToolSchemaData: FunctionDeclaration = {
                     description:
                       'Explanation of what this option means or what will happen if chosen. Useful for providing context about trade-offs or implications.',
                     type: 'string',
+                  },
+                  recommended: {
+                    description:
+                      'True for the recommended option; the UI renders a localized badge.',
+                    type: 'boolean',
                   },
                 },
                 required: ['label', 'description'],
@@ -171,21 +161,65 @@ class AskUserQuestionToolInvocation extends BaseToolInvocation<
     return `Ask user ${questionCount} question${questionCount > 1 ? 's' : ''}`;
   }
 
+  override canAutoApproveOnAllow(): boolean {
+    return false;
+  }
+
+  /**
+   * Whether a host is present that can put the questions in front of the
+   * user *and* answer them. ACP hosts (VSCode extension, Zed, stream-json
+   * clients) run in non-interactive mode but still collect answers through
+   * the confirmation channel.
+   *
+   * The modality half is `resolveInteractionMode()`. The responder half is
+   * what that helper cannot know: a stream-json session only has something
+   * to answer a confirmation round once the SDK control system is up. In
+   * stream-json *direct* mode the first stdin frame is a plain user message,
+   * so `Session.handleFirstMessage()` leaves the control system off, no
+   * `PermissionController` is built and `onToolCallsUpdate` is never wired
+   * (`nonInteractiveCli.ts`, gated on `options.controlService`). Claiming a
+   * host there parks the call in `awaiting_approval` forever: the scheduler's
+   * non-interactive auto-deny carries `getInputFormat() !== STREAM_JSON` as a
+   * required conjunct, so it does not fire either.
+   */
+  private canCollectAnswers(): boolean {
+    if (resolveInteractionMode(this._config) === 'headless') {
+      return false;
+    }
+    return (
+      this._config.isInteractive() ||
+      this._config.getExperimentalZedIntegration() ||
+      this._config.getInputFormat() !== InputFormat.STREAM_JSON ||
+      this._config.getSdkMode()
+    );
+  }
+
   /**
    * ask_user_question always requires user confirmation so the user can
    * provide answers. In non-interactive mode without ACP support, we skip
    * confirmation (and subsequently skip execution).
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
-    const isAcpMode =
-      this._config.getExperimentalZedIntegration() ||
-      this._config.getInputFormat() === InputFormat.STREAM_JSON;
-
-    if (!this._config.isInteractive() && !isAcpMode) {
+    if (!this.canCollectAnswers()) {
       // Non-interactive + no ACP: skip entirely
       return 'allow';
     }
     return 'ask';
+  }
+
+  /**
+   * The confirmation dialog IS this tool: the answers are collected through
+   * `onConfirm`, so an approval that skips the dialog does not "allow" the
+   * tool, it silently answers "declined" on the user's behalf. Permission
+   * rules and automatic approval modes must therefore never satisfy it —
+   * a bare `ask_user_question` allow rule (a skill's `allowedTools` grant,
+   * `permissions.allow`, an "always allow" answer) would otherwise override
+   * the 'ask' default at L4 and the scheduler would run the tool with no
+   * dialog ever shown. Headless runs stay as they were: nothing can prompt
+   * there, and `execute()` reports that instead.
+   */
+  override requiresUserInteraction(): boolean {
+    return this.canCollectAnswers();
   }
 
   override async getConfirmationDetails(
@@ -220,16 +254,10 @@ class AskUserQuestionToolInvocation extends BaseToolInvocation<
     return details;
   }
 
-  async execute(_signal: AbortSignal): Promise<ToolResult> {
+  async execute(signal: AbortSignal): Promise<ToolResult> {
     try {
-      // Check if we're in a mode that supports user interaction
-      // ACP mode (VSCode extension, etc.) uses non-interactive mode but can still collect user input
-      const isAcpMode =
-        this._config.getExperimentalZedIntegration() ||
-        this._config.getInputFormat() === InputFormat.STREAM_JSON;
-
       // In non-interactive mode without ACP support, we cannot collect user input
-      if (!this._config.isInteractive() && !isAcpMode) {
+      if (!this.canCollectAnswers()) {
         const errorMessage =
           'Cannot ask user questions in non-interactive mode without ACP support. Please run in interactive mode or enable ACP mode to use this tool.';
         return {
@@ -243,10 +271,14 @@ class AskUserQuestionToolInvocation extends BaseToolInvocation<
         return {
           llmContent: cancellationMessage,
           returnDisplay: cancellationMessage,
+          // Only a cancelled turn leaves the questions unanswered; a plain
+          // decline is a completed decision, not interrupted work.
+          ...(signal.aborted ? { interruptedBeforeCompletion: true } : {}),
         };
       }
 
       // Format the answers for LLM consumption
+      const answers: Array<{ question: string; answer: string }> = [];
       const answersContent = Object.entries(this.userAnswers)
         .flatMap(([key, value]) => {
           const questionIndex = parseAnswerQuestionIndex(
@@ -255,6 +287,7 @@ class AskUserQuestionToolInvocation extends BaseToolInvocation<
           );
           if (questionIndex === undefined) return [];
           const question = this.params.questions[questionIndex]!;
+          answers.push({ question: question.question, answer: value });
           return `**${question.header || `Question ${questionIndex + 1}`}**: ${value}`;
         })
         .join('\n');
@@ -263,12 +296,15 @@ class AskUserQuestionToolInvocation extends BaseToolInvocation<
         answersContent.length > 0
           ? answersContent
           : 'No valid answers were provided.';
-      const llmMessage = `User has provided the following answers:\n\n${messageBody}`;
-      const displayMessage = `User has provided the following answers:\n\n${messageBody}`;
+      const message = `User has provided the following answers:\n\n${messageBody}`;
 
       return {
-        llmContent: llmMessage,
-        returnDisplay: displayMessage,
+        llmContent: message,
+        returnDisplay: {
+          type: 'ask_user_question_answers',
+          text: message,
+          answers,
+        },
       };
     } catch (error) {
       const errorMessage =
@@ -307,6 +343,17 @@ export class AskUserQuestionTool extends BaseDeclarativeTool<
       false, // canUpdateOutput
       false, // shouldDefer — kept always-visible so the model reaches for the structured clarification UX instead of asking in plain prose
     );
+  }
+
+  override get schema(): FunctionDeclaration {
+    const schema = super.schema;
+    if (
+      canDeclareAsyncQuestions(this.config) &&
+      this.config.getToolRegistry()?.getTool(ToolNames.ASK_USER_QUESTION_ASYNC)
+    ) {
+      schema.description = `This blocks the turn. Prefer ${ToolNames.ASK_USER_QUESTION_ASYNC} when independent work can continue.\n${this.description}`;
+    }
+    return schema;
   }
 
   override validateToolParams(params: AskUserQuestionParams): string | null {
@@ -372,6 +419,13 @@ export class AskUserQuestionTool extends BaseDeclarativeTool<
           option.description.trim() === ''
         ) {
           return `Question ${i + 1}, Option ${j + 1}: "description" must be a non-empty string.`;
+        }
+
+        if (
+          option.recommended !== undefined &&
+          typeof option.recommended !== 'boolean'
+        ) {
+          return `Question ${i + 1}, Option ${j + 1}: "recommended" must be a boolean.`;
         }
       }
 

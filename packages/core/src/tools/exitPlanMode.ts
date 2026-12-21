@@ -7,6 +7,7 @@
 import type {
   ToolCallConfirmationDetails,
   ToolPlanConfirmationDetails,
+  ToolConfirmationPayload,
   ToolResult,
 } from './tools.js';
 import type { PermissionDecision } from '../permissions/types.js';
@@ -41,10 +42,10 @@ export interface ExitPlanModeParams {
   resolutionSummary?: string;
 }
 
-const exitPlanModeToolDescription = `Use this tool when you are in plan mode and have finished presenting your plan and are ready to code. This will prompt the user to exit plan mode.
+const exitPlanModeToolDescription = `Use this tool in plan mode to present your plan for approval before making changes.
 
 ## When to Use This Tool
-IMPORTANT: Only use this tool when the task requires planning the implementation steps of a task that requires writing code. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase - do NOT use this tool.
+Use it for implementation work, including code, configuration and dependency changes. Skip this tool for research alone.
 
 ## Before Using This Tool
 Ensure your plan is complete and unambiguous:
@@ -177,14 +178,29 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
       hideAlwaysAllow: true,
       plan: snapshot.plan,
       prePlanMode: snapshot.prePlanMode,
-      onConfirm: async (outcome: ToolConfirmationOutcome) => {
+      onConfirm: async (
+        outcome: ToolConfirmationOutcome,
+        payload?: ToolConfirmationPayload,
+      ) => {
         switch (outcome) {
-          case ToolConfirmationOutcome.RestorePrevious:
+          case ToolConfirmationOutcome.RestorePrevious: {
+            this.approval = undefined;
+            const executionMode = this.config.getPlanExecutionMode?.();
+            if (
+              executionMode !== undefined &&
+              payload?.expectedPlanExecutionMode !== executionMode
+            ) {
+              throw new StructuredToolError(
+                'Execution permission changed or was not confirmed. Request plan approval again with the current permission.',
+                ToolErrorType.EXECUTION_DENIED,
+              );
+            }
             this.approval = {
               snapshot,
-              targetMode: snapshot.prePlanMode,
+              targetMode: executionMode ?? snapshot.prePlanMode,
             };
             break;
+          }
           case ToolConfirmationOutcome.ProceedAlways:
             this.approval = {
               snapshot,

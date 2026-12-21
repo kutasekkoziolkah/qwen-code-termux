@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { HookExecutionOwner } from '../hooks/hook-execution-context.js';
+import { portableGrant } from '../extension/agent-plugins-v1/hook-protocol.js';
+
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { MessageBusType } from '../confirmation-bus/types.js';
 import type {
@@ -22,10 +25,16 @@ import {
 } from '../hooks/types.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import type { ToolArtifact } from '../tools/tools.js';
+import type { HookSpanMetadata } from '../telemetry/session-tracing.js';
+import type { PostToolHookResult } from './tool-interruption.js';
 import type { Part, PartListUnion } from '@google/genai';
 
 const debugLogger = createDebugLogger('TOOL_HOOKS');
 const POST_TOOL_BATCH_HOOK_TIMEOUT_MS = 15_000;
+const INVALID_UPDATED_INPUT_REASON =
+  'PreToolUse hook returned an invalid updatedInput: expected a JSON object that replaces the tool input.';
+export const WITHHELD_TOOL_OUTPUT =
+  'The tool ran, but its output was withheld: a PostToolUse hook returned an invalid updatedToolOutput (expected an object whose llmContent is a string or a list of text and inlineData parts).';
 
 /**
  * Generate a unique tool_use_id for tracking tool executions
@@ -40,12 +49,19 @@ export function generateToolUseId(): string {
 export interface PreToolUseHookResult {
   /** Whether the tool execution should proceed */
   shouldProceed: boolean;
+  /** Snapshot of the input covered by a portable one-call approval. */
+  portableApproval?: Record<string, unknown>;
   /** If blocked, the reason for blocking */
   blockReason?: string;
   /** If blocked, the error type */
   blockType?: 'denied' | 'ask' | 'stop';
   /** Additional context to add */
   additionalContext?: string;
+  /**
+   * A hook's validated `updatedInput`, which replaces the whole tool input.
+   * Present only on a proceeding or `ask` result.
+   */
+  updatedInput?: Record<string, unknown>;
   /**
    * Set when the hook helper caught and absorbed a transport / dispatch
    * error. The tool execution still proceeds (existing non-blocking
@@ -60,14 +76,24 @@ export interface PreToolUseHookResult {
  * Result of PostToolUse hook execution
  */
 export interface PostToolUseHookResult {
-  /** Whether execution should stop */
+  /**
+   * A blocking output that also set `continue: false`: the result is replaced
+   * by an error carrying `stopReason`, and the turn goes on.
+   */
   shouldStop: boolean;
-  /** Stop reason if applicable */
+  /** `continue: false` without a blocking decision: the turn ends. */
+  endsTurn?: boolean;
+  /** The reason of either stop */
   stopReason?: string;
   /** Additional context to append to tool response */
   additionalContext?: string;
   /** Structured artifacts returned by post-tool hooks. */
   artifacts?: ToolArtifact[];
+  /**
+   * What the model sees instead of the tool's output: the hook's replacement,
+   * or {@link WITHHELD_TOOL_OUTPUT} when the replacement was invalid.
+   */
+  updatedToolOutput?: PartListUnion;
   /** See PreToolUseHookResult.hookError. */
   hookError?: string;
 }
@@ -76,6 +102,9 @@ export interface PostToolUseHookResult {
  * Result of PostToolUseFailure hook execution
  */
 export interface PostToolUseFailureHookResult {
+  /** `continue: false` without a blocking decision: the turn ends. */
+  endsTurn?: boolean;
+  stopReason?: string;
   /** Additional context about the failure */
   additionalContext?: string;
   /** Structured artifacts returned by failure hooks. */
@@ -88,9 +117,11 @@ export interface PostToolUseFailureHookResult {
  * Result of PostToolBatch hook execution
  */
 export interface PostToolBatchHookResult {
-  /** Whether execution should stop before the next model request */
+  /** A blocking output: the last result is replaced by an error. */
   shouldStop: boolean;
-  /** Stop reason if applicable */
+  /** `continue: false` without a blocking decision: the turn ends. */
+  endsTurn?: boolean;
+  /** The reason of either stop */
   stopReason?: string;
   /** Additional context to append once for the whole batch */
   additionalContext?: string;
@@ -119,6 +150,7 @@ export async function firePreToolUseHook(
   permissionMode: string,
   signal?: AbortSignal,
   tool_call_id?: string,
+  owner?: HookExecutionOwner,
 ): Promise<PreToolUseHookResult> {
   if (!messageBus) {
     return { shouldProceed: true };
@@ -131,6 +163,7 @@ export async function firePreToolUseHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'PreToolUse',
         input: {
           permission_mode: permissionMode,
@@ -172,15 +205,30 @@ export async function firePreToolUseHook(
       'PreToolUse',
       response.output,
     ) as PreToolUseHookOutput;
+    // Read once so every decision branch carries the same sanitized value.
+    const additionalContext = preToolOutput.getAdditionalContext();
 
-    // Check if execution was denied
-    if (preToolOutput.isDenied()) {
+    const denied = preToolOutput.isDenied();
+    if (denied || preToolOutput.shouldStopExecution()) {
       return {
         shouldProceed: false,
         blockReason:
-          preToolOutput.getPermissionDecisionReason() ||
+          (denied && preToolOutput.getPermissionDecisionReason()) ||
           preToolOutput.getEffectiveReason(),
+        blockType:
+          denied || preToolOutput.isBlockingDecision() ? 'denied' : 'stop',
+        additionalContext,
+      };
+    }
+
+    // An explicit but unusable replacement must not fall back to the original input.
+    const updatedInput = preToolOutput.getUpdatedInput();
+    if (updatedInput === null) {
+      return {
+        shouldProceed: false,
+        blockReason: INVALID_UPDATED_INPUT_REASON,
         blockType: 'denied',
+        additionalContext,
       };
     }
 
@@ -192,24 +240,20 @@ export async function firePreToolUseHook(
           preToolOutput.getPermissionDecisionReason() ||
           'User confirmation required',
         blockType: 'ask',
+        additionalContext,
+        ...(updatedInput && { updatedInput }),
       };
     }
-
-    // Check if execution should stop
-    if (preToolOutput.shouldStopExecution()) {
-      return {
-        shouldProceed: false,
-        blockReason: preToolOutput.getEffectiveReason(),
-        blockType: 'stop',
-      };
-    }
-
-    // Get additional context
-    const additionalContext = preToolOutput.getAdditionalContext();
 
     return {
       shouldProceed: true,
       additionalContext,
+      ...(preToolOutput.hookSpecificOutput &&
+        portableGrant in preToolOutput.hookSpecificOutput &&
+        !preToolOutput.isBlockingDecision() && {
+          portableApproval: structuredClone(updatedInput ?? toolInput),
+        }),
+      ...(updatedInput && { updatedInput }),
     };
   } catch (error) {
     // Hook errors should not block tool execution
@@ -240,6 +284,8 @@ export async function firePostToolUseHook(
   permissionMode: string,
   signal?: AbortSignal,
   tool_call_id?: string,
+  durationMs?: number,
+  owner?: HookExecutionOwner,
 ): Promise<PostToolUseHookResult> {
   if (!messageBus) {
     return { shouldStop: false };
@@ -252,6 +298,7 @@ export async function firePostToolUseHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'PostToolUse',
         input: {
           permission_mode: permissionMode,
@@ -260,6 +307,7 @@ export async function firePostToolUseHook(
           tool_response: toolResponse,
           tool_use_id: toolUseId,
           ...(tool_call_id && { tool_call_id }),
+          ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
         },
         signal,
       },
@@ -288,28 +336,65 @@ export async function firePostToolUseHook(
 
     const additionalContext = postToolOutput.getAdditionalContext();
     const artifacts = postToolOutput.getArtifacts();
+    // An explicit but unusable replacement must not fall back to the original
+    // output.
+    const replacement = postToolOutput.getUpdatedToolOutput();
+    if (replacement === null) {
+      debugLogger.warn(
+        `PostToolUse hook returned an invalid updatedToolOutput for ${toolName}; the output was withheld.`,
+      );
+    }
+    const outputs = {
+      ...(additionalContext !== undefined ? { additionalContext } : {}),
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+      ...(replacement !== undefined
+        ? { updatedToolOutput: replacement ?? WITHHELD_TOOL_OUTPUT }
+        : {}),
+    };
 
-    // Check if execution should stop
+    // A blocking output wins over `continue: false`, as on Stop: the prompt
+    // and function runners write both when they block.
     if (postToolOutput.shouldStopExecution()) {
+      const blocking = postToolOutput.isBlockingDecision();
       return {
-        shouldStop: true,
+        shouldStop: blocking,
+        ...(blocking ? {} : { endsTurn: true }),
         stopReason: postToolOutput.getEffectiveReason(),
-        ...(additionalContext !== undefined ? { additionalContext } : {}),
-        ...(artifacts.length > 0 ? { artifacts } : {}),
+        ...outputs,
       };
     }
 
-    return {
-      shouldStop: false,
-      ...(additionalContext !== undefined ? { additionalContext } : {}),
-      ...(artifacts.length > 0 ? { artifacts } : {}),
-    };
+    return { shouldStop: false, ...outputs };
   } catch (error) {
     // Hook errors should not affect tool result
     const message = error instanceof Error ? error.message : String(error);
     debugLogger.warn(`PostToolUse hook error for ${toolName}: ${message}`);
     return { shouldStop: false, hookError: message };
   }
+}
+
+/** The span metadata a settled PostToolUse hook result records. */
+export function postToolUseEndMeta(
+  r: PostToolHookResult<PostToolUseHookResult>,
+): HookSpanMetadata {
+  if (r.waitInterrupted) return { waitInterrupted: true };
+  return r.hookError
+    ? {
+        success: false,
+        error: r.hookError,
+        // Hook transport failures do NOT halt the post-execution
+        // flow (firePostToolUseHook returns shouldStop:false with
+        // a hookError). Mirror the PreToolUse fix so the span
+        // matches runtime semantics (#4321 review-2 DeepSeek
+        // Suggestion).
+        shouldStop: false,
+      }
+    : {
+        success: true,
+        shouldStop: r.shouldStop || r.endsTurn === true,
+        hasAdditionalContext: !!r.additionalContext,
+        blockType: r.shouldStop || r.endsTurn ? 'stop' : undefined,
+      };
 }
 
 /**
@@ -335,6 +420,8 @@ export async function firePostToolUseFailureHook(
   permissionMode?: string,
   signal?: AbortSignal,
   tool_call_id?: string,
+  durationMs?: number,
+  owner?: HookExecutionOwner,
 ): Promise<PostToolUseFailureHookResult> {
   if (!messageBus) {
     return {};
@@ -347,6 +434,7 @@ export async function firePostToolUseFailureHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'PostToolUseFailure',
         input: {
           permission_mode: permissionMode,
@@ -356,6 +444,7 @@ export async function firePostToolUseFailureHook(
           tool_input: toolInput,
           error: errorMessage,
           is_interrupt: isInterrupt,
+          ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
         },
         signal,
       },
@@ -383,8 +472,14 @@ export async function firePostToolUseFailureHook(
     ) as PostToolUseFailureHookOutput;
     const additionalContext = failureOutput.getAdditionalContext();
     const artifacts = failureOutput.getArtifacts();
+    const endsTurn =
+      failureOutput.shouldStopExecution() &&
+      !failureOutput.isBlockingDecision();
 
     return {
+      ...(endsTurn
+        ? { endsTurn, stopReason: failureOutput.getEffectiveReason() }
+        : {}),
       ...(additionalContext !== undefined ? { additionalContext } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
@@ -410,6 +505,7 @@ export async function firePostToolBatchHook(
   toolCalls: PostToolBatchToolCall[],
   permissionMode = 'default',
   signal?: AbortSignal,
+  owner?: HookExecutionOwner,
 ): Promise<PostToolBatchHookResult> {
   if (!messageBus) {
     return { shouldStop: false };
@@ -422,6 +518,7 @@ export async function firePostToolBatchHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'PostToolBatch',
         input: {
           permission_mode: permissionMode,
@@ -443,12 +540,15 @@ export async function firePostToolBatchHook(
     }
 
     const batchOutput = createHookOutput('PostToolBatch', response.output);
-    const shouldStop = batchOutput.shouldStopExecution();
+    const shouldStop = batchOutput.isBlockingDecision();
+    const endsTurn = !shouldStop && batchOutput.shouldStopExecution();
     const artifacts = batchOutput.getArtifacts();
 
     return {
       shouldStop,
-      stopReason: shouldStop ? batchOutput.getEffectiveReason() : undefined,
+      ...(endsTurn ? { endsTurn } : {}),
+      stopReason:
+        shouldStop || endsTurn ? batchOutput.getEffectiveReason() : undefined,
       additionalContext: batchOutput.getAdditionalContext(),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
@@ -465,8 +565,6 @@ export async function firePostToolBatchHook(
 export interface NotificationHookResult {
   /** Additional context from the hook */
   additionalContext?: string;
-  /** Terminal escape sequence requested by the hook */
-  terminalSequence?: string;
 }
 
 /**
@@ -479,6 +577,7 @@ export async function fireNotificationHook(
   notificationType: NotificationType,
   title?: string,
   signal?: AbortSignal,
+  owner?: HookExecutionOwner,
 ): Promise<NotificationHookResult> {
   if (!messageBus) {
     return {};
@@ -491,6 +590,7 @@ export async function fireNotificationHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'Notification',
         input: {
           message,
@@ -515,9 +615,6 @@ export async function fireNotificationHook(
     if (additionalContext !== undefined) {
       result.additionalContext = additionalContext;
     }
-    if (notificationOutput.terminalSequence !== undefined) {
-      result.terminalSequence = notificationOutput.terminalSequence;
-    }
 
     return result;
   } catch (error) {
@@ -539,6 +636,8 @@ export interface PermissionRequestHookResult {
   shouldAllow?: boolean;
   /** Updated tool input to use if allowed */
   updatedInput?: Record<string, unknown>;
+  /** Permission updates to apply if allowed */
+  updatedPermissions?: unknown[];
   /** Deny message to pass back to the AI if denied */
   denyMessage?: string;
   /** Whether to interrupt the AI after denial */
@@ -557,6 +656,7 @@ export async function firePermissionRequestHook(
   permissionMode: string,
   permissionSuggestions?: PermissionSuggestion[],
   signal?: AbortSignal,
+  owner?: HookExecutionOwner,
 ): Promise<PermissionRequestHookResult> {
   if (!messageBus) {
     return { hasDecision: false };
@@ -569,6 +669,7 @@ export async function firePermissionRequestHook(
     >(
       {
         type: MessageBusType.HOOK_EXECUTION_REQUEST,
+        owner,
         eventName: 'PermissionRequest',
         input: {
           tool_name: toolName,
@@ -596,10 +697,23 @@ export async function firePermissionRequestHook(
     }
 
     if (decision.behavior === 'allow') {
+      // An explicit but unusable replacement must not let the current
+      // input run instead.
+      const updatedInput = permissionOutput.getUpdatedToolInput();
+      if (updatedInput === null) {
+        return {
+          hasDecision: true,
+          shouldAllow: false,
+          denyMessage:
+            'PermissionRequest hook returned an invalid updatedInput: expected a JSON object that replaces the tool input.',
+        };
+      }
+      const updatedPermissions = permissionOutput.getUpdatedPermissions();
       return {
         hasDecision: true,
         shouldAllow: true,
-        updatedInput: decision.updatedInput,
+        ...(updatedInput && { updatedInput }),
+        ...(updatedPermissions && { updatedPermissions }),
       };
     }
 
@@ -634,6 +748,27 @@ export function appendAdditionalContext(
 
   if (typeof content === 'string') {
     return content + '\n\n' + additionalContext;
+  }
+
+  const single =
+    Array.isArray(content) && content.length === 1 ? content[0] : content;
+  if (
+    typeof single === 'object' &&
+    !Array.isArray(single) &&
+    single.functionResponse
+  ) {
+    const response = single.functionResponse;
+    const updated: Part = {
+      ...single,
+      functionResponse: {
+        ...response,
+        response: {
+          ...response.response,
+          output: `${response.response?.['output'] ?? ''}\n\n${additionalContext}`,
+        },
+      },
+    };
+    return Array.isArray(content) ? [updated] : updated;
   }
 
   // For PartListUnion content, append as an additional text part

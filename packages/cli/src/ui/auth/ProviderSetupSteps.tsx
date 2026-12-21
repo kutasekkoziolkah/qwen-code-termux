@@ -5,7 +5,7 @@
  */
 
 import type React from 'react';
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
 import Link from 'ink-link';
 import { DescriptiveRadioButtonSelect } from '../components/shared/DescriptiveRadioButtonSelect.js';
@@ -14,8 +14,10 @@ import { theme } from '../semantic-colors.js';
 import { ICON } from '../constants.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 import { t } from '../../i18n/index.js';
-import { AuthType, discoverProviderModels } from '@qwen-code/qwen-code-core';
+import { discoverProviderModels } from '@qwen-code/qwen-code-core/providers/model-discovery.js';
+import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
 import type {
+  ModelWireApi,
   ProviderConfig,
   BaseUrlOption,
   ModelSpec,
@@ -184,11 +186,11 @@ function ApiKeyStep({
 
 const MODEL_DESCRIPTION_COLUMN = 28;
 const MODALITY_DISPLAY_ORDER = ['image', 'video', 'audio', 'pdf'] as const;
-const MODEL_CUSTOM_INPUT_FOCUS_INDEX = -2;
-const MODEL_SEARCH_INPUT_FOCUS_INDEX = -1;
-const MAX_RECOMMENDED_MODELS_TO_SHOW = 8;
+export const MODEL_CUSTOM_INPUT_FOCUS_INDEX = -2;
+export const MODEL_SEARCH_INPUT_FOCUS_INDEX = -1;
+export const MAX_MODELS_TO_SHOW = 8;
 
-interface ModelOption {
+export interface ModelOption {
   key: string;
   value: string;
   label: string;
@@ -196,7 +198,7 @@ interface ModelOption {
 
 type ModelRecommendationSource = 'provider' | 'fallback';
 
-function formatModelOptionLabel(model: ModelSpec): string {
+export function formatModelOptionLabel(model: ModelSpec): string {
   const details: string[] = [];
   if (model.contextWindowSize) {
     details.push(`${model.contextWindowSize.toLocaleString('en-US')} tokens`);
@@ -212,7 +214,7 @@ function formatModelOptionLabel(model: ModelSpec): string {
   return `${model.id.padEnd(MODEL_DESCRIPTION_COLUMN)}${suffix}`;
 }
 
-function modelOptionSearchText(item: ModelOption): string {
+export function modelOptionSearchText(item: ModelOption): string {
   return `${item.key} ${item.label} ${item.value}`.toLowerCase();
 }
 
@@ -233,26 +235,39 @@ function mergeModelIds(
   customModelIdsText: string,
   selectedRecommendationKeys: string[],
 ): string[] {
-  // Checked recommendations lead: models[0] becomes the active model on
-  // first-time setup, and checked ids are catalog-served while free-form ids
-  // can include defaults the account's catalog does not serve.
+  // Checked recommendations lead: models[0] becomes the active model on first setup.
   return uniqueModelIds([
     ...selectedRecommendationKeys,
     ...normalizeModelIds(customModelIdsText),
   ]);
 }
 
+function orderSelectedModelKeys(
+  selectedKeys: Iterable<string>,
+  modelOptions: ModelOption[],
+  builtInModelIds: string[],
+): string[] {
+  const selected = new Set(selectedKeys);
+  const builtIns = builtInModelIds.filter((id) => selected.has(id));
+  const builtInSet = new Set(builtIns);
+  return [
+    ...builtIns,
+    ...modelOptions
+      .map((item) => item.key)
+      .filter((id) => selected.has(id) && !builtInSet.has(id)),
+  ];
+}
+
 function getRecommendedSelections(
   selectedModelIds: string[],
   modelOptions: ModelOption[],
-  builtInModelIds: Set<string>,
+  builtInModelIds: string[],
 ): string[] {
   const selectedSet = new Set(selectedModelIds);
-  return modelOptions
-    .filter(
-      (item) => selectedSet.has(item.key) && builtInModelIds.has(item.key),
-    )
-    .map((item) => item.key);
+  const servedIds = new Set(modelOptions.map((item) => item.key));
+  return builtInModelIds.filter(
+    (id) => selectedSet.has(id) && servedIds.has(id),
+  );
 }
 
 function getCustomModelIdsText(
@@ -294,7 +309,7 @@ function ModelIdsStep({
     [models],
   );
   const builtInModelIds = useMemo(
-    () => new Set(config.models?.map((model) => model.id) ?? []),
+    () => config.models?.map((model) => model.id) ?? [],
     [config.models],
   );
   const [focusedModelIndex, setFocusedModelIndex] = useState(
@@ -302,10 +317,25 @@ function ModelIdsStep({
   );
   const [selectedRecommendationKeys, setSelectedRecommendationKeys] = useState(
     () =>
-      getRecommendedSelections(selectedModelIds, modelOptions, builtInModelIds),
+      getRecommendedSelections(
+        selectedModelIds,
+        modelOptions,
+        config.uiGroup === 'custom' && recommendationSource === 'provider'
+          ? modelOptions.map((model) => model.key)
+          : builtInModelIds,
+      ),
   );
   const [customModelIdsText, setCustomModelIdsText] = useState(() =>
-    getCustomModelIdsText(selectedModelIds, selectedRecommendationKeys),
+    getCustomModelIdsText(
+      recommendationSource === 'provider'
+        ? selectedModelIds.filter(
+            (id) =>
+              !builtInModelIds.includes(id) ||
+              flow.state.explicitModelIds.includes(id),
+          )
+        : selectedModelIds,
+      selectedRecommendationKeys,
+    ),
   );
   const [modelSearchQuery, setModelSearchQuery] = useState('');
   const filteredModelOptions = useMemo(() => {
@@ -317,26 +347,19 @@ function ModelIdsStep({
       modelOptionSearchText(item).includes(normalizedQuery),
     );
   }, [modelOptions, modelSearchQuery]);
-  // Only the built-in specs are endorsed as recommendations; other served ids
-  // are listed under a separate heading below.
-  const firstOtherModelIndex = useMemo(
-    () =>
-      filteredModelOptions.findIndex((item) => !builtInModelIds.has(item.key)),
-    [filteredModelOptions, builtInModelIds],
-  );
   const recommendedScrollOffset =
     focusedModelIndex < 0
       ? 0
       : Math.max(
           0,
           Math.min(
-            focusedModelIndex - MAX_RECOMMENDED_MODELS_TO_SHOW + 1,
-            filteredModelOptions.length - MAX_RECOMMENDED_MODELS_TO_SHOW,
+            focusedModelIndex - MAX_MODELS_TO_SHOW + 1,
+            filteredModelOptions.length - MAX_MODELS_TO_SHOW,
           ),
         );
   const visibleModelOptions = filteredModelOptions.slice(
     recommendedScrollOffset,
-    recommendedScrollOffset + MAX_RECOMMENDED_MODELS_TO_SHOW,
+    recommendedScrollOffset + MAX_MODELS_TO_SHOW,
   );
 
   const syncModelIds = useCallback(
@@ -381,15 +404,18 @@ function ModelIdsStep({
       } else {
         nextSet.add(item.key);
       }
-      const nextKeys = modelOptions
-        .filter((option) => nextSet.has(option.key))
-        .map((option) => option.key);
+      const nextKeys = orderSelectedModelKeys(
+        nextSet,
+        modelOptions,
+        builtInModelIds,
+      );
       setSelectedRecommendationKeys(nextKeys);
       syncModelIds(customModelIdsText, nextKeys);
     },
     [
       customModelIdsText,
       filteredModelOptions,
+      builtInModelIds,
       modelOptions,
       selectedRecommendationKeys,
       syncModelIds,
@@ -464,20 +490,23 @@ function ModelIdsStep({
         <Box marginTop={0}>
           <Text color={theme.text.secondary}>
             {t(
-              'Checked recommended models are applied on submit but not copied into the input.',
+              recommendationSource === 'provider'
+                ? 'Checked models are applied on submit but not copied into the input.'
+                : 'Checked recommended models are applied on submit but not copied into the input.',
             )}
           </Text>
         </Box>
-        {firstOtherModelIndex !== 0 && (
-          <Box marginTop={1}>
-            <Text color={theme.text.secondary}>
-              {t('Recommended models')}
-              {recommendationSource === 'provider' && t(' · from the provider')}
-              {recommendationSource === 'fallback' &&
-                t(' · provider list unavailable, showing built-ins')}
-            </Text>
-          </Box>
-        )}
+        <Box marginTop={1}>
+          <Text color={theme.text.secondary}>
+            {recommendationSource === 'provider'
+              ? t('Models · from the provider · {{count}} checked', {
+                  count: String(selectedRecommendationKeys.length),
+                })
+              : t('Recommended models')}
+            {recommendationSource === 'fallback' &&
+              t(' · provider list unavailable, showing built-ins')}
+          </Text>
+        </Box>
         <Box marginTop={0} flexDirection="column">
           <Text color={theme.text.secondary}>{t('Search')}</Text>
           <TextInput
@@ -511,35 +540,26 @@ function ModelIdsStep({
                 : isSelected
                   ? theme.text.accent
                   : theme.text.primary;
-              const showOtherModelsHeading =
-                firstOtherModelIndex !== -1 &&
-                modelIndex >= firstOtherModelIndex &&
-                (visibleIndex === 0 || modelIndex === firstOtherModelIndex);
               return (
-                <Fragment key={item.key}>
-                  {showOtherModelsHeading && (
-                    <Box marginTop={1}>
-                      <Text color={theme.text.secondary}>
-                        {t('Other models from the provider')}
-                      </Text>
-                    </Box>
-                  )}
-                  <Box alignItems="flex-start">
-                    <Box minWidth={4} flexShrink={0}>
-                      <Text color={textColor}>
-                        {isSelected ? ICON.RADIO_FILLED : ICON.CIRCLE_EMPTY}
-                      </Text>
-                    </Box>
-                    <Box flexGrow={1}>
-                      <Text color={textColor}>{item.label}</Text>
-                    </Box>
+                <Box key={item.key} alignItems="flex-start">
+                  <Box minWidth={4} flexShrink={0}>
+                    <Text color={textColor}>
+                      {isSelected ? ICON.RADIO_FILLED : ICON.CIRCLE_EMPTY}
+                    </Text>
                   </Box>
-                </Fragment>
+                  <Box flexGrow={1}>
+                    <Text color={textColor}>{item.label}</Text>
+                  </Box>
+                </Box>
               );
             })
           ) : (
             <Text color={theme.text.secondary}>
-              {t('No recommended models match.')}
+              {t(
+                recommendationSource === 'provider'
+                  ? 'No models match.'
+                  : 'No recommended models match.',
+              )}
             </Text>
           )}
         </Box>
@@ -551,7 +571,9 @@ function ModelIdsStep({
         <Box marginTop={1}>
           <Text color={theme.text.secondary}>
             {t(
-              'Enter to submit, ↑↓/Tab to switch input, search, and recommendations, Space to toggle recommendations, Esc to go back',
+              recommendationSource === 'provider'
+                ? 'Enter to submit, ↑↓/Tab to switch input, search, and models, Space to toggle models, Esc to go back'
+                : 'Enter to submit, ↑↓/Tab to switch input, search, and recommendations, Space to toggle recommendations, Esc to go back',
             )}
           </Text>
         </Box>
@@ -561,6 +583,11 @@ function ModelIdsStep({
 
   return (
     <Box marginTop={1} flexDirection="column">
+      {recommendationSource === 'fallback' && config.uiGroup === 'custom' && (
+        <Text color={theme.text.secondary}>
+          {t('Could not list models. Enter model IDs manually.')}
+        </Text>
+      )}
       <Box marginTop={1}>
         <Text color={theme.text.secondary}>
           {defaultIds
@@ -602,6 +629,12 @@ function DiscoveringModelIdsStep({
   } | null>(null);
   const baseUrl = flow.state.baseUrl;
   const apiKey = flow.state.apiKey;
+  const protocol =
+    flow.state.protocol === AuthType.USE_ANTHROPIC
+      ? 'anthropic'
+      : flow.state.wireApi === 'responses'
+        ? 'openai-responses'
+        : 'openai';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -613,6 +646,8 @@ function DiscoveringModelIdsStep({
       apiKey,
       staticModels: builtInModels,
       signal: controller.signal,
+      protocol,
+      ...(config.uiGroup === 'custom' ? { maxRedirects: 0 } : {}),
     }).then((models) => {
       if (active) {
         setSnapshot({
@@ -626,7 +661,7 @@ function DiscoveringModelIdsStep({
       active = false;
       controller.abort();
     };
-  }, [apiKey, baseUrl, config.models]);
+  }, [apiKey, baseUrl, config.models, config.uiGroup, protocol]);
 
   if (!snapshot) {
     return (
@@ -777,7 +812,11 @@ function ReviewStep({ flow }: { flow: ProviderSetupFlow }): React.JSX.Element {
         </Text>
       </Box>
       <Box marginTop={1}>
-        <Text>{flow.state.previewJson}</Text>
+        {flow.state.previewError ? (
+          <Text color={theme.status.error}>{flow.state.previewError}</Text>
+        ) : (
+          <Text>{flow.state.previewJson}</Text>
+        )}
       </Box>
       <Box marginTop={1}>
         <Text color={theme.text.secondary}>
@@ -878,7 +917,10 @@ export function ProviderSetupSteps({
           <Box marginTop={1}>
             <DescriptiveRadioButtonSelect
               items={items}
-              initialIndex={0}
+              initialIndex={Math.max(
+                0,
+                items.findIndex((item) => item.value === flow.state.protocol),
+              )}
               onSelect={flow.selectProtocol}
               itemGap={1}
             />
@@ -887,6 +929,36 @@ export function ProviderSetupSteps({
         </>
       );
     }
+
+    case 'wireApi':
+      return (
+        <>
+          <Box marginTop={1}>
+            <DescriptiveRadioButtonSelect
+              items={[
+                {
+                  key: 'chat-completions',
+                  title: t('Chat Completions'),
+                  description: t('Standard OpenAI API format (most common)'),
+                  value: 'chat-completions' as ModelWireApi,
+                },
+                {
+                  key: 'responses',
+                  title: t('Responses'),
+                  description: t(
+                    'OpenAI Responses API — streaming reasoning + tool use',
+                  ),
+                  value: 'responses' as ModelWireApi,
+                },
+              ]}
+              initialIndex={flow.state.wireApi === 'responses' ? 1 : 0}
+              onSelect={flow.selectWireApi}
+              itemGap={1}
+            />
+          </Box>
+          <NAV_HINT_SELECT />
+        </>
+      );
 
     case 'baseUrl':
       if (Array.isArray(provider.baseUrl)) {
@@ -906,7 +978,13 @@ export function ProviderSetupSteps({
       return <ApiKeyStep config={provider} flow={flow} />;
 
     case 'models':
-      if (provider.supportsModelDiscovery) {
+      if (
+        provider.supportsModelDiscovery ||
+        (provider.uiGroup === 'custom' &&
+          [AuthType.USE_OPENAI, AuthType.USE_ANTHROPIC].includes(
+            flow.state.protocol,
+          ))
+      ) {
         return <DiscoveringModelIdsStep config={provider} flow={flow} />;
       }
       return <ModelIdsStep config={provider} flow={flow} />;

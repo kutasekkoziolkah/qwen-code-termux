@@ -26,23 +26,27 @@ import { DisableScopeSelectStep } from './steps/DisableScopeSelectStep.js';
 import { AuthenticateStep } from './steps/AuthenticateStep.js';
 import { useConfig } from '../../contexts/ConfigContext.js';
 import {
+  isGatedMcpScope,
+  matchesAnyServerPattern,
+} from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
+import type { MCPServerConfig } from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
+import { MCPOAuthProvider } from '@qwen-code/qwen-code-core/mcp/oauth-provider.js';
+import { MCPOAuthTokenStorage } from '@qwen-code/qwen-code-core/mcp/oauth-token-storage.js';
+import { mcpServerRequiresOAuth } from '@qwen-code/qwen-code-core/tools/mcp-client.js';
+import type { DiscoveredMCPPrompt } from '@qwen-code/qwen-code-core/tools/mcp-client.js';
+import {
   getMCPServerStatus,
   removeMCPServerStatus,
   addMCPStatusChangeListener,
   removeMCPStatusChangeListener,
-  mcpServerRequiresOAuth,
   MCPServerStatus,
-  DiscoveredMCPTool,
-  MCPOAuthTokenStorage,
-  isGatedMcpScope,
-  type MCPServerConfig,
-  type AnyDeclarativeTool,
-  type DiscoveredMCPPrompt,
-  createDebugLogger,
-  matchesAnyServerPattern,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/mcp-status.js';
+import { DiscoveredMCPTool } from '@qwen-code/qwen-code-core/tools/mcp-tool.js';
+import type { AnyDeclarativeTool } from '@qwen-code/qwen-code-core/tools/tools.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import { loadSettings, SettingScope } from '../../../config/settings.js';
 import { loadMcpApprovals } from '../../../config/mcpApprovals.js';
+import { getDisplayMcpServerConfig } from '../../../config/mcpServers.js';
 import { isToolValid, getToolInvalidReasons } from './utils.js';
 
 const debugLogger = createDebugLogger('MCP_DIALOG');
@@ -159,6 +163,7 @@ export const MCPManagementDialog: React.FC<MCPManagementDialogProps> = ({
         status,
         source,
         config: serverConfig,
+        displayConfig: getDisplayMcpServerConfig(config, name, serverConfig),
         toolCount: serverTools.length,
         invalidToolCount,
         promptCount: serverPrompts.length,
@@ -384,8 +389,12 @@ export const MCPManagementDialog: React.FC<MCPManagementDialogProps> = ({
 
     try {
       setIsLoading(true);
-      const tokenStorage = new MCPOAuthTokenStorage();
-      await tokenStorage.deleteCredentials(selectedServer.name);
+      const authProvider = new MCPOAuthProvider(new MCPOAuthTokenStorage());
+      await authProvider.revokeAndClearCredentials(
+        selectedServer.name,
+        selectedServer.config.oauth,
+        selectedServer.config.httpUrl || selectedServer.config.url,
+      );
       debugLogger.info(
         `Cleared OAuth tokens for server '${selectedServer.name}'`,
       );

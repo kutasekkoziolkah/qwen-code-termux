@@ -79,10 +79,10 @@ The two mid-session tools (`enter_worktree` / `exit_worktree`) are deliberately 
 
 ## What Gets Created
 
-Every Qwen-managed worktree is placed under your project's `.qwen` directory:
+By default, every Qwen-managed worktree is placed under `<repoRoot>/.qwen/worktrees/<slug>/`. You can relocate it to another repository-relative directory via `worktree.root` (see [Settings](#settings)):
 
 ```
-<repoRoot>/.qwen/worktrees/<slug>/         # Working directory
+<repoRoot>/<worktree.root>/<slug>/         # Working directory (default: .qwen/worktrees)
                           ↳ branch worktree-<slug>   # Created off your current branch
 ```
 
@@ -91,7 +91,7 @@ Every Qwen-managed worktree is placed under your project's `.qwen` directory:
 - **Hooks** — the worktree's `core.hooksPath` is automatically pointed at the main repo's `.husky/` (preferred) or `.git/hooks/` so commits inside the worktree still trigger your existing pre-commit / commit-msg hooks.
 - **Optional symlinks** — directories listed in `worktree.symlinkDirectories` (see [Settings](#settings)) are symlinked from the main repo into the new worktree so heavy dirs like `node_modules` can be reused without reinstalling.
 
-The general-purpose worktree path is **not configurable** — it must live under `<repoRoot>/.qwen/worktrees/` so the CLI can find it on restart and on stale-cleanup sweeps. (The unrelated `agents.arena.worktreeBaseDir` setting controls only [Agent Arena](./arena.md) worktrees, which use a separate path tree under `~/.qwen/arena/`.)
+The `worktree.root` path must stay relative to the repository root (absolute paths, `..` traversal, `.git`, `.qwen` directly, and custom-root symlink prefixes are rejected). The unrelated `agents.arena.worktreeBaseDir` setting controls only [Agent Arena](./arena.md) worktrees, which use a separate path tree under `~/.qwen/arena/`.
 
 ## Footer and Status Line
 
@@ -169,7 +169,7 @@ The model is **not** automatically `chdir`'d into the worktree — the reminder 
 
 ## Sub-Agent Isolation
 
-The `agent` tool accepts an optional `isolation: "worktree"` parameter. When set, Qwen Code creates an ephemeral worktree at `<repoRoot>/.qwen/worktrees/agent-<7hex>/` before the sub-agent starts, and:
+The `agent` tool accepts an optional `isolation: "worktree"` parameter. When set, Qwen Code creates an ephemeral worktree under the configured `worktree.root` (default `<repoRoot>/.qwen/worktrees/agent-<7hex>/`) before the sub-agent starts, and:
 
 - **No changes** → the worktree is automatically removed when the agent finishes.
 - **Has changes** → the worktree is preserved; its path and branch are appended to the agent's result, e.g.
@@ -188,15 +188,23 @@ Two constraints:
 
 Ephemeral agent worktrees that survived a crash or `--no-cleanup` shutdown are reaped on every CLI startup, with conservative fail-closed rules:
 
-| Guard                                  | Behavior                                       |
-| -------------------------------------- | ---------------------------------------------- |
-| Slug must match `agent-<7hex>` pattern | Named worktrees you created are never touched. |
-| Directory `mtime` > 30 days            | Newer entries are skipped.                     |
-| Any uncommitted tracked change         | Skip the entry (don't delete).                 |
-| Any commit not reachable from a remote | Skip the entry (don't delete).                 |
-| Any error reading git state            | Skip the entry (don't delete).                 |
+| Guard                                                     | Behavior                                                                                                                                                       |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Slug must match `agent-<7hex>` pattern                    | Other names are never touched. A worktree you named exactly `agent-<7hex>` is indistinguishable from an ephemeral agent worktree and **is** a sweep candidate. |
+| Directory `mtime` > 30 days                               | Newer entries are skipped.                                                                                                                                     |
+| Any uncommitted work — tracked, untracked, or git-ignored | Skip the entry (don't delete). Only disposable build output, symlinks and the session marker are exempt — see the note below.                                  |
+| Any commit not reachable from a remote                    | Skip the entry (don't delete).                                                                                                                                 |
+| Any error reading git state                               | Skip the entry (don't delete).                                                                                                                                 |
 
-Named user worktrees (`enter_worktree` slugs) are **never** auto-cleaned — you keep them around until you ask to remove them.
+Named user worktrees (`enter_worktree` slugs) are never auto-cleaned, with one exception: the reserved `agent-<7hex>` shape, which the sweep cannot tell apart from an ephemeral agent worktree, is reaped after 30 days once it holds no uncommitted content and no unmerged commits. Pick any other name for work you want kept.
+
+The uncommitted-content guard reads `git status --porcelain --untracked-files=normal --ignored=matching`, so even content your ignore rules hide — a `.env`, `.qwen/pr-drafts/` — preserves an aged `agent-<7hex>` worktree. The only exemptions are:
+
+- **Disposable build output** — an _ignored_ entry whose _first_ path segment is `node_modules`, `dist` or `coverage`, so that output and anything git lists under it, a single ignored file included (`!! dist/archive.zip` under a `*.zip` rule). Also an ignored _directory_ nested inside the checkout whose own name is one of those three (a monorepo's `packages/app/node_modules/`) — but only when git collapses the entry _at_ that directory, which needs an ignore rule matching the directory itself (`node_modules/`, or a bare `node_modules`). A rule matching the directory's _contents_ instead (`**/node_modules/*`, or a package-local `node_modules/**`) makes git list the files individually (`!! packages/app/node_modules/x/`), which is not exempt and preserves the checkout. A nested ignored _file_ with one of those names is not build output and still preserves the worktree, so `go test -coverprofile=coverage` writing `packages/app/coverage` keeps the checkout — but nothing stored under a root `dist/`, `coverage/` or `node_modules/` is kept. The same tree left _untracked_, so git says `?? dist/`, is not exempt and preserves the checkout. Note that `??` describes the _rendered entry_, not the absence of a rule: git collapses an untracked parent (`?? packages/`) whenever it holds any non-ignored untracked file, and lists ignored files inside it separately as `!!` at the same time. The usual reasons an entry renders `??` are that no ignore rule reaches it — including a rule whose spelling does not reach that path, since a root `node_modules/**` covers only the root-level tree — or that the rule was committed after the worktree branch was cut.
+- **Symlinks** — removing the checkout unlinks them and never touches what they point at, which is what keeps `worktree.symlinkDirectories` checkouts reapable. A nested value (`tools/cache`) makes git collapse the subtree to a single `?? tools/` entry, so a collapsed directory qualifies only when it holds at least one entry and everything inside it is itself a symlink; one real file beside the links — or an empty directory, which holds no link to speak of — preserves the worktree.
+- **The daemon's `.qwen-session` marker**, as long as git lists it as untracked or ignored. A marker the repository actually tracks is not exempt: an edit to a tracked path is indistinguishable from user work, and `writeWorktreeSessionMarker` overwrites a tracked marker unconditionally, so the daemon itself can be the author of that edit — the preserve then holds until the marker is committed or reverted.
+
+A path git quotes because it contains special characters is not resolved and counts as work.
 
 ## Safety Guards on `exit_worktree action="remove"`
 
@@ -210,12 +218,14 @@ The same three guards apply to the `WorktreeExitDialog → Remove` button.
 
 ## Settings
 
-Two settings shape the general-purpose worktree experience:
+Four settings shape the general-purpose and Web Shell worktree experience:
 
-| Key                               | Type       | Default     | Effect                                                                                                                                                                                                                                                                     |
-| --------------------------------- | ---------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ui.hideBuiltinWorktreeIndicator` | boolean    | `false`     | Hides the built-in `⎇ worktree-… (…)` Footer row. The `worktree` field is still delivered to custom status line scripts. Set to `true` only if your status line already renders the worktree — otherwise you lose all UI affordance.                                       |
-| `worktree.symlinkDirectories`     | `string[]` | `undefined` | Directories under the main repo to symlink into every general-purpose worktree on creation. Paths are relative to the repo root; absolute paths and any entry containing `..` are rejected. Missing sources and existing destinations are silently skipped (no overwrite). |
+| Key                               | Type       | Default           | Effect                                                                                                                                                                                                                                                                                         |
+| --------------------------------- | ---------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ui.hideBuiltinWorktreeIndicator` | boolean    | `false`           | Hides the built-in `⎇ worktree-… (…)` Footer row. The `worktree` field is still delivered to custom status line scripts. Set to `true` only if your status line already renders the worktree — otherwise you lose all UI affordance.                                                           |
+| `worktree.defaultForNewSessions`  | boolean    | `true`            | Web Shell only: a new session in a trusted Git workspace defaults to Worktree mode in the composer (the worktree is created when the first message is sent). Set to `false` to default to the current branch. Explicit mode selection and the daemon API are unchanged.                        |
+| `worktree.root`                   | string     | `.qwen/worktrees` | Repository-relative directory where general-purpose CLI worktrees and Web Shell session worktrees are created. Rejects absolute paths, `..` traversal, `.git`, `.qwen` directly, and custom-root symlink prefixes.                                                                             |
+| `worktree.symlinkDirectories`     | `string[]` | `undefined`       | Directories under the main repo to symlink into every general-purpose worktree on creation. Paths are relative to the repo root; absolute paths, `..`, `.git`, `.qwen`, and any path overlapping `worktree.root` are rejected. Missing sources and existing destinations are silently skipped. |
 
 Example:
 
@@ -223,16 +233,17 @@ Example:
 // ~/.qwen/settings.json or <repo>/.qwen/settings.json
 {
   "worktree": {
+    "root": ".worktrees",
     "symlinkDirectories": ["node_modules", ".turbo", "dist"],
   },
 }
 ```
 
-Applies to ALL worktree-creation paths: `--worktree` flag, `enter_worktree` tool, and `agent isolation: "worktree"`.
+Applies to ALL worktree-creation paths: `--worktree` flag, `enter_worktree` tool, `agent isolation: "worktree"`, and Web Shell / daemon session worktrees.
 
 Settings unrelated to general worktrees but worth knowing about:
 
-- `agents.arena.worktreeBaseDir` — controls **Agent Arena** worktree placement (default `~/.qwen/arena`). Does not affect general-purpose worktrees, which always live under `<repoRoot>/.qwen/worktrees/`.
+- `agents.arena.worktreeBaseDir` — controls **Agent Arena** worktree placement (default `~/.qwen/arena`). Does not affect general-purpose worktrees, which use `worktree.root` (default `<repoRoot>/.qwen/worktrees/`).
 
 There is no schema for `worktree.sparsePaths` yet — that's a roadmap item (see [Limitations](#limitations)).
 
@@ -251,7 +262,7 @@ There is no schema for `worktree.sparsePaths` yet — that's a roadmap item (see
 Refuses to run when:
 
 - The CLI is not in a git repository.
-- The current working directory is already inside `.qwen/worktrees/` (no nested worktrees).
+- The current working directory is already inside a linked git worktree or the configured `worktree.root` (no nested worktrees).
 
 ### `exit_worktree`
 
@@ -342,4 +353,4 @@ Check `<chatsDir>/<sessionId>.worktree.json` exists. The CLI deletes the sidecar
 This is the session-ownership guard. Resume the original session and exit from there, or run the suggested `git worktree remove …` command manually.
 
 **Stale `agent-<hex>` worktrees keep piling up.**
-The 30-day cutoff is conservative; sweep manually with `git worktree list && git worktree remove <path>`, or wait — the next CLI startup after the 30-day mark will reap them as long as they are clean and pushed.
+The 30-day cutoff is conservative; sweep manually with `git worktree list && git worktree remove <path>`, or wait — the next CLI startup after the 30-day mark will reap them as long as they hold no uncommitted work (tracked, untracked, or git-ignored beyond disposable build output and symlinks) and no unmerged commits. Run with `--debug` and grep for `cleanupStaleAgentWorktrees: keeping` to see which entry the sweep refused and why, or `worktreeHasWork: waiving` to see which entries authorized a removal and under which exemption.

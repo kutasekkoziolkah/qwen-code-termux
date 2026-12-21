@@ -3,10 +3,12 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { MCPServerStatus, type McpClient } from '@qwen-code/qwen-code-core';
+import type { McpClient } from '@qwen-code/qwen-code-core';
+import { MCPServerStatus } from '@qwen-code/qwen-code-core/tools/mcp-status.js';
 import { appEvents } from '../../utils/events.js';
 import { useConfigInitMessage } from './useConfigInitMessage.js';
 

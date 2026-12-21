@@ -7,29 +7,49 @@
  * - Code fences must be closed/reopened across chunk boundaries
  */
 
-const CHUNK_LIMIT = 4000;
+export const FEISHU_CHUNK_LIMIT = 4000;
 
 /**
  * Split markdown into segments so that each segment contains at most one table.
  * This avoids Feishu card rendering issues when a single markdown element
  * contains a table followed by other content.
  */
-function splitByTables(text: string): string[] {
+export function splitByTables(text: string): string[] {
   const lines = text.split('\n');
   const segments: string[] = [];
   let current: string[] = [];
   let inTable = false;
-  let inCode = false;
+  let codeFence: { marker: string; length: number } | undefined;
 
   for (const line of lines) {
-    // Track code fences (parity-based to handle inline code on same line)
-    if ((line.match(/```/g) || []).length % 2 === 1) {
-      inCode = !inCode;
+    const fenceLine = codeFence
+      ? line
+      : line.replace(
+          /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ \txX]\][ \t]+)?)+/,
+          '',
+        );
+    const fence = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(
+      fenceLine.replace(/\r$/, ''),
+    );
+    if (codeFence) {
+      if (
+        fence &&
+        fence[1]![0] === codeFence.marker &&
+        fence[1]!.length >= codeFence.length &&
+        !fence[2]!.trim()
+      ) {
+        codeFence = undefined;
+      }
       current.push(line);
       continue;
     }
-
-    if (inCode) {
+    if (fence && (fence[1]![0] === '~' || !fence[2]!.includes('`'))) {
+      if (inTable) {
+        segments.push(current.join('\n'));
+        current = [];
+        inTable = false;
+      }
+      codeFence = { marker: fence[1]![0]!, length: fence[1]!.length };
       current.push(line);
       continue;
     }
@@ -201,12 +221,27 @@ export function extractTitle(text: string): string {
   return cleaned || 'Qwen Code';
 }
 
+function safeUtf16SliceEnd(value: string, end: number): number {
+  if (end <= 0 || end >= value.length) return end;
+  const previous = value.charCodeAt(end - 1);
+  const next = value.charCodeAt(end);
+  return previous >= 0xd800 &&
+    previous <= 0xdbff &&
+    next >= 0xdc00 &&
+    next <= 0xdfff
+    ? end - 1
+    : end;
+}
+
 /**
  * Split long text into chunks that fit within Feishu's message size limit.
  * Handles code fence boundaries across chunks.
  */
-export function splitChunks(text: string): string[] {
-  if (!text || text.length <= CHUNK_LIMIT) {
+export function splitChunks(
+  text: string,
+  chunkLimit = FEISHU_CHUNK_LIMIT,
+): string[] {
+  if (!text || text.length <= chunkLimit) {
     return [text];
   }
 
@@ -229,10 +264,7 @@ export function splitChunks(text: string): string[] {
 
     // Reserve space for closing fence when inside a code block
     const reserve = willBeInCode ? fenceLine.length + 1 : 0;
-    if (
-      buf.length + line.length + 1 + reserve > CHUNK_LIMIT &&
-      buf.length > 0
-    ) {
+    if (buf.length + line.length + 1 + reserve > chunkLimit && buf.length > 0) {
       if (inCode) {
         buf += '\n```';
       }
@@ -250,11 +282,17 @@ export function splitChunks(text: string): string[] {
     // code line that left the buffer within three characters of the limit
     // passed this loop untouched and was then flushed at CHUNK_LIMIT + 1, over
     // the very limit this function exists to enforce.
-    const budget = willBeInCode ? CHUNK_LIMIT - '\n```'.length : CHUNK_LIMIT;
+    const budget = willBeInCode ? chunkLimit - '\n```'.length : chunkLimit;
     while (buf.length > budget) {
-      const maxSlice = inCode ? CHUNK_LIMIT - '\n```'.length - 1 : CHUNK_LIMIT;
-      let piece = buf.slice(0, maxSlice);
-      buf = buf.slice(maxSlice);
+      const maxSlice = inCode ? chunkLimit - '\n```'.length - 1 : chunkLimit;
+      const sliceEnd = safeUtf16SliceEnd(buf, maxSlice);
+      if (sliceEnd <= 0) {
+        throw new RangeError(
+          'chunk limit cannot contain one Unicode character',
+        );
+      }
+      let piece = buf.slice(0, sliceEnd);
+      buf = buf.slice(sliceEnd);
       if (inCode) {
         piece += '\n```';
         buf = fenceLine + '\n' + buf;

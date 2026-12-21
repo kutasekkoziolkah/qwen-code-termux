@@ -5,9 +5,13 @@
  */
 
 import type React from 'react';
-import { useEffect, useRef } from 'react';
-import { Box, type DOMElement } from 'ink';
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { Box, Text, measureElement, type DOMElement } from 'ink';
 import { MainContent } from '../components/MainContent.js';
+import {
+  ScrollContext,
+  type ScrollActions,
+} from '../contexts/ScrollContext.js';
 import { UpdateNotification } from '../components/UpdateNotification.js';
 import { DialogManager } from '../components/DialogManager.js';
 import { Composer } from '../components/Composer.js';
@@ -19,22 +23,49 @@ import { AgentChatView } from '../components/agent-view/AgentChatView.js';
 import { AgentComposer } from '../components/agent-view/AgentComposer.js';
 import { LiveAgentPanel } from '../components/background-view/LiveAgentPanel.js';
 import { getLiveAgentPanelVpMaxRows } from '../components/background-view/liveAgentPanelVisibility.js';
+import { ContextMenuOverlay } from '../context-menu/ContextMenuOverlay.js';
 import { useUIState } from '../contexts/UIStateContext.js';
 import { useUIActions } from '../contexts/UIActionsContext.js';
 import { useAgentViewState } from '../contexts/AgentViewContext.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { StreamingState } from '../types.js';
+import { useStatusLinePreviewHeight } from '../hooks/use-status-line-preview-height.js';
+import { isStatusLineDialogActive } from '../status-line-dialog-active.js';
 import { getStickyTodoMaxVisibleItemsForMode } from '../utils/todoSnapshot.js';
-import { getDialogMaxHeight } from '../utils/layoutUtils.js';
+import {
+  getDialogMaxHeight,
+  getBtwAnswerMaxRows,
+} from '../utils/layoutUtils.js';
+import { theme } from '../semantic-colors.js';
+import { getDialogSurfaceColor } from '../utils/theme-background.js';
+import { DialogSizeProvider } from '../contexts/DialogSizeContext.js';
 
 export const DefaultAppLayout: React.FC = () => {
   const uiState = useUIState();
-  const footerRef = useRef<DOMElement>(null);
-  const { refreshStatic } = useUIActions();
   const { activeView, agents } = useAgentViewState();
+  const isAgentTab = activeView !== 'main' && agents.has(activeView);
+  const showStatusLinePreview =
+    !isAgentTab && isStatusLineDialogActive(uiState);
+  const footerRef = useRef<DOMElement>(null);
+  const composerRef = useRef<DOMElement>(null);
+  const previewHeight = useStatusLinePreviewHeight(showStatusLinePreview);
+  useLayoutEffect(() => {
+    if (showStatusLinePreview && composerRef.current) {
+      previewHeight.measure(measureElement(composerRef.current).height, 0);
+    }
+  });
+  const scrollActionsRef = useRef<ScrollActions | null>(null);
+  const scrollActions = useMemo<ScrollActions>(
+    () => ({
+      scrollBy: (delta: number) => scrollActionsRef.current?.scrollBy(delta),
+      hasScrollableTranscript: () =>
+        scrollActionsRef.current?.hasScrollableTranscript() ?? false,
+    }),
+    [],
+  );
+  const { refreshStatic } = useUIActions();
   const { columns: terminalWidth } = useTerminalSize();
   const hasAgents = agents.size > 0;
-  const isAgentTab = activeView !== 'main' && agents.has(activeView);
   const stickyTodoWidth = Math.min(uiState.mainAreaWidth, 64);
   const stickyTodoMaxVisibleItems = getStickyTodoMaxVisibleItemsForMode(
     uiState.terminalHeight,
@@ -44,7 +75,52 @@ export const DefaultAppLayout: React.FC = () => {
     uiState.terminalHeight,
     uiState.staticExtraHeight,
   );
-  const dialogHeight = uiState.constrainHeight ? dialogMaxHeight : undefined;
+  const constrainDialogHeight =
+    uiState.constrainHeight &&
+    !uiState.auth.isAuthDialogOpen &&
+    !uiState.auth.authError;
+  const dialogHeight = constrainDialogHeight
+    ? Math.max(1, dialogMaxHeight - previewHeight.reservedRows)
+    : undefined;
+  const floatingDialogMaxHeight =
+    uiState.isSettingsDialogOpen ||
+    uiState.isResumeDialogOpen ||
+    uiState.isDeleteDialogOpen
+      ? Math.min(32, dialogMaxHeight)
+      : dialogMaxHeight;
+  const floatingDialog =
+    constrainDialogHeight &&
+    uiState.useTerminalBuffer &&
+    uiState.dialogsVisible &&
+    !showStatusLinePreview &&
+    !uiState.auth.isAuthDialogOpen &&
+    !uiState.auth.authError &&
+    !uiState.auth.isAuthenticating;
+  const fillViewport =
+    uiState.useTerminalBuffer &&
+    (!uiState.dialogsVisible || constrainDialogHeight) &&
+    !uiState.auth.isAuthDialogOpen &&
+    !uiState.auth.authError &&
+    !uiState.auth.isAuthenticating;
+  const dialogWidth = Math.max(
+    1,
+    Math.min(uiState.mainAreaWidth, terminalWidth - 4),
+  );
+  const controlsHeightBeforeDialog = useRef(5);
+  useLayoutEffect(() => {
+    if (!uiState.dialogsVisible && uiState.mainControlsRef.current) {
+      controlsHeightBeforeDialog.current = measureElement(
+        uiState.mainControlsRef.current,
+      ).height;
+    }
+  });
+  // The /btw answer viewport only exists in VP mode. Its ScrollableList arms
+  // SGR mouse tracking (bypassVpGate), which must not happen on the non-VP
+  // main screen where the terminal keeps native scrollback — so the row budget
+  // stays undefined there and the panel renders the whole answer.
+  const btwAnswerMaxRows = uiState.useTerminalBuffer
+    ? getBtwAnswerMaxRows(uiState.terminalHeight)
+    : undefined;
   const shouldShowStickyTodos =
     uiState.stickyTodos !== null &&
     !uiState.dialogsVisible &&
@@ -63,37 +139,100 @@ export const DefaultAppLayout: React.FC = () => {
     }
   }, [activeView, refreshStatic]);
 
+  const inactiveComposer = (
+    <Box
+      height={Math.min(
+        controlsHeightBeforeDialog.current,
+        Math.max(1, uiState.terminalHeight - 2),
+      )}
+      flexDirection="column"
+      justifyContent="flex-end"
+      paddingX={2}
+    >
+      <Box
+        borderStyle="single"
+        borderLeft={false}
+        borderRight={false}
+        borderColor={theme.border.default}
+      >
+        <Text color={theme.text.secondary} wrap="truncate-end">
+          ❯ {!isAgentTab && (uiState.buffer?.lines.at(-1) ?? '')}
+        </Text>
+      </Box>
+    </Box>
+  );
+
   return (
-    <Box flexDirection="column" width={terminalWidth}>
+    <Box
+      flexDirection="column"
+      width={terminalWidth}
+      height={fillViewport ? uiState.terminalHeight : undefined}
+    >
       {isAgentTab ? (
         <>
           {/* Agent view: chat history + agent-specific composer */}
           <AgentChatView agentId={activeView} />
-          <Box flexDirection="column" ref={uiState.mainControlsRef}>
+          {uiState.useTerminalBuffer && <Box flexGrow={1} />}
+          <Box
+            flexDirection="column"
+            flexShrink={0}
+            ref={uiState.mainControlsRef}
+          >
             {!uiState.dialogsVisible && uiState.updateInfo && (
               <UpdateNotification message={uiState.updateInfo.message} />
             )}
-            <AgentComposer key={activeView} agentId={activeView} />
-            <ExitWarning />
-          </Box>
-        </>
-      ) : (
-        <>
-          {/* Main view: conversation history + main composer / dialogs */}
-          <MainContent footerRef={footerRef} />
-          <Box flexDirection="column" ref={uiState.mainControlsRef}>
-            {!uiState.dialogsVisible && uiState.updateInfo && (
-              <UpdateNotification message={uiState.updateInfo.message} />
-            )}
-            {uiState.dialogsVisible ? (
+            <AgentComposer
+              key={activeView}
+              agentId={activeView}
+              active={!uiState.dialogsVisible}
+            />
+            {uiState.dialogsVisible && !floatingDialog && (
               <Box
                 marginX={2}
                 flexDirection="column"
                 width={uiState.mainAreaWidth}
                 height={dialogHeight}
-                overflow={uiState.constrainHeight ? 'hidden' : undefined}
+                overflow={constrainDialogHeight ? 'hidden' : undefined}
               >
                 <DialogManager
+                  statusLineReservedRows={0}
+                  terminalWidth={uiState.terminalWidth}
+                  addItem={uiState.historyManager.addItem}
+                />
+              </Box>
+            )}
+            {floatingDialog && inactiveComposer}
+            <ExitWarning />
+          </Box>
+        </>
+      ) : (
+        <ScrollContext.Provider value={scrollActions}>
+          {/* Main view: conversation history + main composer / dialogs */}
+          <MainContent
+            footerRef={footerRef}
+            scrollActionsRef={scrollActionsRef}
+          />
+          {uiState.useTerminalBuffer && <Box flexGrow={1} />}
+          <Box
+            flexDirection="column"
+            flexShrink={0}
+            ref={uiState.mainControlsRef}
+          >
+            {!uiState.dialogsVisible && uiState.updateInfo && (
+              <UpdateNotification message={uiState.updateInfo.message} />
+            )}
+            {floatingDialog ? (
+              inactiveComposer
+            ) : uiState.dialogsVisible ? (
+              <Box
+                marginX={2}
+                flexDirection="column"
+                width={uiState.mainAreaWidth}
+                height={dialogHeight}
+                overflow={constrainDialogHeight ? 'hidden' : undefined}
+              >
+                <DialogManager
+                  statusLineReservedRows={previewHeight.reservedRows}
                   terminalWidth={uiState.terminalWidth}
                   addItem={uiState.historyManager.addItem}
                 />
@@ -112,11 +251,16 @@ export const DefaultAppLayout: React.FC = () => {
                     <BtwMessage
                       btw={uiState.btwItem.btw}
                       containerWidth={uiState.mainAreaWidth}
+                      maxAnswerRows={btwAnswerMaxRows}
                     />
                   </Box>
                 )}
-                <Composer footerRef={footerRef} />
               </>
+            )}
+            {(!uiState.dialogsVisible || showStatusLinePreview) && (
+              <Box flexDirection="column" flexShrink={0} ref={composerRef}>
+                <Composer footerRef={footerRef} />
+              </Box>
             )}
             <ExitWarning />
             {/*
@@ -129,8 +273,8 @@ export const DefaultAppLayout: React.FC = () => {
               handles the empty-roster case.
 
               The panel renders INSIDE `mainControlsRef` so its rows
-              are picked up by `measureElement` in `AppContainer`'s
-              `controlsHeight` useLayoutEffect — `availableTerminalHeight`
+              are picked up by `useBoxMetrics` in `AppContainer` —
+              `availableTerminalHeight`
               then subtracts the panel's footprint and pending history
               items in MainContent stop racing it for screen real
               estate. (Pre-fix: the panel rendered outside the ref,
@@ -155,11 +299,48 @@ export const DefaultAppLayout: React.FC = () => {
               />
             )}
           </Box>
-        </>
+        </ScrollContext.Provider>
       )}
 
       {/* Tab bar: visible whenever in-process agents exist and input is active */}
       {hasAgents && !uiState.dialogsVisible && <AgentTabBar />}
+
+      {floatingDialog && (
+        <Box
+          position="absolute"
+          top={0}
+          left={0}
+          width={terminalWidth}
+          height={uiState.terminalHeight}
+          alignItems="center"
+          justifyContent="center"
+        >
+          <Box
+            flexDirection="column"
+            width={dialogWidth}
+            maxHeight={floatingDialogMaxHeight}
+            overflow="hidden"
+            // Ink fills the box with unstyled spaces for the default color,
+            // keeping the overlay opaque in NO_COLOR and native themes too.
+            backgroundColor={getDialogSurfaceColor() ?? 'default'}
+          >
+            <DialogSizeProvider
+              value={{ columns: dialogWidth, rows: floatingDialogMaxHeight }}
+            >
+              <DialogManager
+                terminalWidth={dialogWidth}
+                availableTerminalHeight={floatingDialogMaxHeight}
+                statusLineReservedRows={0}
+                addItem={uiState.historyManager.addItem}
+              />
+            </DialogSizeProvider>
+          </Box>
+        </Box>
+      )}
+
+      {/* Right-click context menu: absolutely-positioned overlay, drawn last
+          so it paints over the transcript. Renders nothing while closed. */}
+      <ContextMenuOverlay />
     </Box>
   );
 };

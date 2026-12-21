@@ -22,8 +22,10 @@ vi.mock('./utils/updateCheck.js', () => ({
 vi.mock('./handleAutoUpdate.js', () => ({ handleAutoUpdate }));
 vi.mock('../utils/installationInfo.js', () => ({ getInstallationInfo }));
 vi.mock('./standalone-update.js', () => ({ performStandaloneUpdate }));
-vi.mock('../utils/stdioHelpers.js', () => ({ writeStderrLine }));
-vi.mock('../i18n/index.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
+  writeStderrLine,
+}));
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   t: (message: string, params?: Record<string, string | number>) =>
     params
       ? message.replace(/\{\{(\w+)\}\}/g, (match, name) =>
@@ -138,6 +140,58 @@ describe('updateBeforeRelaunch', () => {
     );
     expect(writeStderrLine).toHaveBeenCalledWith(
       'Update downloaded. It will be applied after you exit this session.',
+    );
+  });
+
+  it('reports a busy updater without relaunching the old version', async () => {
+    getInstallationInfo.mockReturnValue({
+      isStandalone: true,
+      standaloneDir: '/qwen',
+    });
+    performStandaloneUpdate.mockRejectedValue(
+      Object.assign(new Error('Another update is already in progress'), {
+        code: 'QWEN_UPDATE_IN_PROGRESS',
+      }),
+    );
+
+    await expect(updateBeforeRelaunch(settings, '/repo', true)).resolves.toBe(
+      false,
+    );
+    expect(writeStderrLine.mock.calls).toEqual([
+      ['Update available'],
+      ['An update is already in progress. Restart Qwen Code when it finishes.'],
+    ]);
+  });
+
+  it('surfaces the real error when a standalone update throws', async () => {
+    const pendingSwapMessage =
+      'A previous update left a pending swap at /qwen.new. ' +
+      'If no qwen-update.bat process is running, remove the pending swap and .qwen-update.lock, then try again.';
+    getInstallationInfo.mockReturnValue({
+      isStandalone: true,
+      standaloneDir: '/qwen',
+    });
+    performStandaloneUpdate.mockRejectedValue(new Error(pendingSwapMessage));
+
+    await expect(updateBeforeRelaunch(settings, '/repo', true)).resolves.toBe(
+      true,
+    );
+    // Full rendered literal, not stringContaining: a catch that printed
+    // error.message alone would still contain the pending-swap text while
+    // dropping the remediation half this message exists to carry.
+    expect(writeStderrLine).toHaveBeenCalledWith(
+      `Automatic update failed: ${pendingSwapMessage}. Re-run the installer to update manually.`,
+    );
+  });
+
+  it('surfaces the real error when the update check throws unexpectedly', async () => {
+    checkForUpdatesDetailed.mockRejectedValue(new Error('registry boom'));
+
+    await expect(updateBeforeRelaunch(settings, '/repo', true)).resolves.toBe(
+      true,
+    );
+    expect(writeStderrLine).toHaveBeenCalledWith(
+      'Automatic update failed: registry boom. Re-run the installer to update manually.',
     );
   });
 });

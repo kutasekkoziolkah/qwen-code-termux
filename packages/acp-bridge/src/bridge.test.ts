@@ -4,39 +4,41 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { afterEach, describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, onTestFinished, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { format } from 'node:util';
 import {
+  AGENT_METHODS,
   AgentSideConnection,
+  ClientSideConnection,
   PROTOCOL_VERSION,
   RequestError,
-  ndJsonStream,
 } from '@agentclientprotocol/sdk';
 import type {
   Agent,
-  InitializeResponse,
   LoadSessionResponse,
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
-  ResumeSessionResponse,
   RequestPermissionResponse,
 } from '@agentclientprotocol/sdk';
 import {
   BranchWhilePromptActiveError,
+  CdWhilePromptActiveError,
   InvalidClientIdError,
-  BridgeChannelQuarantinedError,
+  InvalidRewindTargetError,
   InvalidPermissionOptionError,
   InvalidSessionMetadataError,
-  InvalidSessionScopeError,
+  McpAuthenticationInProgressError,
   NOT_CURRENTLY_GENERATING_CANCEL_MESSAGE,
   PromptDeadlineExceededError,
   PromptQueueFullError,
-  RestoreInProgressError,
+  SessionLimitExceededError,
   SessionShellClientRequiredError,
   SessionShellDisabledError,
   SessionBusyError,
@@ -45,9 +47,11 @@ import {
   WorkspaceMismatchError,
 } from './bridgeErrors.js';
 import type { StandaloneSessionSpawnError } from './bridgeErrors.js';
-import { MAX_WORKSPACE_PATH_LENGTH } from './workspacePaths.js';
+import { SessionRetirementLedger } from './session-retirement.js';
 import {
   DAEMON_OWNED_STANDALONE_CREATION_KEY,
+  SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX,
+  SCHEDULED_TASK_RUN_SOURCE_TYPE,
   SESSION_SOURCE_META_KEY,
 } from './session-source.js';
 import {
@@ -55,6 +59,8 @@ import {
   extractErrorMessage,
   extractErrorCode,
 } from './bridge.js';
+import { NdJsonQueueLimitError } from './ndJsonStream.js';
+import { BridgeClient } from './bridgeClient.js';
 import {
   BridgeChannelClosedError,
   BridgeTimeoutError,
@@ -70,20 +76,24 @@ import type { ChannelFactory } from './channel.js';
 import type {
   BridgeOptions,
   BridgeFreshSessionAdmissionContext,
+  BridgeRuntimeEpochSource,
   BridgeTelemetry,
 } from './bridgeOptions.js';
 import { createInMemoryChannel } from './inMemoryChannel.js';
-import { EventBus, type BridgeEvent } from './eventBus.js';
-import { TurnBoundaryCompactionEngine } from './compactionEngine.js';
+import { createTranscriptHookLifecycleUpdate } from './transcript-replay.js';
 import {
-  JOURNAL_GROWTH_HARD_CAP_BYTES,
-  type JournalGrowthSessionLimit,
-} from './replayWindowLimits.js';
+  EventBus,
+  DEFAULT_RING_MAX_BYTES,
+  MAX_RING_MAX_BYTES,
+  type BridgeEvent,
+} from './eventBus.js';
+import { TurnBoundaryCompactionEngine } from './compactionEngine.js';
 import {
   ACTIVE_WORK_HEARTBEAT_INTERVAL_MS,
   ACTIVE_WORK_CLOSE_TIMEOUT_MS,
   ACTIVE_WORK_HEARTBEAT_META_KEY,
   ACTIVE_WORK_HEARTBEAT_VERSION,
+  SESSION_RETIREMENT_RECEIPT_META_KEY,
   ACTIVE_WORK_HOLD_CATEGORIES,
   ACTIVE_WORK_LEGACY_HOLD_CATEGORIES,
   ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM,
@@ -93,18 +103,36 @@ import {
   ACTIVE_WORK_STALE_INTERVALS,
   CHANNEL_LIVENESS_META_KEY,
   CHANNEL_LIVENESS_VERSION,
-  gradeActiveWorkCoverage,
   CHANNEL_STARTUP_PROFILE_META_KEY,
   CHANNEL_STARTUP_PROFILE_VERSION,
+  DAEMON_SUPPRESS_WORKTREE_CONTEXT_RESTORE_META_KEY,
+  DAEMON_DEFER_AUTOMATIC_WORK_UNTIL_CWD_RESTORE_META_KEY,
+  DAEMON_EXPECTED_APPROVAL_MODE_META_KEY,
+  DAEMON_APPROVAL_MODE_BEFORE_START_META_KEY,
   DAEMON_MODEL_PROMPT_META_KEY,
+  SESSION_INITIAL_CWD_META_KEY,
   WORKTREE_MCP_DEFER_META_KEY,
   LOAD_REPLAY_HIDE_INHERITED_META_KEY,
+  SESSION_MODEL_PERSIST_DEFAULT_META_KEY,
+  REQUESTED_SESSION_ID_META_KEY,
+  SESSION_INITIALIZATION_DEADLINE_META_KEY,
+  MID_TURN_QUEUE_DRAIN_METHOD,
+  PROMPT_CANCEL_METHOD,
+  PROMPT_CANCEL_REASON_META_KEY,
+  TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD,
+  TODO_STOP_GUARD_QUEUE_RELEASE_METHOD,
+  ACTIVE_WORK_CLOSE_RETRY_BASE_MS,
+  ACTIVE_WORK_CLOSE_RETRY_CEILING_MS,
+  activeWorkCloseRetryDelayMs,
+  sessionCloseDrainBudgetMs,
 } from './bridgeTypes.js';
 import {
+  CHANNEL_LIVENESS_BUSY_EXTENSION_LIMIT,
   CHANNEL_LIVENESS_INTERVAL_MS,
   CHANNEL_LIVENESS_PROBE_TIMEOUT_MS,
   CHANNEL_LIVENESS_TIMEOUT_CODE,
 } from './channel-liveness.js';
+import { sampleChannelProcess } from './channel-process-sample.js';
 import {
   ApprovalMode,
   SESSION_ARTIFACT_PERSISTENCE_VERSION,
@@ -113,6 +141,9 @@ import {
   ToolNames,
   TURN_RESULT_CODE_TEXT_TRUNCATED,
   TURN_RESULT_TEXT_MAX_CHARS,
+  upsertSessionPr,
+  writeSessionPrs,
+  type SessionPr,
 } from '@qwen-code/qwen-code-core';
 import {
   FakeAgent,
@@ -124,34 +155,488 @@ import {
   SESS_A,
 } from './internal/testUtils.js';
 import {
+  deferred,
+  seedRewindTarget,
+  recordNewSessionEvents,
+  advanceRestoreDeadline,
+  sendActiveWorkSnapshot,
+  activeWorkCloseImpl,
+  activeWorkInitializeResponse,
+  channelLivenessInitializeResponse,
+  agentHold,
+  shellHold,
+  reportingGrade,
+} from './internal/bridge-test-helpers.js';
+import {
   SessionArtifactAuthorizationError,
   SessionArtifactStore,
 } from './sessionArtifacts.js';
 import { SessionAttachmentStore } from './sessionAttachments.js';
 import { MultiClientPermissionMediator } from './permissionMediator.js';
-import {
-  REQUESTED_SESSION_ID_META_KEY,
-  MID_TURN_QUEUE_DRAIN_METHOD,
-  MID_TURN_RECONCILIATION_RING_SIZE,
-  PROMPT_CANCEL_METHOD,
-  TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD,
-  TODO_STOP_GUARD_QUEUE_RELEASE_METHOD,
-  sessionCloseDrainBudgetMs,
-} from './bridgeTypes.js';
 
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
+// The wiring tests below control the process snapshot deterministically;
+// every other test in this file runs channels without a pid, where the real
+// sampler returns undefined anyway.
+vi.mock('./channel-process-sample.js', () => ({
+  sampleChannelProcess: vi.fn(() => undefined),
+}));
+
+describe('authoritative rewind replay', () => {
+  it.each(['complete', 'partial', 'repeated cursor', 'oversized'] as const)(
+    'recovers a paged restore before rewind only with a complete bounded prefix: %s',
+    async (failure) => {
+      const nativeRewind = vi.fn(() => ({
+        targetTurnIndex: 1,
+        filesChanged: [],
+        filesFailed: [],
+      }));
+      const frame = (name: string, id: number): BridgeEvent => ({
+        v: 1,
+        id,
+        type: 'session_update',
+        data: {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: name },
+          _meta: { promptId: `daemon-${name}` },
+        },
+      });
+      const handle = makeChannel({
+        loadSessionImpl: () => ({
+          _meta: {
+            'qwen.session.loadReplay': {
+              v: 1,
+              hasMore: true,
+              anchorRecordId: 'record-A',
+              updates: [
+                {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'A' },
+                  _meta: { promptId: 'daemon-A' },
+                },
+              ],
+            },
+          },
+        }),
+        extMethodImpl: (method, params) => {
+          if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots)
+            return {
+              snapshots: [
+                {
+                  promptId: 'native-A',
+                  daemonPromptId: 'daemon-A',
+                  turnIndex: 1,
+                },
+              ],
+            };
+          if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
+            if (!params['cursor'])
+              return {
+                v: 1,
+                sessionId: SESS_A,
+                events: [
+                  frame(
+                    failure === 'oversized' ? 'x'.repeat(10_000) : 'ROOT',
+                    1,
+                  ),
+                ],
+                nextCursor: 'next',
+                hasMore: true,
+              };
+            return {
+              v: 1,
+              sessionId: SESS_A,
+              events: [frame('A', 2)],
+              hasMore: failure === 'repeated cursor',
+              nextCursor: 'next',
+              ...(failure === 'partial' ? { partial: true } : {}),
+            };
+          }
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind)
+            return nativeRewind();
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        compactedReplayMaxBytes: 4096,
+      });
+      try {
+        const session = await bridge.loadSession({
+          sessionId: SESS_A,
+          workspaceCwd: WS_A,
+          historyPageSize: 1,
+          historyReplay: 'response',
+        });
+        const before = bridge.getSessionReplaySnapshot(session.sessionId);
+        const result = bridge.rewindSession(session.sessionId, {
+          promptId: 'native-A',
+        });
+        if (failure === 'complete') {
+          await result;
+          expect(nativeRewind).toHaveBeenCalledOnce();
+          const replay = bridge.getSessionReplaySnapshot(session.sessionId);
+          expect(JSON.stringify(replay)).toContain('ROOT');
+          expect(JSON.stringify(replay)).not.toContain('daemon-A');
+        } else {
+          await expect(result).rejects.toBeInstanceOf(InvalidRewindTargetError);
+          expect(nativeRewind).not.toHaveBeenCalled();
+          expect(bridge.getSessionReplaySnapshot(session.sessionId)).toEqual(
+            before,
+          );
+        }
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+  it.each([
+    { partial: true },
+    { replayError: 'persisted replay read failed' },
+    { hasMore: true, anchorRecordId: 'older-record' },
+  ])(
+    'refuses an incomplete restored replay before native mutation: %j',
+    async (flags) => {
+      const nativeRewind = vi.fn();
+      const handle = makeChannel({
+        loadSessionImpl: () => ({
+          _meta: {
+            'qwen.session.loadReplay': {
+              v: 1,
+              ...flags,
+              updates: [
+                {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'restored A' },
+                  _meta: { promptId: 'daemon-A' },
+                },
+              ],
+            },
+          },
+        }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
+            return {
+              snapshots: [
+                {
+                  promptId: 'native-A',
+                  daemonPromptId: 'daemon-A',
+                  turnIndex: 0,
+                },
+              ],
+            };
+          }
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind)
+            nativeRewind();
+          return {};
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const session = await bridge.loadSession({
+          sessionId: SESS_A,
+          workspaceCwd: WS_A,
+          historyReplay: 'response',
+        });
+        const before = bridge.getSessionReplaySnapshot(session.sessionId);
+        expect(JSON.stringify(before)).toContain('restored A');
+        await expect(
+          bridge.rewindSession(session.sessionId, { promptId: 'native-A' }),
+        ).rejects.toBeInstanceOf(InvalidRewindTargetError);
+        expect(nativeRewind).not.toHaveBeenCalled();
+        expect(bridge.getSessionReplaySnapshot(session.sessionId)).toEqual(
+          before,
+        );
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  it.each([{ filesFailed: [] }, { filesFailed: ['locked.txt'] }])(
+    'replaces cached suffixes after conversation rewind (filesFailed=$filesFailed)',
+    async ({ filesFailed }) => {
+      let remaining = ['ROOT', 'A', 'B', 'C'];
+      const handle = makeChannel({
+        extMethodImpl: (method, params) => {
+          if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
+            return {
+              snapshots: remaining.map((name, turnIndex) => ({
+                promptId: `native-${name}`,
+                daemonPromptId: `daemon-${name}`,
+                turnIndex,
+              })),
+            };
+          }
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind) {
+            const name = String(params['promptId']).replace('native-', '');
+            const targetTurnIndex = remaining.indexOf(name);
+            remaining = remaining.slice(0, targetTurnIndex);
+            return { targetTurnIndex, filesChanged: [], filesFailed };
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        for (const name of remaining) {
+          await bridge.sendPrompt(
+            session.sessionId,
+            {
+              sessionId: session.sessionId,
+              prompt: [
+                { type: 'text', text: name },
+                {
+                  type: 'resource_link',
+                  uri: `file:///tmp/${name}`,
+                  name: `${name}.txt`,
+                },
+              ],
+            },
+            undefined,
+            { promptId: `daemon-${name}` },
+          );
+          if (name === 'A') {
+            for (const source of [
+              'background_notification',
+              'mid_turn_message_injected',
+            ]) {
+              await handle.agentConnection.sessionUpdate({
+                sessionId: session.sessionId,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: source },
+                  _meta: {
+                    promptId: 'daemon-A',
+                    source,
+                    qwenDiscreteMessage: true,
+                  },
+                },
+              });
+            }
+          }
+        }
+        const beforeId = bridge.getSessionLastEventId(session.sessionId);
+        const abort = new AbortController();
+        const nextRewind = (async () => {
+          for await (const event of bridge.subscribeEvents(session.sessionId, {
+            signal: abort.signal,
+          })) {
+            if (event.type === 'session_rewound') return event;
+          }
+          throw new Error('rewind event missing');
+        })();
+        const response = await bridge.rewindSession(session.sessionId, {
+          promptId: 'native-B',
+        });
+        expect(response.rewound).toBe(filesFailed.length === 0);
+        const first = await nextRewind;
+        abort.abort();
+        expect(first.id).toBeGreaterThan(beforeId);
+        const firstId = first.id!;
+        const firstData = first.data as {
+          replay: BridgeEvent[];
+          daemonPromptId: string;
+        };
+        expect(firstData.daemonPromptId).toBe('daemon-B');
+        expect(firstData.replay.length).toBeGreaterThan(0);
+        expect(
+          firstData.replay.every(
+            (frame) => frame.id !== undefined && frame.id > beforeId,
+          ),
+        ).toBe(true);
+        expect(
+          firstData.replay.every(
+            (frame) => frame.id !== undefined && frame.id < firstId,
+          ),
+        ).toBe(true);
+        const snapshot = bridge.getSessionReplaySnapshot(session.sessionId)!;
+        const cached = [...snapshot.compactedTurns, ...snapshot.liveJournal];
+        expect(cached).toEqual(firstData.replay);
+        const users = (frames: BridgeEvent[]) =>
+          frames
+            .filter((frame) => {
+              const data = frame.data as {
+                update?: {
+                  sessionUpdate?: string;
+                  content?: { text?: string };
+                  _meta?: { source?: string };
+                };
+              };
+              return (
+                data.update?.sessionUpdate === 'user_message_chunk' &&
+                data.update.content?.text &&
+                ![
+                  'background_notification',
+                  'mid_turn_message_injected',
+                ].includes(data.update._meta?.source ?? '')
+              );
+            })
+            .map(
+              (frame) =>
+                (frame.data as { update: { content: { text: string } } }).update
+                  .content.text,
+            );
+        expect(users(cached)).toEqual(['ROOT', 'A']);
+        expect(cached.some((frame) => frame.type === 'session_rewound')).toBe(
+          false,
+        );
+        // Reusing a surviving checkpoint after reseeding must not use stale event IDs.
+        await bridge.rewindSession(session.sessionId, { promptId: 'native-A' });
+        const second = bridge.getSessionReplaySnapshot(session.sessionId)!;
+        expect(
+          users([...second.compactedTurns, ...second.liveJournal]),
+        ).toEqual(['ROOT']);
+        await bridge.rewindSession(session.sessionId, {
+          promptId: 'native-ROOT',
+        });
+        const empty = bridge.getSessionReplaySnapshot(session.sessionId)!;
+        expect(users([...empty.compactedTurns, ...empty.liveJournal])).toEqual(
+          [],
+        );
+        expect(bridge.getSessionLastEventId(session.sessionId)).toBeGreaterThan(
+          firstId,
+        );
+        expect(
+          handle.agent.extMethodCalls.filter(
+            (call) => call.method === SERVE_CONTROL_EXT_METHODS.sessionRewind,
+          ),
+        ).toHaveLength(3);
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  it.each([
+    'missing mapping',
+    'duplicate mapping',
+    'duplicate daemon mapping',
+    'missing target',
+    'duplicate target',
+    'missing cache',
+    'degraded cache',
+    'truncated cache',
+  ])('refuses %s before native mutation', async (failure) => {
+    const nativeRewind = vi.fn(() => ({
+      targetTurnIndex: 0,
+      filesChanged: [],
+      filesFailed: [],
+    }));
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
+          const target = { promptId: 'native-A', daemonPromptId: 'daemon-A' };
+          return {
+            snapshots:
+              failure === 'missing mapping'
+                ? []
+                : failure === 'duplicate mapping'
+                  ? [target, target]
+                  : failure === 'duplicate daemon mapping'
+                    ? [target, { ...target, promptId: 'native-B' }]
+                    : [target],
+          };
+        }
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind)
+          return nativeRewind();
+        return {};
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      for (const name of ['A', 'B']) {
+        await bridge.sendPrompt(
+          session.sessionId,
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: name }],
+          },
+          undefined,
+          {
+            promptId:
+              failure === 'missing target' ? `other-${name}` : `daemon-${name}`,
+          },
+        );
+      }
+      if (failure === 'missing target') {
+        for (const source of [
+          'background_notification',
+          'mid_turn_message_injected',
+        ]) {
+          await handle.agentConnection.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'user_message_chunk',
+              content: { type: 'text', text: source },
+              _meta: {
+                promptId: 'daemon-A',
+                source,
+                qwenDiscreteMessage: true,
+              },
+            },
+          });
+        }
+        await vi.waitFor(() =>
+          expect(
+            JSON.stringify(bridge.getSessionReplaySnapshot(session.sessionId)),
+          ).toContain('mid_turn_message_injected'),
+        );
+      }
+      if (failure === 'duplicate target') {
+        await handle.agentConnection.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: 'duplicate ordinary A' },
+            _meta: { promptId: 'daemon-A' },
+          },
+        });
+        await vi.waitFor(() =>
+          expect(
+            JSON.stringify(bridge.getSessionReplaySnapshot(session.sessionId)),
+          ).toContain('duplicate ordinary A'),
+        );
+      }
+      const before = bridge.getSessionReplaySnapshot(session.sessionId)!;
+      if (
+        failure === 'missing cache' ||
+        failure === 'degraded cache' ||
+        failure === 'truncated cache'
+      ) {
+        const original = EventBus.prototype.snapshotReplay;
+        vi.spyOn(EventBus.prototype, 'snapshotReplay').mockImplementation(
+          function (this: EventBus, mode) {
+            if (failure === 'missing cache') return undefined;
+            const snapshot = original.call(this, mode);
+            if (!snapshot) return snapshot;
+            return failure === 'degraded cache'
+              ? { ...snapshot, degraded: true }
+              : {
+                  ...snapshot,
+                  compactedTurns: [
+                    { id: 0, v: 1, type: 'history_truncated', data: {} },
+                    ...snapshot.compactedTurns,
+                  ],
+                };
+          },
+        );
+      }
+      await expect(
+        bridge.rewindSession(session.sessionId, { promptId: 'native-A' }),
+      ).rejects.toBeInstanceOf(InvalidRewindTargetError);
+      expect(nativeRewind).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+      expect(bridge.getSessionReplaySnapshot(session.sessionId)).toEqual(
+        before,
+      );
+    } finally {
+      vi.restoreAllMocks();
+      await bridge.shutdown();
+    }
   });
-  return { promise, resolve, reject };
-}
+});
 
 describe('sessionCloseDrainBudgetMs', () => {
   it('stays strictly under the outer wait and clamps to >=1ms', () => {
@@ -168,166 +653,351 @@ describe('sessionCloseDrainBudgetMs', () => {
   });
 });
 
-/**
- * Test-local fake of the daemon-wide growth aggregator `runQwenServe` wires
- * every bridge to: one shared provider set plus the register/read pair.
- * Both multi-bridge growth tests share it so they cannot drift into
- * modeling different daemon contracts.
- */
-function makeGrowthAggregator(): {
-  providers: Set<() => readonly JournalGrowthSessionLimit[]>;
-  journalGrowthSessionLimits: () => readonly JournalGrowthSessionLimit[];
-  registerJournalGrowthSessionLimits: (
-    provider: () => readonly JournalGrowthSessionLimit[],
-  ) => () => void;
-} {
-  const providers = new Set<() => readonly JournalGrowthSessionLimit[]>();
-  const journalGrowthSessionLimits =
-    (): readonly JournalGrowthSessionLimit[] => {
-      const limits: JournalGrowthSessionLimit[] = [];
-      for (const provider of providers) limits.push(...provider());
-      return limits;
-    };
-  const registerJournalGrowthSessionLimits = (
-    provider: () => readonly JournalGrowthSessionLimit[],
-  ): (() => void) => {
-    providers.add(provider);
-    return () => {
-      providers.delete(provider);
-    };
-  };
-  return {
-    providers,
-    journalGrowthSessionLimits,
-    registerJournalGrowthSessionLimits,
-  };
-}
-
-/**
- * Captures `session.restore.*` events so the timeout path's observability
- * contract is asserted rather than assumed. These events are the operator's
- * only view of a kill_empty-vs-fence_shared decision and of how a late,
- * non-cancellable restore was cleaned up, so renaming an attribute or dropping
- * an emission has to fail a test.
- */
-function recordRestoreEvents(): {
-  telemetry: BridgeTelemetry;
-  events: Array<{ name: string; attributes: Record<string, unknown> }>;
-  named: (suffix: string) => Array<Record<string, unknown>>;
-} {
-  const events: Array<{ name: string; attributes: Record<string, unknown> }> =
-    [];
-  return {
-    events,
-    named: (suffix) =>
-      events
-        .filter((event) => event.name === `session.restore.${suffix}`)
-        .map((event) => event.attributes),
-    telemetry: {
-      captureContext: () => undefined,
-      runWithContext: async (_captured, fn) => await fn(),
-      withSpan: async (_operation, _attributes, fn) => await fn(),
-      event: (name, attributes) => {
-        if (name.startsWith('session.restore.')) {
-          events.push({ name, attributes: { ...attributes } });
-        }
-      },
-      injectPromptContext: (request) => request,
-    },
-  };
-}
-
-async function advanceRestoreDeadline(timeoutMs: number): Promise<void> {
-  await vi.advanceTimersByTimeAsync(0);
-  await vi.advanceTimersByTimeAsync(timeoutMs);
-}
-
-async function sendActiveWorkSnapshot(
-  handle: { agentConnection: { extNotification: ExtNotificationFn } },
-  seq: number,
-  sessions: Array<{
-    sessionId: string;
-    holds: Array<{ category: string; id: string }>;
-  }>,
-): Promise<void> {
-  await handle.agentConnection.extNotification(
-    ACTIVE_WORK_NOTIFICATION_METHOD,
-    {
-      v: ACTIVE_WORK_HEARTBEAT_VERSION,
-      seq,
-      sessions,
-    },
-  );
-}
-
-type ExtNotificationFn = (
-  method: string,
-  params: Record<string, unknown>,
-) => Promise<void>;
-
-/** A cooperative child: conditional closes succeed, everything else no-ops. */
-const activeWorkCloseImpl = async (method: string) =>
-  method === SERVE_CONTROL_EXT_METHODS.sessionClose
-    ? { closed: true, holds: [] }
-    : {};
-
-function activeWorkInitializeResponse(
-  overrides: Record<string, unknown> = {},
-): InitializeResponse {
-  return {
-    protocolVersion: PROTOCOL_VERSION,
-    agentInfo: { name: 'active-work-agent', version: '0' },
-    authMethods: [],
-    agentCapabilities: {},
-    _meta: {
-      [ACTIVE_WORK_HEARTBEAT_META_KEY]: {
-        v: ACTIVE_WORK_HEARTBEAT_VERSION,
-        intervalMs: ACTIVE_WORK_HEARTBEAT_INTERVAL_MS,
-        categories: [...ACTIVE_WORK_HOLD_CATEGORIES],
-        ...overrides,
-      },
-    },
-  };
-}
-
-function channelLivenessInitializeResponse(): InitializeResponse {
-  return {
-    protocolVersion: PROTOCOL_VERSION,
-    agentInfo: { name: 'channel-liveness-agent', version: '0' },
-    authMethods: [],
-    agentCapabilities: {},
-    _meta: {
-      [CHANNEL_LIVENESS_META_KEY]: { v: CHANNEL_LIVENESS_VERSION },
-    },
-  };
-}
-
-function agentHold(id: string) {
-  return { category: 'agent' as const, id };
-}
-
-function shellHold() {
-  return { category: 'shell' as const, id: 'background-shells' };
-}
-
-/**
- * The grade `/health?deep=1` would report for a single-runtime daemon. The
- * bridge exposes counts rather than a grade (an empty runtime must not vouch
- * for another one's unreported sessions), so tests grade through the same
- * function the route uses instead of reimplementing the collapse.
- */
-function reportingGrade(bridge: {
-  activeWorkCoverage: {
-    total: number;
-    covered: number;
-    onNegotiatedChannel: number;
-  };
-}): 'full' | 'partial' | 'none' {
-  return gradeActiveWorkCoverage(bridge.activeWorkCoverage);
-}
+describe('activeWorkCloseRetryDelayMs', () => {
+  it('keeps the first retry immediate, then backs off to a ceiling', () => {
+    // Literal pin: one unanswered probe must stay immediately retryable,
+    // because that single deferral is the documented recovery for a lost
+    // close response — `recovers a lost close response once nothing local
+    // holds the session` depends on the retry running on the very next
+    // snapshot. A grace of 0 would break that recovery.
+    expect(activeWorkCloseRetryDelayMs(0)).toBeNull();
+    expect(activeWorkCloseRetryDelayMs(1)).toBeNull();
+    expect(activeWorkCloseRetryDelayMs(2)).toBe(
+      ACTIVE_WORK_CLOSE_RETRY_BASE_MS,
+    );
+    expect(activeWorkCloseRetryDelayMs(3)).toBe(
+      ACTIVE_WORK_CLOSE_RETRY_BASE_MS * 2,
+    );
+    // Geometric growth must saturate at the ceiling, not overflow past it.
+    for (const failures of [12, 40, 1_000]) {
+      expect(activeWorkCloseRetryDelayMs(failures)).toBe(
+        ACTIVE_WORK_CLOSE_RETRY_CEILING_MS,
+      );
+    }
+    // A longer run of failures never shortens the deferral.
+    let previous = 0;
+    for (let failures = 0; failures <= 30; failures++) {
+      const delay = activeWorkCloseRetryDelayMs(failures) ?? 0;
+      expect(delay).toBeGreaterThanOrEqual(previous);
+      previous = delay;
+    }
+  });
+});
 
 describe('createAcpSessionBridge', () => {
+  it.each([undefined, 60_000])(
+    'rejects a fractional initialization timeout with restore timeout %s',
+    (sessionRestoreTimeoutMs) => {
+      expect(() =>
+        makeBridge({
+          initializeTimeoutMs: 20.5,
+          ...(sessionRestoreTimeoutMs !== undefined
+            ? { sessionRestoreTimeoutMs }
+            : {}),
+        }),
+      ).toThrow(/positive integer/);
+    },
+  );
+
   describe('active work', () => {
+    it('reports task execution independently of prompts and pending completion holds', async () => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const summary = () => bridge.getSessionSummary(session.sessionId);
+      expect(summary().hasRunningBackgroundTasks).toBeUndefined();
+      const before = bridge.getSessionCatalogVersion().revision;
+      await sendActiveWorkSnapshot(handle, 1, [
+        {
+          sessionId: session.sessionId,
+          holds: [agentHold('a1')],
+          hasRunningBackgroundTasks: true,
+        },
+      ]);
+      expect(summary()).toMatchObject({
+        hasActivePrompt: false,
+        hasRunningBackgroundTasks: true,
+      });
+      expect(bridge.getSessionCatalogVersion().revision).toBeGreaterThan(
+        before,
+      );
+      const runningRevision = bridge.getSessionCatalogVersion().revision;
+      await sendActiveWorkSnapshot(handle, 2, [
+        {
+          sessionId: session.sessionId,
+          holds: [agentHold('a1')],
+          hasRunningBackgroundTasks: false,
+        },
+      ]);
+      expect(summary().hasRunningBackgroundTasks).toBe(false);
+      expect(bridge.activeWork).toBe(true);
+      expect(bridge.getSessionCatalogVersion().revision).toBeGreaterThan(
+        runningRevision,
+      );
+      await sendActiveWorkSnapshot(handle, 1, [
+        {
+          sessionId: session.sessionId,
+          holds: [],
+          hasRunningBackgroundTasks: true,
+        },
+      ]);
+      expect(summary().hasRunningBackgroundTasks).toBe(false);
+      await sendActiveWorkSnapshot(handle, 3, [
+        {
+          sessionId: session.sessionId,
+          holds: [],
+          hasRunningBackgroundTasks: true,
+        },
+      ]);
+      // R1-10/R1-11 pinning (#11768): seq 3 is the headline state — background
+      // tasks running while the session holds nothing. Background activity is
+      // reported through `hasRunningBackgroundTasks` alone; it must not fold
+      // into the holds-derived active-work predicates, the active-work state,
+      // or the busy surface. A guard that suppressed a reported `true` when
+      // `holds` is empty, or a fold of the flag into `entryHasActiveWork` /
+      // `entryHasLocalWork`, would flip these.
+      expect(summary().hasRunningBackgroundTasks).toBe(true);
+      expect(summary().hasActivePrompt).toBe(false);
+      expect(summary().activeWorkState).toBe('idle');
+      expect(bridge.activeWork).toBe(false);
+      await sendActiveWorkSnapshot(handle, 4, []);
+      expect(summary().hasRunningBackgroundTasks).toBe(false);
+      await sendActiveWorkSnapshot(handle, 5, [
+        { sessionId: session.sessionId, holds: [] },
+      ]);
+      expect(summary().hasRunningBackgroundTasks).toBeUndefined();
+      await bridge.shutdown();
+    });
+
+    // R1-17 (#11768): the backgroundTurn disjuncts in branch/fork/rewind
+    // admission and queue callbacks had no test — the existing busy-guard
+    // table only ever produced the busy state with an in-flight prompt. An
+    // admitted background notification turn is a different way to reach the
+    // same guard. The queued-cd table below pins branch, fork and rewind
+    // admission individually, including rejection before entering the queue.
+    // The branchSession and launchSessionForkAgent queue-callback disjuncts
+    // remain masked by their own admission checks and are the
+    // residual R1-17 gap. The side-task term (`concurrentSideTask` in
+    // `session-control-plane.ts`) is a concurrent-release decision and is not
+    // pinned here.
+    const admittedBackgroundTurn = {
+      turnId: 'notification-1',
+      taskId: 'Explore-1',
+      kind: 'agent',
+      sourceTurnId: 'user-1',
+      toolUseId: 'call-1',
+      label: 'Explore',
+      startedAt: 1000,
+    } as const;
+
+    it.each([
+      {
+        operation: 'branch',
+        method: SERVE_CONTROL_EXT_METHODS.sessionBranch,
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.branchSession(sessionId, {}),
+        errorType: BranchWhilePromptActiveError,
+      },
+      {
+        operation: 'rewind',
+        method: SERVE_CONTROL_EXT_METHODS.sessionRewind,
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.rewindSession(sessionId, { promptId: 'prompt-1' }),
+        errorType: SessionBusyError,
+      },
+      {
+        operation: 'fork',
+        method: SERVE_CONTROL_EXT_METHODS.sessionForkAgent,
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.launchSessionForkAgent(sessionId, 'review this'),
+        errorType: SessionBusyError,
+      },
+      {
+        operation: 'cd',
+        method: SERVE_CONTROL_EXT_METHODS.sessionCd,
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.changeSessionCwd(sessionId, { path: WS_B }),
+        errorType: CdWhilePromptActiveError,
+      },
+    ])(
+      'rejects $operation while an admitted background turn is running',
+      async ({ invoke, errorType, method }) => {
+        // R1-3: the error class alone cannot distinguish a synchronous
+        // admission rejection from a post-dispatch refusal — a child-side
+        // busy answer is mapped into SessionBusyError too. Each arm wires an
+        // ext-method impl that throws for the operation's own method, so a
+        // change that moves the busy check after the child dispatch fails
+        // twice over: the call is recorded on the fake agent and the
+        // operation rejects with the impl's error instead of the guard's.
+        const handle = makeChannel({
+          extMethodImpl: (calledMethod) => {
+            if (calledMethod === method) {
+              throw new Error('mutation must not reach a busy session');
+            }
+            return {};
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await expect(
+          handle.agentConnection.extMethod('_qwencode/start_turn', {
+            sessionId: session.sessionId,
+            source: 'background_notification',
+            ...admittedBackgroundTurn,
+          }),
+        ).resolves.toEqual({ accepted: true });
+        expect(
+          bridge.getSessionSummary(session.sessionId).backgroundTurn,
+        ).toMatchObject({ turnId: admittedBackgroundTurn.turnId });
+
+        await expect(invoke(bridge, session.sessionId)).rejects.toBeInstanceOf(
+          errorType,
+        );
+        expect(handle.agent.extMethodCalls).not.toContainEqual(
+          expect.objectContaining({ method }),
+        );
+        await bridge.shutdown();
+      },
+    );
+
+    it.each([
+      {
+        operation: 'branch',
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.branchSession(sessionId, {}),
+        errorType: BranchWhilePromptActiveError,
+      },
+      {
+        operation: 'fork',
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.launchSessionForkAgent(sessionId, 'review this'),
+        errorType: SessionBusyError,
+      },
+      {
+        operation: 'rewind',
+        invoke: (bridge: ReturnType<typeof makeBridge>, sessionId: string) =>
+          bridge.rewindSession(sessionId, { promptId: 'prompt-1' }),
+        errorType: SessionBusyError,
+      },
+    ])(
+      'rejects $operation synchronously while an in-flight cd holds the queue during a background turn',
+      async ({ invoke, errorType }) => {
+        const hangingCd = deferred<Record<string, unknown>>();
+        const handle = makeChannel({
+          extMethodImpl: (method) =>
+            method === SERVE_CONTROL_EXT_METHODS.sessionCd
+              ? hangingCd.promise
+              : {},
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const cd = bridge.changeSessionCwd(session.sessionId, { path: WS_B });
+        void cd.catch(() => undefined);
+        await vi.waitFor(() =>
+          expect(handle.agent.extMethodCalls).toContainEqual(
+            expect.objectContaining({
+              method: SERVE_CONTROL_EXT_METHODS.sessionCd,
+            }),
+          ),
+        );
+
+        await expect(
+          handle.agentConnection.extMethod('_qwencode/start_turn', {
+            sessionId: session.sessionId,
+            source: 'background_notification',
+            ...admittedBackgroundTurn,
+          }),
+        ).resolves.toEqual({ accepted: true });
+
+        const outcome = await Promise.race([
+          invoke(bridge, session.sessionId).then(
+            () => 'queued-success',
+            (error) => error,
+          ),
+          new Promise<'queued-timeout'>((resolve) =>
+            setTimeout(() => resolve('queued-timeout'), 100),
+          ),
+        ]);
+        expect(outcome).toBeInstanceOf(errorType);
+
+        hangingCd.resolve({
+          previousCwd: WS_A,
+          newCwd: WS_B,
+          warnings: [],
+        });
+        await cd;
+        await bridge.shutdown();
+      },
+    );
+
+    // R1-1: the cd guard (pinned by the `cd` row above) and the
+    // `entryHasLocalWork` term are the two deferred sites the branch/fork/rewind
+    // rows cannot reach. Retention is decided on the detach path —
+    // `maybeCloseIdleSession('last_client_detached')` evaluates
+    // `entryIsAutoCloseCandidate` inside the awaited `detachClient` — and is
+    // only observable with no event subscriber attached: the candidate check
+    // returns early on `subscriberCount > 0`, one line before `entryHasLocalWork`
+    // runs, so a subscribed session would pass for the wrong reason and stay
+    // green under the mutation. The release half below is the reaper's idle
+    // TTL, which is what proves the turn was the only thing holding it.
+    it('retains a detached session whose only work is an admitted background turn', async () => {
+      let conditionalCloseCalls = 0;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true) {
+            conditionalCloseCalls++;
+          }
+          return { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 10,
+        sessionIdleTimeoutMs: 10,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await expect(
+        handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          ...admittedBackgroundTurn,
+        }),
+      ).resolves.toEqual({ accepted: true });
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn,
+      ).toMatchObject({ turnId: admittedBackgroundTurn.turnId });
+      await sendActiveWorkSnapshot(handle, 1, [
+        { sessionId: session.sessionId, holds: [] },
+      ]);
+
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(conditionalCloseCalls).toBe(0);
+      expect(bridge.sessionCount).toBe(1);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'active',
+      );
+
+      await handle.agentConnection.extNotification('_qwencode/end_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        reason: 'end_turn',
+        turnId: admittedBackgroundTurn.turnId,
+      });
+      await vi.waitFor(() => expect(bridge.sessionCount).toBe(0));
+      expect(conditionalCloseCalls).toBe(1);
+
+      await bridge.shutdown();
+    });
+
     it('negotiates the capability and counts accepted prompts locally', async () => {
       const prompt = deferred<PromptResponse>();
       const handle = makeChannel({
@@ -349,17 +1019,31 @@ describe('createAcpSessionBridge', () => {
           v: CHANNEL_STARTUP_PROFILE_VERSION,
         },
       });
+      expect(
+        handle.agent.initializeCalls[0]?.clientCapabilities?._meta,
+      ).toEqual({
+        'qwen.goalProposals': true,
+        'qwen.asyncUserQuestions': true,
+        'qwen.mcpAppHost': true,
+        'qwen.modRows': ['AssistantMessage', 'Thinking'],
+      });
 
       // No snapshot has arrived yet, so the session is "unknown": busy rather
       // than idle, and graded `partial` — the channel did negotiate, it just
       // has not spoken yet, which is not the same as `none`.
       expect(bridge.activeWork).toBe(true);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'unknown',
+      );
       expect(reportingGrade(bridge)).toBe('partial');
 
       await sendActiveWorkSnapshot(handle, 1, [
         { sessionId: session.sessionId, holds: [] },
       ]);
       expect(bridge.activeWork).toBe(false);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'idle',
+      );
       expect(reportingGrade(bridge)).toBe('full');
 
       // Prompts are a daemon-owned fact: no child report is involved.
@@ -368,6 +1052,9 @@ describe('createAcpSessionBridge', () => {
         prompt: [{ type: 'text', text: 'start background work' }],
       });
       expect(bridge.activeWork).toBe(true);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'active',
+      );
       prompt.resolve({ stopReason: 'end_turn' });
       await running;
       expect(bridge.activeWork).toBe(false);
@@ -383,11 +1070,47 @@ describe('createAcpSessionBridge', () => {
       // Unsupported must not behave like unknown: an older child would
       // otherwise pin every session as permanently busy and unreapable.
       expect(bridge.activeWork).toBe(false);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'unsupported',
+      );
       expect(reportingGrade(bridge)).toBe('none');
       expect(bridge.activeWorkCoverage.oldestCoveredReportAt).toBeNull();
 
       await bridge.detachClient(session.sessionId, session.clientId);
       await vi.waitFor(() => expect(bridge.sessionCount).toBe(0));
+
+      await bridge.shutdown();
+    });
+
+    it('applies a snapshot received before session registration', async () => {
+      const newSessionStarted = deferred<void>();
+      const releaseNewSession = deferred<void>();
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        newSessionImpl: async () => {
+          newSessionStarted.resolve();
+          await releaseNewSession.promise;
+          return { sessionId: 'registering' };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const spawning = bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await newSessionStarted.promise;
+      await sendActiveWorkSnapshot(handle, 1, [
+        { sessionId: 'registering', holds: [agentHold('a1')] },
+      ]);
+      releaseNewSession.resolve();
+      const session = await spawning;
+
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'active',
+      );
+      await sendActiveWorkSnapshot(handle, 2, [
+        { sessionId: session.sessionId, holds: [] },
+      ]);
+      expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
+        'idle',
+      );
 
       await bridge.shutdown();
     });
@@ -430,8 +1153,14 @@ describe('createAcpSessionBridge', () => {
       expect(conditionalCloseCalls).toBe(0);
       expect(bridge.sessionCount).toBe(1);
 
-      // Direct close remains a force operation even when reporting is
-      // incomplete; only ordinary automatic cleanup is fail-closed.
+      await bridge.closeSession(session.sessionId, undefined, {
+        closeIfUnheld: true,
+      });
+      expect(conditionalCloseCalls).toBe(0);
+      expect(bridge.sessionCount).toBe(1);
+
+      // A direct conditional close is fail-closed here too; a plain direct
+      // close remains a force operation even when reporting is incomplete.
       await bridge.closeSession(session.sessionId);
       expect(forcedCloseCalls).toBe(1);
       expect(bridge.sessionCount).toBe(0);
@@ -619,6 +1348,59 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    it('logs the child close-refusal detail on the explicit-close and kill paths', async () => {
+      // The child's refusal crosses the ACP wire as a JSON-RPC error
+      // record (a plain object with `code`/`message`, not an `Error`
+      // instance). Both the explicit-close and kill notification-failure
+      // logs must carry that real detail — a raw `String()` interpolation
+      // collapses it to `[object Object]`.
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        const handle = makeChannel({
+          extMethodImpl: async (method) => {
+            if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+            throw new RequestError(
+              -32603,
+              'Session close is already in progress',
+            );
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          sessionReapIntervalMs: 0,
+        });
+        try {
+          const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+          // Explicit close: the definitive refusal rethrows after logging.
+          await expect(bridge.closeSession(first.sessionId)).rejects.toThrow();
+          // Kill: the definitive refusal spares the channel.
+          await expect(bridge.killSession(second.sessionId)).resolves.toBe(
+            false,
+          );
+
+          const logged = stderrSpy.mock.calls
+            .map((call) => String(call[0]))
+            .join('\n');
+          expect(logged).toContain(
+            'closeSession ACP session close notification failed',
+          );
+          expect(logged).toContain(
+            'killSession ACP session close notification failed',
+          );
+          expect(logged).toContain('Session close is already in progress');
+          expect(logged).not.toContain('[object Object]');
+        } finally {
+          await bridge.shutdown();
+        }
+      } finally {
+        stderrSpy.mockRestore();
+      }
+    });
+
     it('accepts the aggregate shell hold as active work', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -738,6 +1520,43 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('emits the detach reason when a detached session closes unheld', async () => {
+      // The automatic paths pass no `closeOpts`, so
+      // `reason: opts.closeReason` inside `closeIfChildUnheld` is the only
+      // source of the emitted reason there. Observe it through the lifecycle
+      // hook: subscribing to the session would pin it as a watched Session and
+      // skip the close-on-last-detach path entirely.
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: activeWorkCloseImpl,
+      });
+      const removed: Array<{ sessionId: string; reason: string }> = [];
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+        sessionLifecycle: (event) => {
+          if (event.type === 'removed')
+            removed.push({ sessionId: event.sessionId, reason: event.reason });
+        },
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await sendActiveWorkSnapshot(handle, 1, [
+        { sessionId: session.sessionId, holds: [] },
+      ]);
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await vi.waitFor(() =>
+        expect(
+          removed.find((entry) => entry.sessionId === session.sessionId),
+        ).toBeDefined(),
+      );
+      expect(
+        removed.find((entry) => entry.sessionId === session.sessionId)?.reason,
+      ).toBe('last_client_detached');
+
+      await bridge.shutdown();
+    });
+
     it('keeps a detached session until the child reports it unheld', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -795,6 +1614,692 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.activeWork).toBe(true);
 
       await bridge.shutdown();
+    });
+
+    it('logs the child error detail when a conditional close fails', async () => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          // Mirrors the child's drain deadline: a bare Error, which the ACP
+          // SDK turns into a JSON-RPC `-32603` carrying the text in
+          // `data.details` — a plain object on this side, not an Error.
+          throw new Error('Session close timed out after 8000ms');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        await sendActiveWorkSnapshot(handle, 1, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await bridge.detachClient(session.sessionId, session.clientId);
+
+        await vi.waitFor(() => {
+          expect(stderrSpy).toHaveBeenCalledWith(
+            expect.stringContaining(
+              'did not resolve (Session close timed out after 8000ms)',
+            ),
+          );
+        });
+        // One failure is inside the grace window, so the line must take the
+        // immediate-retry arm. The error detail alone is shared by both arms,
+        // so asserting only that would let them be swapped — telling oncall a
+        // deferral was armed when the retry is in fact immediate — while the
+        // suite stayed green.
+        expect(stderrSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'leaving it in place for the next snapshot to settle',
+          ),
+        );
+        for (const call of stderrSpy.mock.calls) {
+          expect(String(call[0])).not.toContain('deferring the next probe by');
+        }
+        // A non-answer still never authorizes teardown.
+        expect(bridge.sessionCount).toBe(1);
+      } finally {
+        stderrSpy.mockRestore();
+      }
+
+      await bridge.shutdown();
+    });
+
+    it('defers further probes after a run of unanswered conditional closes', async () => {
+      let closeAttempts = 0;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+            return { closed: true, holds: [] };
+          }
+          closeAttempts++;
+          throw new Error('Session close timed out after 8000ms');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        await sendActiveWorkSnapshot(handle, 1, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await bridge.detachClient(session.sessionId, session.clientId);
+        // The detach probes once; the next snapshot probes again, because one
+        // deferral is the documented recovery for a lost close response.
+        await sendActiveWorkSnapshot(handle, 2, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        // Wait on the daemon's own log rather than `closeAttempts`: the counter
+        // moves when the child is asked, while the backoff is armed only once
+        // the failure has been recorded on this side.
+        await vi.waitFor(() => {
+          const failures = stderrSpy.mock.calls.filter((call) =>
+            String(call[0]).includes('did not resolve'),
+          ).length;
+          expect(failures).toBe(2);
+        });
+        expect(closeAttempts).toBe(2);
+        // The second failure is past the grace window, so the line must name
+        // the deferral it actually armed — the rung and the run length — and
+        // not the immediate-retry wording.
+        expect(stderrSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `deferring the next probe by ${ACTIVE_WORK_CLOSE_RETRY_BASE_MS}ms after 2 consecutive failures`,
+          ),
+        );
+
+        for (const seq of [3, 4, 5]) {
+          await sendActiveWorkSnapshot(handle, seq, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+        }
+        // The deferral is far longer than this settle window, so reaching the
+        // child again here would mean the backoff is not applied at all.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(closeAttempts).toBe(2);
+        expect(bridge.sessionCount).toBe(1);
+      } finally {
+        stderrSpy.mockRestore();
+      }
+
+      await bridge.shutdown();
+    });
+
+    it('probes again once the deferral expires', async () => {
+      // The gate compares a timestamp, so the deferral has to end. Reducing it
+      // to "a non-null deferral suppresses the probe" would turn the bounded
+      // backoff into a permanent per-session give-up, and nothing else in the
+      // suite would notice: the suppression test passes either way, and the
+      // reset test clears the field through a different branch.
+      let closeAttempts = 0;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+            return { closed: true, holds: [] };
+          }
+          closeAttempts++;
+          throw new Error('Session close timed out after 8000ms');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        vi.useFakeTimers();
+        try {
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const detached = bridge.detachClient(
+            session.sessionId,
+            session.clientId,
+          );
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          await detached;
+          expect(closeAttempts).toBe(1);
+
+          // A second consecutive failure arms the first rung.
+          await sendActiveWorkSnapshot(handle, 2, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(closeAttempts).toBe(2);
+
+          // Inside the rung the probe is suppressed.
+          await sendActiveWorkSnapshot(handle, 3, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(closeAttempts).toBe(2);
+
+          // Past the rung it is not: the backoff defers, it never gives up.
+          await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
+          await sendActiveWorkSnapshot(handle, 4, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(closeAttempts).toBe(3);
+          expect(bridge.sessionCount).toBe(1);
+          // Rung 2, not rung 1 again: the ladder has to grow at bridge level,
+          // not only in the pure unit test, which feeds
+          // `activeWorkCloseRetryDelayMs` its own inputs. Capping the failure
+          // counter at two, or flattening the ladder call to a constant, keeps
+          // the whole package green while a Session the child can never settle
+          // is re-probed every 60s for the daemon's lifetime instead of backing
+          // off toward the ceiling — the bound this PR exists to add.
+          expect(stderrSpy).toHaveBeenCalledWith(
+            expect.stringContaining(
+              `deferring the next probe by ${
+                ACTIVE_WORK_CLOSE_RETRY_BASE_MS * 2
+              }ms after 3 consecutive failures`,
+            ),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        stderrSpy.mockRestore();
+        await bridge.shutdown();
+      }
+    });
+
+    it('reconciles a dropped session at once rather than waiting out the deferral', async () => {
+      // The probe is how the daemon reconciles a Session the child has already
+      // destroyed, and the deferral suppresses the probe. A child that finishes
+      // the close one beat late would therefore leave a ghost entry retained
+      // for the whole rung: one `maxSessions` slot, a channel that cannot
+      // retire, and a Session `spawnOrAttach`'s single-scope fast path hands to
+      // the next client because that path checks only daemon-side liveness.
+      //
+      // Absence from the snapshot is the one recovery signal that cannot be
+      // misread, and acting on it is free — the child answers an unknown id
+      // from `closeStoredSession`'s early return without entering the drain. A
+      // wedged child still *lists* the Session with no holds, so the deferral
+      // the wedge needs is untouched, as the suppressed snapshot below shows.
+      let closeAttempts = 0;
+      let wedged = true;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+            return { closed: true, holds: [] };
+          }
+          closeAttempts++;
+          if (wedged) throw new Error('Session close timed out after 8000ms');
+          return { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        await sendActiveWorkSnapshot(handle, 1, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await bridge.detachClient(session.sessionId, session.clientId);
+        await sendActiveWorkSnapshot(handle, 2, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await vi.waitFor(() => {
+          const failures = stderrSpy.mock.calls.filter((call) =>
+            String(call[0]).includes('did not resolve'),
+          ).length;
+          expect(failures).toBe(2);
+        });
+        expect(closeAttempts).toBe(2);
+
+        // Still listed, still deferred: the backoff is armed and biting.
+        await sendActiveWorkSnapshot(handle, 3, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(closeAttempts).toBe(2);
+        expect(bridge.sessionCount).toBe(1);
+
+        // The wedge clears and the child destroys the Session, so the next
+        // snapshot omits it. That reconciles now, not when the rung expires.
+        wedged = false;
+        await sendActiveWorkSnapshot(handle, 4, []);
+        await vi.waitFor(() => {
+          expect(bridge.sessionCount).toBe(0);
+        });
+        expect(closeAttempts).toBe(3);
+      } finally {
+        stderrSpy.mockRestore();
+      }
+
+      await bridge.shutdown();
+    });
+
+    it('keeps the deferred-close detail readable and the failure run reset', async () => {
+      // A close the child grants can still fail its own local teardown:
+      // `closeSessionImpl` asks the agent with `throwOnFailure`, a definitive
+      // refusal restores `closing = false` and rethrows, and `closeIfChildUnheld`
+      // swallows it — so the entry stays registered and usable. Two things have
+      // to survive that, and neither had a witness:
+      //
+      //   - the log line naming why the teardown failed must carry the child's
+      //     detail. The inner notifier logs the same error as `[object Object]`
+      //     (#11123), so this asserts on the deferred-close line specifically.
+      //   - the child answered, so the run of *unanswered* probes is over. The
+      //     reset has to happen before the `closed === true` early return, or a
+      //     stale count makes the next single failure skip a rung and defer by
+      //     120s instead of retrying at once.
+      let grantConditional = false;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          const conditional =
+            params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true;
+          if (conditional && grantConditional)
+            return { closed: true, holds: [] };
+          if (conditional) {
+            throw new Error('Session close timed out after 8000ms');
+          }
+          throw new Error('agent close exploded');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        vi.useFakeTimers();
+        try {
+          // Two unanswered probes arm the first rung.
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const detached = bridge.detachClient(
+            session.sessionId,
+            session.clientId,
+          );
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          await detached;
+          await sendActiveWorkSnapshot(handle, 2, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(stderrSpy).toHaveBeenCalledWith(
+            expect.stringContaining('after 2 consecutive failures'),
+          );
+
+          // Past the rung the child grants, then the local teardown fails.
+          grantConditional = true;
+          await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
+          await sendActiveWorkSnapshot(handle, 3, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS);
+          expect(stderrSpy).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /deferred close \([^)]*\) failed for .*agent close exploded/s,
+            ),
+          );
+          expect(bridge.sessionCount).toBe(1);
+
+          // The answer ended the run, so one more unanswered probe must retry
+          // at once rather than reporting a third consecutive failure.
+          grantConditional = false;
+          await sendActiveWorkSnapshot(handle, 4, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(stderrSpy).not.toHaveBeenCalledWith(
+            expect.stringContaining('after 3 consecutive failures'),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        stderrSpy.mockRestore();
+        await bridge.shutdown();
+      }
+    });
+
+    it('quiets the reaper while a deferral is armed', async () => {
+      // The gate sits in `entryIsAutoCloseCandidate`, ahead of every automatic
+      // trigger, rather than inside the probe. Moving it into
+      // `closeIfChildUnheld` would suppress the round trip just the same and
+      // keep every snapshot-driven test green, but the reaper would keep
+      // finding the entry, keep logging `reaping idle session`, and keep
+      // scheduling a teardown it then declines — exactly the noise the
+      // deferral exists to stop. Only a reaper-enabled run can see that.
+      let closeAttempts = 0;
+      vi.useFakeTimers();
+      try {
+        const handle = makeChannel({
+          initializeImpl: () => activeWorkInitializeResponse(),
+          extMethodImpl: async (method, params) => {
+            if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+            if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+              return { closed: true, holds: [] };
+            }
+            closeAttempts++;
+            throw new Error('Session close timed out after 8000ms');
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          sessionReapIntervalMs: 1_000,
+          sessionIdleTimeoutMs: 1,
+        });
+        const stderrSpy = vi
+          .spyOn(process.stderr, 'write')
+          .mockImplementation(() => true);
+        const reapLines = () =>
+          stderrSpy.mock.calls.filter((call) =>
+            String(call[0]).includes('reaping idle session'),
+          ).length;
+        try {
+          const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          // The detach triggers the first probe and the reaper's next tick the
+          // second, which arms the rung. The child answers with a throw rather
+          // than by stalling, so both failures land inside the first ticks and
+          // the rung is what bounds the rest of the timeline.
+          const detached = bridge.detachClient(
+            session.sessionId,
+            session.clientId,
+          );
+          await vi.advanceTimersByTimeAsync(2_000);
+          await detached;
+          expect(closeAttempts).toBe(2);
+          expect(reapLines()).toBe(1);
+
+          // Thirty reaper ticks inside the rung: no probe and no reap line.
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect(closeAttempts).toBe(2);
+          expect(reapLines()).toBe(1);
+          expect(bridge.sessionCount).toBe(1);
+
+          // Past the rung the reaper picks the session up again — the
+          // deferral bounds the retries, it does not retire the session.
+          await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
+          expect(closeAttempts).toBe(3);
+          expect(reapLines()).toBe(2);
+          expect(bridge.sessionCount).toBe(1);
+        } finally {
+          stderrSpy.mockRestore();
+          await bridge.shutdown();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('probes again at once once the child reports held work', async () => {
+      let closeAttempts = 0;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+            return { closed: true, holds: [] };
+          }
+          closeAttempts++;
+          throw new Error('Session close timed out after 8000ms');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        await sendActiveWorkSnapshot(handle, 1, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await bridge.detachClient(session.sessionId, session.clientId);
+        await sendActiveWorkSnapshot(handle, 2, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await vi.waitFor(() => {
+          const failures = stderrSpy.mock.calls.filter((call) =>
+            String(call[0]).includes('did not resolve'),
+          ).length;
+          expect(failures).toBe(2);
+        });
+
+        // A report of held work is an answer, so the run of failures is over.
+        await sendActiveWorkSnapshot(handle, 3, [
+          { sessionId: session.sessionId, holds: [agentHold('a1')] },
+        ]);
+        expect(bridge.activeWork).toBe(true);
+
+        // Going idle again must probe on the very next snapshot rather than
+        // waiting out a deferral earned against a different state of the
+        // world — a transient wedge is never stranded.
+        await sendActiveWorkSnapshot(handle, 4, [
+          { sessionId: session.sessionId, holds: [] },
+        ]);
+        await vi.waitFor(() => expect(closeAttempts).toBe(3));
+        expect(bridge.sessionCount).toBe(1);
+      } finally {
+        stderrSpy.mockRestore();
+      }
+
+      await bridge.shutdown();
+    });
+
+    it('clears the failure run on a refusal answer, not only on a grant', async () => {
+      // The hoisted reset is documented as covering an answer "granted or
+      // refused", but its other witness drives the granted side only — a close
+      // the child grants whose local teardown then fails. Narrowing the reset
+      // back inside the `closed === true` branch keeps the whole package green,
+      // and a Session whose wedge demonstrably cleared then carries a stale
+      // count: its next single failure skips a rung and defers by 120s instead
+      // of retrying at once. `probes again at once once the child reports held
+      // work` does not cover this, because it clears the run through the
+      // snapshot hold-report branch in `applyActiveWorkSnapshot` and never
+      // through a refusal answer to the probe itself.
+      let closeAttempts = 0;
+      let refuseWithHold = false;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
+            return { closed: true, holds: [] };
+          }
+          closeAttempts++;
+          if (refuseWithHold) {
+            return { closed: false, holds: [agentHold('a1')] };
+          }
+          throw new Error('Session close timed out after 8000ms');
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 0,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        vi.useFakeTimers();
+        try {
+          // Two unanswered probes arm the first rung.
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const detached = bridge.detachClient(
+            session.sessionId,
+            session.clientId,
+          );
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          await detached;
+          await sendActiveWorkSnapshot(handle, 2, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(closeAttempts).toBe(2);
+
+          // Past the rung the child answers with a definitive refusal carrying
+          // a hold. That is an answer, so the run of unanswered probes is over.
+          refuseWithHold = true;
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_RETRY_BASE_MS + 1_000,
+          );
+          await sendActiveWorkSnapshot(handle, 3, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(closeAttempts).toBe(3);
+
+          // The hold then clears on a snapshot that still names the Session, so
+          // it takes the `child_idle` path, which deliberately does not reset.
+          // The wedge is back and the next failure must be the first of a new
+          // run, not the third of the old one.
+          refuseWithHold = false;
+          await sendActiveWorkSnapshot(handle, 4, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          await vi.advanceTimersByTimeAsync(
+            ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000,
+          );
+          expect(closeAttempts).toBe(4);
+          expect(stderrSpy).not.toHaveBeenCalledWith(
+            expect.stringContaining('after 3 consecutive failures'),
+          );
+          expect(bridge.sessionCount).toBe(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        stderrSpy.mockRestore();
+        await bridge.shutdown();
+      }
+    });
+
+    it('still reclaims through a condemned channel while a deferral is armed', async () => {
+      // The deferral backs off a child that cannot answer; it is not a reason
+      // to keep holding a Session in a channel the daemon has already given up
+      // on. `confirmChildUnheld` skips the round trip entirely for a condemned
+      // channel because that teardown is the only thing able to release a
+      // request nobody will answer — so deferring here would leave the Session
+      // registered and the channel unable to drain.
+      vi.useFakeTimers();
+      const lateRestore = deferred<LoadSessionResponse>();
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        loadSessionImpl: () => lateRestore.promise,
+        // The wedged child answers no close at all.
+        extMethodImpl: (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionClose
+            ? new Promise<Record<string, unknown>>(() => {})
+            : Promise.resolve({}),
+      });
+      const bridge = makeBridge({
+        sessionScope: 'thread',
+        maxSessions: 5,
+        sessionRestoreTimeoutMs: 20,
+        channelIdleTimeoutMs: 60_000,
+        channelFactory: async () => handle.channel,
+      });
+      try {
+        const wedged = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await sendActiveWorkSnapshot(handle, 1, [
+          { sessionId: wedged.sessionId, holds: [] },
+        ]);
+
+        // Two unanswered probes arm the deferral; the first retry is immediate
+        // by design, so it takes two failures to reach a non-null delay. The
+        // detach cannot be awaited directly: it waits on a close this child
+        // never answers, so the timers have to move first.
+        const detached = bridge.detachClient(wedged.sessionId, wedged.clientId);
+        await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000);
+        await detached;
+        await sendActiveWorkSnapshot(handle, 2, [
+          { sessionId: wedged.sessionId, holds: [] },
+        ]);
+        await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000);
+        expect(handle.killed).toBe(false);
+        expect(bridge.sessionCount).toBe(1);
+
+        // Condemn the channel through the abandoned-restore bound.
+        const timedOut = bridge
+          .loadSession({ sessionId: 'wedged-restore', workspaceCwd: WS_A })
+          .catch((error: unknown) => error);
+        await advanceRestoreDeadline(20);
+        expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
+        await vi.advanceTimersByTimeAsync(20);
+
+        // The still-armed deferral must not suppress the condemned path: the
+        // next trigger closes locally, and the bounded agent close expiring
+        // kills the channel — the drain this bound exists to force.
+        await sendActiveWorkSnapshot(handle, 3, [
+          { sessionId: wedged.sessionId, holds: [] },
+        ]);
+        await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(handle.killed).toBe(true);
+      } finally {
+        lateRestore.reject(new Error('channel torn down'));
+        await bridge.shutdown();
+        vi.useRealTimers();
+      }
     });
 
     it.each([
@@ -1164,12 +2669,13 @@ describe('createAcpSessionBridge', () => {
       // would lose it: the close it raced is about to complete. `closing` alone
       // does not cover this span, which is the whole reason the in-flight flag
       // is checked alongside it.
-      await expect(
+      // Admission failures throw synchronously (B-F1 contract).
+      expect(() =>
         bridge.sendPrompt(session.sessionId, {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: 'race the teardown' }],
         }),
-      ).rejects.toThrow(/closing/);
+      ).toThrow(/closing/);
       await expect(
         bridge.rewindSession(session.sessionId, { promptId: 'whatever' }),
       ).rejects.toThrow(/closing/);
@@ -1369,6 +2875,110 @@ describe('createAcpSessionBridge', () => {
 
       await bridge.shutdown();
     });
+
+    it('reaps an idle channel session while its channel subscriber is attached', async () => {
+      const closeCalls: string[] = [];
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true) {
+            closeCalls.push(String(params['sessionId']));
+          }
+          return { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 10,
+        sessionIdleTimeoutMs: 10,
+      });
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+      });
+      await sendActiveWorkSnapshot(handle, 1, [
+        { sessionId: session.sessionId, holds: [] },
+      ]);
+      const abort = new AbortController();
+      const pending = bridge
+        .subscribeEvents(session.sessionId, { signal: abort.signal })
+        [Symbol.asyncIterator]()
+        .next();
+      await vi.waitFor(() =>
+        expect(
+          bridge.getDaemonStatusSnapshot().sessions[0]?.subscriberCount,
+        ).toBe(1),
+      );
+
+      await vi.waitFor(() => expect(bridge.sessionCount).toBe(0));
+      expect(closeCalls).toEqual([session.sessionId]);
+
+      abort.abort();
+      await pending.catch(() => undefined);
+      await bridge.shutdown();
+    });
+
+    it('keeps a non-channel session with an attached subscriber past the idle threshold', async () => {
+      const closeCalls: string[] = [];
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true) {
+            closeCalls.push(String(params['sessionId']));
+          }
+          return { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionReapIntervalMs: 10,
+        sessionIdleTimeoutMs: 10,
+      });
+      const channelSession = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+        sourceType: 'channel',
+      });
+      const userSession = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      await sendActiveWorkSnapshot(handle, 1, [
+        { sessionId: channelSession.sessionId, holds: [] },
+        { sessionId: userSession.sessionId, holds: [] },
+      ]);
+      const subscriptions = [channelSession, userSession].map((session) => {
+        const abort = new AbortController();
+        const pending = bridge
+          .subscribeEvents(session.sessionId, { signal: abort.signal })
+          [Symbol.asyncIterator]()
+          .next();
+        return { abort, pending };
+      });
+      await vi.waitFor(() =>
+        expect(
+          bridge
+            .getDaemonStatusSnapshot()
+            .sessions.every((session) => session.subscriberCount === 1),
+        ).toBe(true),
+      );
+
+      // The channel sibling proves the reaper ran; the user session survives
+      // that same tick only because the subscriber guard still applies to it.
+      await vi.waitFor(() => expect(bridge.sessionCount).toBe(1));
+      expect(closeCalls).toEqual([channelSession.sessionId]);
+      expect(bridge.getDaemonStatusSnapshot().sessions[0]?.sessionId).toBe(
+        userSession.sessionId,
+      );
+
+      for (const subscription of subscriptions) {
+        subscription.abort.abort();
+        await subscription.pending.catch(() => undefined);
+      }
+      await bridge.shutdown();
+    });
   });
 
   it('streams workspace content without requiring a session', async () => {
@@ -1379,6 +2989,8 @@ describe('createAcpSessionBridge', () => {
           expect(params).toMatchObject({
             purpose: 'text',
             prompt: 'say hello',
+            modelPolicy: 'fast-only',
+            reasoningEffort: 'none',
           });
           return await completion.promise;
         }
@@ -1393,6 +3005,7 @@ describe('createAcpSessionBridge', () => {
       'say hello',
       new AbortController().signal,
       undefined,
+      { modelPolicy: 'fast-only', reasoningEffort: 'none' },
     );
     const first = stream[Symbol.asyncIterator]().next();
 
@@ -1475,6 +3088,43 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  it('starts a workspace-owned channel for import consolidation without a chat session', async () => {
+    const proposal = {
+      decision: 'skip',
+      reason: 'No durable knowledge.',
+      documents: [],
+    };
+    const input = {
+      scope: 'project',
+      source: 'Synthetic historical context',
+      existing: [],
+    };
+    const handle = makeChannel({
+      extMethodImpl: async (method) =>
+        method === SERVE_CONTROL_EXT_METHODS.workspaceMemoryImportPlan
+          ? proposal
+          : {},
+    });
+    const channelFactory = vi.fn().mockResolvedValue(handle.channel);
+    const bridge = makeBridge({ channelFactory });
+    try {
+      await expect(
+        bridge.invokeWorkspaceCommand(
+          SERVE_CONTROL_EXT_METHODS.workspaceMemoryImportPlan,
+          input,
+        ),
+      ).resolves.toEqual(proposal);
+      expect(channelFactory).toHaveBeenCalledTimes(1);
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.workspaceMemoryImportPlan,
+        params: input,
+      });
+      expect(handle.killed).toBe(true);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
   it('starts a workspace channel when reconnecting an MCP server', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) =>
@@ -1506,6 +3156,56 @@ describe('createAcpSessionBridge', () => {
     expect(channelFactory).toHaveBeenCalledTimes(1);
 
     await bridge.shutdown();
+  });
+
+  describe('setUserLanguage', () => {
+    it('rejects with SessionNotFoundError when no channel is live', async () => {
+      const channelFactory = vi.fn();
+      const bridge = makeBridge({ channelFactory });
+
+      await expect(
+        bridge.setUserLanguage({ language: 'zh', syncOutputLanguage: false }),
+      ).rejects.toBeInstanceOf(SessionNotFoundError);
+      // Never spins up a channel just for the sync — a runtime without one
+      // has no sessions to refresh and re-reads the files at next spawn.
+      expect(channelFactory).not.toHaveBeenCalled();
+
+      await bridge.shutdown();
+    });
+
+    it('forwards the sync over the live channel without a session id', async () => {
+      const handle = makeChannel({
+        extMethodImpl: async (method, params) =>
+          method === SERVE_CONTROL_EXT_METHODS.userLanguage
+            ? {
+                language: (params as { language: string }).language,
+                sessions: 2,
+                failed: 0,
+              }
+            : {},
+      });
+      const channelFactory = vi.fn().mockResolvedValue(handle.channel);
+      const bridge = makeBridge({ channelFactory });
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await expect(
+        bridge.setUserLanguage({
+          language: 'zh',
+          syncOutputLanguage: false,
+          scope: 'workspace',
+        }),
+      ).resolves.toEqual({ language: 'zh', sessions: 2, failed: 0 });
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.userLanguage,
+        params: {
+          language: 'zh',
+          syncOutputLanguage: false,
+          scope: 'workspace',
+        },
+      });
+
+      await bridge.shutdown();
+    });
   });
 
   it('wraps a Goal control request in the envelope the agent reads', async () => {
@@ -1560,10 +3260,16 @@ describe('createAcpSessionBridge', () => {
     const bridge = makeBridge({ channelFactory });
 
     await bridge.initializeWorkspaceMcp();
-    await bridge.queryWorkspaceStatus(
-      SERVE_STATUS_EXT_METHODS.workspaceMcp,
-      () => ({ discoveryState: 'not_started', servers: [] }),
-    );
+    await expect(
+      bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      ),
+    ).resolves.toMatchObject({
+      discoveryState: 'completed',
+      runtimeEpoch: 1,
+      source: 'live',
+    });
     expect(handle.killed).toBe(true);
 
     await expect(
@@ -1571,7 +3277,11 @@ describe('createAcpSessionBridge', () => {
         SERVE_STATUS_EXT_METHODS.workspaceMcp,
         () => ({ discoveryState: 'not_started', servers: [] }),
       ),
-    ).resolves.toMatchObject({ discoveryState: 'completed' });
+    ).resolves.toMatchObject({
+      discoveryState: 'completed',
+      runtimeEpoch: 1,
+      source: 'cache',
+    });
     expect(channelFactory).toHaveBeenCalledTimes(1);
     expect(
       handle.agent.extMethodCalls.filter(
@@ -1583,7 +3293,184 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('preserves other MCP states after disabling in a fresh child', async () => {
+  it('does not reuse completed MCP status after the runtime epoch changes', async () => {
+    const first = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize) {
+          return { accepted: true };
+        }
+        if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+          return { discoveryState: 'completed', servers: [] };
+        }
+        return {};
+      },
+    });
+    const second = makeChannel({
+      extMethodImpl: async (method) =>
+        method === SERVE_STATUS_EXT_METHODS.workspaceMcp
+          ? { discoveryState: 'not_started', servers: [] }
+          : {},
+    });
+    const channelFactory = vi
+      .fn()
+      .mockResolvedValueOnce(first.channel)
+      .mockResolvedValueOnce(second.channel);
+    const bridge = makeBridge({ channelFactory });
+
+    await bridge.initializeWorkspaceMcp();
+    await expect(
+      bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      ),
+    ).resolves.toMatchObject({
+      discoveryState: 'completed',
+      runtimeEpoch: 1,
+    });
+    expect(first.killed).toBe(true);
+
+    await bridge.preheat({ keepAliveMs: 600_000 });
+    await expect(
+      bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      ),
+    ).resolves.toMatchObject({
+      discoveryState: 'not_started',
+      runtimeEpoch: 2,
+      source: 'live',
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('serializes MCP authentication across workspace bridges', async () => {
+    let authenticationActive = false;
+    const acquireMcpAuthentication = () => {
+      if (authenticationActive) return undefined;
+      authenticationActive = true;
+      return () => {
+        authenticationActive = false;
+      };
+    };
+    const makeAuthenticationChannel = () =>
+      makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage) {
+            return {
+              serverName: 'aone',
+              action: 'authenticate',
+              ok: true,
+              pending: true,
+            };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+            return {
+              discoveryState: 'completed',
+              servers: [{ name: 'aone', authenticationState: 'pending' }],
+            };
+          }
+          return {};
+        },
+      });
+    const firstHandle = makeAuthenticationChannel();
+    const secondHandle = makeAuthenticationChannel();
+    const first = makeBridge({
+      channelFactory: async () => firstHandle.channel,
+      acquireMcpAuthentication,
+    });
+    const second = makeBridge({
+      boundWorkspace: WS_B,
+      channelFactory: async () => secondHandle.channel,
+      acquireMcpAuthentication,
+    });
+
+    await expect(
+      first.manageMcpServer('aone', 'authenticate', undefined),
+    ).resolves.toMatchObject({ pending: true });
+    await expect(
+      second.manageMcpServer('aone', 'authenticate', undefined),
+    ).rejects.toBeInstanceOf(McpAuthenticationInProgressError);
+
+    await first.shutdown();
+    await expect(
+      second.manageMcpServer('aone', 'authenticate', undefined),
+    ).resolves.toMatchObject({ pending: true });
+    await second.shutdown();
+  });
+
+  it('keeps MCP authentication admission after a timed-out RPC until its channel exits', async () => {
+    vi.useFakeTimers();
+    try {
+      let authenticationActive = false;
+      const acquireMcpAuthentication = () => {
+        if (authenticationActive) return undefined;
+        authenticationActive = true;
+        return () => {
+          authenticationActive = false;
+        };
+      };
+      const stalledAuthentication = deferred<Record<string, unknown>>();
+      const firstHandle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage
+            ? await stalledAuthentication.promise
+            : {},
+      });
+      const secondHandle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage) {
+            return {
+              serverName: 'aone',
+              action: 'authenticate',
+              ok: true,
+              pending: true,
+            };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+            return {
+              discoveryState: 'completed',
+              servers: [{ name: 'aone', authenticationState: 'pending' }],
+            };
+          }
+          return {};
+        },
+      });
+      const first = makeBridge({
+        channelFactory: async () => firstHandle.channel,
+        acquireMcpAuthentication,
+      });
+      const second = makeBridge({
+        boundWorkspace: WS_B,
+        channelFactory: async () => secondHandle.channel,
+        acquireMcpAuthentication,
+      });
+      const session = await first.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const request = first.manageMcpServer('aone', 'authenticate', undefined);
+      void request.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(600_000);
+
+      await expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
+      expect(firstHandle.killed).toBe(false);
+      await expect(
+        second.manageMcpServer('aone', 'authenticate', undefined),
+      ).rejects.toBeInstanceOf(McpAuthenticationInProgressError);
+
+      await first.closeSession(session.sessionId);
+      await vi.waitFor(() => expect(firstHandle.killed).toBe(true));
+      await expect(
+        second.manageMcpServer('aone', 'authenticate', undefined),
+      ).resolves.toMatchObject({ pending: true });
+
+      await first.shutdown();
+      await second.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not reuse other MCP states after disabling in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
         if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize) {
@@ -1658,7 +3545,9 @@ describe('createAcpSessionBridge', () => {
         () => ({ discoveryState: 'not_started', servers: [] }),
       ),
     ).resolves.toMatchObject({
-      discoveryState: 'completed',
+      discoveryState: 'not_started',
+      runtimeEpoch: 2,
+      source: 'cache',
       servers: [
         expect.objectContaining({
           name: 'aone',
@@ -1668,7 +3557,7 @@ describe('createAcpSessionBridge', () => {
         expect.objectContaining({
           name: 'yuque',
           disabled: false,
-          mcpStatus: 'connected',
+          mcpStatus: 'disconnected',
         }),
       ],
     });
@@ -1677,7 +3566,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('preserves other MCP states while polling authentication', async () => {
+  it('does not reuse other MCP states while polling in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
         if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize) {
@@ -1743,14 +3632,14 @@ describe('createAcpSessionBridge', () => {
         () => ({ discoveryState: 'not_started', servers: [] }),
       ),
     ).resolves.toMatchObject({
-      discoveryState: 'completed',
+      discoveryState: 'not_started',
       servers: [
         expect.objectContaining({
           name: 'aone',
           mcpStatus: 'connected',
           authenticationState: 'succeeded',
         }),
-        expect.objectContaining({ name: 'yuque', mcpStatus: 'connected' }),
+        expect.objectContaining({ name: 'yuque', mcpStatus: 'disconnected' }),
       ],
     });
     expect(authentication.killed).toBe(true);
@@ -1758,7 +3647,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('preserves other MCP states after restarting in a fresh child', async () => {
+  it('does not reuse other MCP states after restarting in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
         if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize) {
@@ -1815,10 +3704,10 @@ describe('createAcpSessionBridge', () => {
         () => ({ discoveryState: 'not_started', servers: [] }),
       ),
     ).resolves.toMatchObject({
-      discoveryState: 'completed',
+      discoveryState: 'not_started',
       servers: [
         expect.objectContaining({ name: 'aone', mcpStatus: 'connected' }),
-        expect.objectContaining({ name: 'yuque', mcpStatus: 'connected' }),
+        expect.objectContaining({ name: 'yuque', mcpStatus: 'disconnected' }),
       ],
     });
 
@@ -2011,6 +3900,39 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  it('reports the live execution cwd and worktree ownership snapshot', async () => {
+    const target = path.join(WS_A, '.qwen', 'worktrees', 'branch-test');
+    const handle = makeChannel({
+      extMethodImpl: async (method) =>
+        method === SERVE_CONTROL_EXT_METHODS.sessionCd
+          ? { previousCwd: WS_A, newCwd: target, warnings: [] }
+          : {},
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+    await bridge.changeSessionCwd(session.sessionId, {
+      path: target,
+      allowedRoots: [path.join(WS_A, '.qwen', 'worktrees')],
+    });
+    bridge.setSessionWorktree(session.sessionId, {
+      slug: 'branch-test',
+      path: target,
+      branch: 'worktree-branch-test',
+    });
+
+    expect(bridge.getSessionExecutionSnapshot(session.sessionId)).toEqual({
+      workspaceCwd: WS_A,
+      effectiveCwd: target,
+      worktree: {
+        slug: 'branch-test',
+        path: target,
+        branch: 'worktree-branch-test',
+      },
+    });
+    await bridge.shutdown();
+  });
+
   it('holds standalone prompts until the exact managed binding is released', async () => {
     const sessionId = '11111111-1111-4111-8111-111111111111';
     const target = path.join(WS_A, 'conversation-standalone');
@@ -2090,9 +4012,13 @@ describe('createAcpSessionBridge', () => {
         prompt: [{ type: 'text' as const, text: 'hello' }],
       };
 
-      await expect(bridge.sendPrompt(sessionId, prompt)).rejects.toMatchObject({
-        data: { errorKind: 'working_directory_missing' },
-      });
+      expect(() => bridge.sendPrompt(sessionId, prompt)).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            errorKind: 'working_directory_missing',
+          }),
+        }),
+      );
       await expect(bridge.getSessionArtifacts(sessionId)).rejects.toMatchObject(
         {
           data: { errorKind: 'working_directory_missing' },
@@ -2107,9 +4033,13 @@ describe('createAcpSessionBridge', () => {
         managedRelocation: 'live-conversation',
         conversationDirectoryExpectation: expectation,
       });
-      await expect(bridge.sendPrompt(sessionId, prompt)).rejects.toMatchObject({
-        data: { errorKind: 'working_directory_missing' },
-      });
+      expect(() => bridge.sendPrompt(sessionId, prompt)).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            errorKind: 'working_directory_missing',
+          }),
+        }),
+      );
       await bridge.commitManagedConversationBinding(sessionId, expectation);
       expect(artifactRestores).toEqual([
         { workspaceCwd: WS_A, workspaceAccess: 'metadata-only' },
@@ -2139,9 +4069,13 @@ describe('createAcpSessionBridge', () => {
         },
       });
       expect(artifactUpsertWorkspaceRoots).toEqual([]);
-      await expect(bridge.sendPrompt(sessionId, prompt)).rejects.toMatchObject({
-        data: { errorKind: 'working_directory_missing' },
-      });
+      expect(() => bridge.sendPrompt(sessionId, prompt)).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            errorKind: 'working_directory_missing',
+          }),
+        }),
+      );
       await expect(bridge.getSessionArtifacts(sessionId)).rejects.toMatchObject(
         {
           data: { errorKind: 'working_directory_missing' },
@@ -2149,6 +4083,11 @@ describe('createAcpSessionBridge', () => {
       );
       await bridge.releaseManagedConversationBinding(sessionId, expectation);
       expect(artifactUpsertWorkspaceRoots).toEqual([]);
+      await bridge.getSessionSources(sessionId);
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: 'qwen/session/sources/list',
+        params: { sessionId },
+      });
       const deferredArtifactId = stableSessionArtifactId(
         sessionId,
         'url:https://example.com/deferred-artifact',
@@ -2459,6 +4398,94 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  it('resolves default and custom eventRingMaxBytes at bridge construction', () => {
+    expect(
+      makeBridge().getDaemonStatusSnapshot().limits.eventRingMaxBytes,
+    ).toBe(DEFAULT_RING_MAX_BYTES);
+    for (const value of [1, 1024 * 1024, MAX_RING_MAX_BYTES]) {
+      expect(
+        makeBridge({ eventRingMaxBytes: value }).getDaemonStatusSnapshot()
+          .limits.eventRingMaxBytes,
+      ).toBe(value);
+    }
+  });
+
+  it.each([
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    MAX_RING_MAX_BYTES + 1,
+  ])('rejects invalid eventRingMaxBytes=%s at construction', (value) => {
+    expect(() => makeBridge({ eventRingMaxBytes: value })).toThrow(
+      /eventRingMaxBytes/,
+    );
+  });
+
+  it.each(['fresh', 'load', 'resume'] as const)(
+    'wires eventRingMaxBytes and retention diagnostics for %s sessions',
+    async (kind) => {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        eventRingMaxBytes: 1024,
+      });
+      const retention = vi.spyOn(EventBus.prototype, 'retentionSnapshot');
+      try {
+        const session =
+          kind === 'fresh'
+            ? await bridge.spawnOrAttach({ workspaceCwd: WS_A })
+            : await bridge[kind === 'load' ? 'loadSession' : 'resumeSession']({
+                sessionId: SESS_A,
+                workspaceCwd: WS_A,
+              });
+        await handle.agentConnection.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'help', description: 'Show help' }],
+            _meta: {
+              availableSkillDetails: { help: { body: 'Skill details' } },
+            },
+          },
+        });
+        for (let i = 0; i < 8; i++) {
+          await handle.agentConnection.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'x'.repeat(300) },
+            },
+          });
+        }
+        const diagnostic = bridge.getDaemonStatusSnapshot().sessions[0]!;
+        const snapshot = retention.mock.results.at(-1)!.value as ReturnType<
+          EventBus['retentionSnapshot']
+        >;
+        expect(diagnostic).toMatchObject({
+          eventRingCount: snapshot.ringCount,
+          eventRingBytes: snapshot.ringBytes,
+          eventRingEarliestEventId: snapshot.earliestEventId,
+          eventRingEvictedEvents: snapshot.evictedEvents,
+          eventRingEvictedBytes: snapshot.evictedBytes,
+          availableCommandsSnapshotBytes:
+            snapshot.availableCommandsSnapshotBytes,
+        });
+        expect(diagnostic.eventRingCount).toBeGreaterThan(0);
+        expect(diagnostic.eventRingBytes).toBeLessThanOrEqual(1024);
+        expect(diagnostic.eventRingEvictedEvents).toBeGreaterThan(0);
+        expect(diagnostic.eventRingEvictedBytes).toBeGreaterThan(0);
+        expect(diagnostic.availableCommandsSnapshotBytes).toBeGreaterThan(0);
+      } finally {
+        retention.mockRestore();
+        await bridge.shutdown();
+      }
+    },
+  );
+
   it('accepts and rejects BridgeOptions.compactedReplayMaxBytes at construction time', () => {
     expect(() => makeBridge({ compactedReplayMaxBytes: 1 })).not.toThrow();
     expect(() =>
@@ -2561,6 +4588,43 @@ describe('createAcpSessionBridge', () => {
       ).resolves.toMatchObject({
         changes: [{ action: 'removed', artifactId, reason: 'explicit' }],
       });
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('lets the workspace owner remove a client artifact without impersonating its client', async () => {
+    const bridge = makeBridge({
+      channelFactory: async () => makeChannel().channel,
+    });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      const created = await bridge.addSessionArtifact(
+        session.sessionId,
+        { title: 'Client output', url: 'https://example.com/output' },
+        { clientId: session.clientId },
+      );
+      const artifactId = created.changes[0]!.artifactId;
+      await expect(
+        bridge.removeSessionArtifact(session.sessionId, artifactId),
+      ).rejects.toBeInstanceOf(SessionArtifactAuthorizationError);
+      await expect(
+        bridge.removeSessionArtifactForWorkspaceOwner(
+          session.sessionId,
+          artifactId,
+        ),
+      ).resolves.toMatchObject({
+        changes: [{ action: 'removed', artifactId }],
+      });
+      await expect(
+        bridge.getSessionArtifacts(session.sessionId),
+      ).resolves.toMatchObject({ artifacts: [] });
+      await expect(
+        bridge.removeSessionArtifactForWorkspaceOwner(
+          session.sessionId,
+          artifactId,
+        ),
+      ).resolves.toMatchObject({ changes: [] });
     } finally {
       await bridge.shutdown();
     }
@@ -2753,6 +4817,226 @@ describe('createAcpSessionBridge', () => {
       [WORKTREE_MCP_DEFER_META_KEY]: true,
     });
     await bridge.shutdown();
+  });
+
+  it('passes initialCwd during session/new and records effectiveCwd when agent acknowledges it', async () => {
+    const wtRoot = `${WS_A}/.qwen/worktrees`;
+    const wtPath = `${wtRoot}/one-step`;
+    const handle = makeChannel({
+      newSessionImpl: async () => ({
+        sessionId: 'sess-one-step',
+        _meta: {
+          [SESSION_INITIAL_CWD_META_KEY]: wtPath,
+        },
+      }),
+    });
+    const bridge = makeBridge({
+      sessionScope: 'thread',
+      channelFactory: async () => handle.channel,
+    });
+
+    const spawned = await bridge.spawnOrAttach({
+      workspaceCwd: WS_A,
+      worktree: { slug: 'one-step', path: wtPath, branch: 'worktree-one-step' },
+      initialCwd: { path: wtPath, allowedRoots: [wtRoot] },
+    });
+
+    expect(handle.agent.newSessionCalls[0]?._meta).toMatchObject({
+      [WORKTREE_MCP_DEFER_META_KEY]: true,
+      [SESSION_INITIAL_CWD_META_KEY]: {
+        path: wtPath,
+        allowedRoots: [wtRoot],
+      },
+    });
+    expect(spawned.workspaceCwd).toBe(WS_A);
+    expect(spawned.currentCwd).toBe(wtPath);
+    expect(bridge.getSessionCurrentCwd(spawned.sessionId)).toBe(wtPath);
+    await bridge.shutdown();
+  });
+
+  it('leaves currentCwd unset when an older agent ignores initialCwd metadata', async () => {
+    const wtRoot = `${WS_A}/.qwen/worktrees`;
+    const wtPath = `${wtRoot}/legacy-fallback`;
+    const handle = makeChannel();
+    const bridge = makeBridge({
+      sessionScope: 'thread',
+      channelFactory: async () => handle.channel,
+    });
+
+    const spawned = await bridge.spawnOrAttach({
+      workspaceCwd: WS_A,
+      worktree: {
+        slug: 'legacy-fallback',
+        path: wtPath,
+        branch: 'worktree-legacy-fallback',
+      },
+      initialCwd: { path: wtPath, allowedRoots: [wtRoot] },
+    });
+
+    expect(spawned.currentCwd).toBeUndefined();
+    expect(bridge.getSessionCurrentCwd(spawned.sessionId)).toBe(WS_A);
+    await bridge.shutdown();
+  });
+
+  it('notifies onFailedSpawnTeardown on shared-channel newSession timeout and settles true only after abandoned close', async () => {
+    const wtRoot = `${WS_A}/.qwen/worktrees`;
+    const wtPath = `${wtRoot}/timed-out-wt`;
+    let resolveLateNewSession!: (resp: { sessionId: string }) => void;
+    let callCount = 0;
+    let closeCalls = 0;
+    const handle = makeChannel({
+      newSessionImpl: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve({ sessionId: 'sess-existing' });
+        }
+        return new Promise((resolve) => {
+          resolveLateNewSession = resolve;
+        });
+      },
+      extMethodImpl: async (method) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          closeCalls += 1;
+          return { closed: true };
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      sessionScope: 'thread',
+      initializeTimeoutMs: 40,
+      channelFactory: async () => handle.channel,
+    });
+
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const teardowns: Array<Promise<boolean>> = [];
+      await expect(
+        bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          worktree: {
+            slug: 'timed-out-wt',
+            path: wtPath,
+            branch: 'worktree-timed-out-wt',
+          },
+          initialCwd: { path: wtPath, allowedRoots: [wtRoot] },
+          onFailedSpawnTeardown: (settlement) => {
+            teardowns.push(settlement);
+          },
+        }),
+      ).rejects.toThrow(BridgeTimeoutError);
+
+      expect(teardowns).toHaveLength(1);
+      let settled: boolean | undefined;
+      void teardowns[0]!.then((value) => {
+        settled = value;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(settled).toBeUndefined();
+
+      resolveLateNewSession({ sessionId: 'sess-late-abandoned' });
+      await expect(teardowns[0]).resolves.toBe(true);
+      expect(closeCalls).toBe(1);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('resolves onFailedSpawnTeardown to false when empty-channel teardown kill rejects (R2-1)', async () => {
+    const wtRoot = `${WS_A}/.qwen/worktrees`;
+    const wtPath = `${wtRoot}/kill-failed-wt`;
+    const handle = makeChannel({
+      newSessionImpl: async () => {
+        throw new Error('newSession boom');
+      },
+    });
+    vi.spyOn(handle.channel, 'kill').mockRejectedValueOnce(
+      new Error('process tree survived SIGKILL'),
+    );
+    vi.spyOn(handle.channel, 'killSync').mockImplementation(() => {});
+    const bridge = makeBridge({
+      sessionScope: 'thread',
+      channelFactory: async () => handle.channel,
+    });
+
+    try {
+      const teardowns: Array<Promise<boolean>> = [];
+      await expect(
+        bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          worktree: {
+            slug: 'kill-failed-wt',
+            path: wtPath,
+            branch: 'worktree-kill-failed-wt',
+          },
+          initialCwd: { path: wtPath, allowedRoots: [wtRoot] },
+          onFailedSpawnTeardown: (settlement) => {
+            teardowns.push(settlement);
+          },
+        }),
+      ).rejects.toThrow();
+
+      expect(teardowns).toHaveLength(1);
+      await expect(teardowns[0]).resolves.toBe(false);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('resolves onFailedSpawnTeardown to false when a timed-out session id is reclaimed by a live session (R2-3)', async () => {
+    const wtRoot = `${WS_A}/.qwen/worktrees`;
+    const wtPath = `${wtRoot}/reclaimed-wt`;
+    const reclaimedId = 'sess-reclaimed';
+    let resolveTimedOut!: (resp: { sessionId: string }) => void;
+    let callCount = 0;
+    const handle = makeChannel({
+      newSessionImpl: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve({ sessionId: 'sess-existing' });
+        }
+        if (callCount === 2) {
+          return new Promise((resolve) => {
+            resolveTimedOut = resolve;
+          });
+        }
+        return Promise.resolve({ sessionId: reclaimedId });
+      },
+    });
+    const bridge = makeBridge({
+      sessionScope: 'thread',
+      initializeTimeoutMs: 40,
+      channelFactory: async () => handle.channel,
+    });
+
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const teardowns: Array<Promise<boolean>> = [];
+      await expect(
+        bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          worktree: {
+            slug: 'reclaimed-wt',
+            path: wtPath,
+            branch: 'worktree-reclaimed-wt',
+          },
+          initialCwd: { path: wtPath, allowedRoots: [wtRoot] },
+          onFailedSpawnTeardown: (settlement) => {
+            teardowns.push(settlement);
+          },
+        }),
+      ).rejects.toThrow(BridgeTimeoutError);
+
+      // A live session claims `reclaimedId` on the same channel before the
+      // abandoned newSession resolves, hitting the `id_reclaimed` branch.
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      resolveTimedOut({ sessionId: reclaimedId });
+      await expect(teardowns[0]).resolves.toBe(false);
+    } finally {
+      await bridge.shutdown();
+    }
   });
 
   it('does not fail initialization when span enrichment throws', async () => {
@@ -3100,15 +5384,36 @@ describe('createAcpSessionBridge', () => {
                 v: 1,
                 sessionId: params['sessionId'],
                 workspaceCwd: WS_A,
+                recovery: { kind: 'interrupted_prompt', canContinue: true },
                 state: {},
               };
             }
-            if (method === 'qwen/status/session/tasks') {
+            if (
+              method === 'qwen/status/session/tasks' ||
+              method === 'qwen/status/session/agents'
+            ) {
               return {
                 v: 1,
                 sessionId: params['sessionId'],
                 now: 1_700_000_000_000,
                 tasks: [],
+              };
+            }
+            if (method === 'qwen/status/session/task_runtime') {
+              return {
+                v: 1,
+                sessionId: params['sessionId'],
+                taskId: params['taskId'],
+                runtime: { outputTail: 'ready' },
+              };
+            }
+            if (method === 'qwen/status/session/agent_trace') {
+              return {
+                v: 1,
+                sessionId: params['sessionId'],
+                nodes: [],
+                rootAgentIds: [params['rootAgentId']],
+                warnings: [],
               };
             }
             if (method === 'qwen/status/session/lsp') {
@@ -3133,6 +5438,25 @@ describe('createAcpSessionBridge', () => {
                 ],
               };
             }
+            if (method === 'qwen/status/session/resources') {
+              return {
+                v: 1,
+                sessionId: params['sessionId'],
+                workspaceCwd: WS_A,
+                skills: {
+                  v: 1,
+                  workspaceCwd: WS_A,
+                  initialized: true,
+                  skills: [],
+                },
+                mcp: {
+                  v: 1,
+                  workspaceCwd: WS_A,
+                  initialized: true,
+                  servers: [],
+                },
+              };
+            }
             return {
               v: 1,
               sessionId: params['sessionId'],
@@ -3151,6 +5475,7 @@ describe('createAcpSessionBridge', () => {
       bridge.getSessionContextStatus(session.sessionId),
     ).resolves.toMatchObject({
       sessionId: session.sessionId,
+      recovery: { kind: 'interrupted_prompt', canContinue: true },
       state: {},
     });
     await expect(
@@ -3161,10 +5486,35 @@ describe('createAcpSessionBridge', () => {
       availableSkills: [],
     });
     await expect(
-      bridge.getSessionTasksStatus(session.sessionId),
+      bridge.getSessionTasksStatus(session.sessionId, {
+        includeWorkflows: true,
+        includeMonitorEvents: true,
+      }),
     ).resolves.toMatchObject({
       sessionId: session.sessionId,
       tasks: [],
+    });
+    await expect(
+      bridge.getSessionTaskRuntime(session.sessionId, 'bg_1', {
+        tailBytes: 65536,
+      }),
+    ).resolves.toMatchObject({
+      sessionId: session.sessionId,
+      taskId: 'bg_1',
+      runtime: { outputTail: 'ready' },
+    });
+    await expect(
+      bridge.getSessionAgentsStatus(session.sessionId),
+    ).resolves.toMatchObject({
+      sessionId: session.sessionId,
+      tasks: [],
+    });
+    await expect(
+      bridge.getSessionAgentTrace(session.sessionId, 'root-1'),
+    ).resolves.toMatchObject({
+      sessionId: session.sessionId,
+      rootAgentIds: ['root-1'],
+      nodes: [],
     });
     await expect(
       bridge.getSessionLspStatus(session.sessionId),
@@ -3179,12 +5529,34 @@ describe('createAcpSessionBridge', () => {
         },
       ],
     });
+    await expect(
+      bridge.getSessionResourcesStatus(session.sessionId),
+    ).resolves.toMatchObject({
+      sessionId: session.sessionId,
+      workspaceCwd: WS_A,
+      skills: { initialized: true, skills: [] },
+      mcp: { initialized: true, servers: [] },
+    });
     expect(handles[0]?.agent.extMethodCalls.map((c) => c.method)).toEqual([
       'qwen/status/session/context',
       'qwen/status/session/supported_commands',
       'qwen/status/session/tasks',
+      'qwen/status/session/task_runtime',
+      'qwen/status/session/agents',
+      'qwen/status/session/agent_trace',
       'qwen/status/session/lsp',
+      'qwen/status/session/resources',
     ]);
+    expect(handles[0]?.agent.extMethodCalls[2]?.params).toMatchObject({
+      sessionId: session.sessionId,
+      includeWorkflows: true,
+      includeMonitorEvents: true,
+    });
+    expect(handles[0]?.agent.extMethodCalls[3]?.params).toMatchObject({
+      sessionId: session.sessionId,
+      taskId: 'bg_1',
+      tailBytes: 65536,
+    });
 
     await bridge.shutdown();
   });
@@ -3557,6 +5929,114 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  it('flushes transcripts through the backward page barrier', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
+          return {
+            v: 1,
+            sessionId: params['sessionId'],
+            events: [],
+            hasMore: false,
+          };
+        }
+        throw new Error(`unexpected extMethod ${method}`);
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+
+    await bridge.flushSessionTranscript?.('session-1');
+
+    expect(handle.agent.extMethodCalls).toEqual([
+      {
+        method: SERVE_STATUS_EXT_METHODS.sessionTranscript,
+        params: {
+          cwd: WS_A,
+          sessionId: 'session-1',
+          direction: 'backward',
+          limit: 1,
+          flushOnly: true,
+        },
+      },
+    ]);
+
+    await bridge.shutdown();
+  });
+
+  it('gets turn-index pages through workspace status without creating a session', async () => {
+    const handles: ChannelHandle[] = [];
+    const bridge = makeBridge({
+      channelFactory: async () => {
+        const h = makeChannel({
+          extMethodImpl: (method, params) => {
+            if (method === SERVE_STATUS_EXT_METHODS.sessionTurnIndex) {
+              return {
+                v: 1,
+                sessionId: params['sessionId'],
+                snapshot: 'snapshot-1',
+                totalTurns: 1,
+                start: 0,
+                turns: [
+                  {
+                    ordinal: 0,
+                    turnId: 'record-1',
+                    kind: 'prompt',
+                    label: 'hello',
+                  },
+                ],
+              };
+            }
+            throw new Error(`unexpected extMethod ${method}`);
+          },
+        });
+        handles.push(h);
+        return h.channel;
+      },
+    });
+
+    const result = await bridge.getSessionTurnIndexPage({
+      sessionId: 'session-1',
+      snapshot: 'snapshot-1',
+      start: 0,
+      limit: 2,
+    });
+
+    expect(result).toEqual({
+      v: 1,
+      sessionId: 'session-1',
+      snapshot: 'snapshot-1',
+      totalTurns: 1,
+      start: 0,
+      turns: [
+        {
+          ordinal: 0,
+          turnId: 'record-1',
+          kind: 'prompt',
+          label: 'hello',
+        },
+      ],
+    });
+    expect(handles[0]?.agent.extMethodCalls).toEqual([
+      {
+        method: SERVE_STATUS_EXT_METHODS.sessionTurnIndex,
+        params: {
+          cwd: WS_A,
+          sessionId: 'session-1',
+          snapshot: 'snapshot-1',
+          start: 0,
+          limit: 2,
+        },
+      },
+    ]);
+    expect(handles[0]?.agent.newSessionCalls).toHaveLength(0);
+    expect(handles[0]?.agent.loadSessionCalls).toHaveLength(0);
+    expect(handles[0]?.agent.resumeSessionCalls).toHaveLength(0);
+    expect(handles[0]?.agent.promptCalls).toHaveLength(0);
+    expect(bridge.listWorkspaceSessions(WS_A)).toEqual([]);
+
+    await bridge.shutdown();
+  });
+
   it('times out transcript page status requests', async () => {
     vi.useFakeTimers();
     try {
@@ -3575,6 +6055,41 @@ describe('createAcpSessionBridge', () => {
       });
 
       const request = bridge.getSessionTranscriptPage({
+        sessionId: 'session-1',
+      });
+      const rejection =
+        // eslint-disable-next-line vitest/valid-expect -- awaited via `rejection` below, after the fake timers advance (handler attached early so the timeout rejection is not unhandled)
+        expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
+      await callSeen.promise;
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      await rejection;
+      expect(handle.agent.extMethodCalls).toHaveLength(1);
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out turn-index page status requests', async () => {
+    vi.useFakeTimers();
+    try {
+      const callSeen = deferred<void>();
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === SERVE_STATUS_EXT_METHODS.sessionTurnIndex) {
+            callSeen.resolve();
+            return new Promise<never>(() => {});
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      const request = bridge.getSessionTurnIndexPage({
         sessionId: 'session-1',
       });
       const rejection =
@@ -3633,6 +6148,27 @@ describe('createAcpSessionBridge', () => {
     ).rejects.toMatchObject({
       name: 'SessionNotFoundError',
       sessionId: 'missing-transcript',
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('maps a missing turn-index session (resourceNotFound) to SessionNotFoundError', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        if (method === SERVE_STATUS_EXT_METHODS.sessionTurnIndex) {
+          throw RequestError.resourceNotFound('session:missing-turn-index');
+        }
+        throw new Error(`unexpected extMethod ${method}`);
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+
+    await expect(
+      bridge.getSessionTurnIndexPage({ sessionId: 'missing-turn-index' }),
+    ).rejects.toMatchObject({
+      name: 'SessionNotFoundError',
+      sessionId: 'missing-turn-index',
     });
 
     await bridge.shutdown();
@@ -4057,12 +6593,19 @@ describe('createAcpSessionBridge', () => {
         .catch((error: unknown) => error);
       await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
 
+      const dispatched = vi.fn();
       await expect(
-        bridge.sendPrompt(second.sessionId, {
-          sessionId: second.sessionId,
-          prompt: [{ type: 'text', text: 'second' }],
-        }),
+        bridge.sendPrompt(
+          second.sessionId,
+          {
+            sessionId: second.sessionId,
+            prompt: [{ type: 'text', text: 'second' }],
+          },
+          undefined,
+          { onPromptDispatched: dispatched },
+        ),
       ).rejects.toBeDefined();
+      expect(dispatched).not.toHaveBeenCalled();
       expect(fail).toHaveBeenCalledWith(
         expect.objectContaining({ code: 'ndjson_queue_limit_exceeded' }),
       );
@@ -4148,50 +6691,187 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  it('separates concurrent skill-only and full refreshes for every session', async () => {
+    const skillsGate = deferred<Record<string, unknown>>();
+    const fullGate = deferred<Record<string, unknown>>();
+    const handle = makeChannel({
+      extMethodImpl: async (method, params) =>
+        method === SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh
+          ? await (params['skillsOnly'] ? skillsGate.promise : fullGate.promise)
+          : {},
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const first = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const second = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const skills = bridge.refreshExtensionsForAllSessions(undefined, {
+        skillsOnly: true,
+      });
+      const duplicate = bridge.refreshExtensionsForAllSessions(undefined, {
+        skillsOnly: true,
+      });
+      const full = bridge.refreshExtensionsForAllSessions();
+      await vi.waitFor(() =>
+        expect(handle.agent.extMethodCalls).toHaveLength(4),
+      );
+      expect(handle.agent.extMethodCalls.map(({ params }) => params)).toEqual([
+        { sessionId: first.sessionId, skillsOnly: true },
+        {
+          sessionId: second.sessionId,
+          refreshBootstrap: false,
+          skillsOnly: true,
+        },
+        { sessionId: first.sessionId },
+        { sessionId: second.sessionId, refreshBootstrap: false },
+      ]);
+      skillsGate.resolve({});
+      await expect(skills).resolves.toEqual({ refreshed: 2, failed: 0 });
+      await expect(duplicate).resolves.toEqual({ refreshed: 2, failed: 0 });
+      fullGate.reject(new Error('full refresh failed'));
+      await expect(full).resolves.toEqual({ refreshed: 0, failed: 2 });
+    } finally {
+      skillsGate.resolve({});
+      fullGate.resolve({});
+      await bridge.shutdown();
+    }
+  });
+
+  it('refreshes only selected extensions', async () => {
+    const handle = makeChannel();
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const second = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const third = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      await expect(
+        bridge.refreshExtensionsForAllSessions(undefined, { sessionIds: [] }),
+      ).resolves.toEqual({ refreshed: 0, failed: 0 });
+      expect(handle.agent.extMethodCalls).toEqual([]);
+      await expect(
+        bridge.refreshExtensionsForAllSessions(undefined, {
+          sessionIds: [second.sessionId, third.sessionId, second.sessionId],
+        }),
+      ).resolves.toEqual({ refreshed: 2, failed: 0 });
+      expect(handle.agent.extMethodCalls).toEqual([
+        {
+          method: SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
+          params: { sessionId: second.sessionId },
+        },
+        {
+          method: SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
+          params: { sessionId: third.sessionId, refreshBootstrap: false },
+        },
+      ]);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('refreshes survivors when a selected extension session closes after admission', async () => {
+    const handle = makeChannel();
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const first = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const second = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      bridge.getSessionSummary(first.sessionId);
+      bridge.getSessionSummary(second.sessionId);
+      await bridge.killSession(second.sessionId);
+      await expect(
+        bridge.refreshExtensionsForAllSessions(undefined, {
+          sessionIds: [first.sessionId, second.sessionId, second.sessionId],
+        }),
+      ).resolves.toEqual({ refreshed: 1, failed: 1 });
+      expect(
+        handle.agent.extMethodCalls.filter(
+          (call) =>
+            call.method ===
+            SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
+        ),
+      ).toEqual([
+        {
+          method: SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
+          params: { sessionId: first.sessionId },
+        },
+      ]);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
   it('bounds a hung session extension refresh', async () => {
     vi.useFakeTimers();
     const refreshGate = deferred<Record<string, unknown>>();
-    const handle = makeChannel({
+    const stalledHandle = makeChannel({
       extMethodImpl: async (method) =>
         method === SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh
           ? await refreshGate.promise
           : {},
     });
+    const replacementHandle = makeChannel();
+    const channelFactory = vi
+      .fn()
+      .mockResolvedValueOnce(stalledHandle.channel)
+      .mockResolvedValueOnce(replacementHandle.channel);
     const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
+      channelFactory,
     });
     try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const refresh = bridge.refreshExtensionsForAllSessions();
+      const overlappingRefresh = bridge.refreshExtensionsForAllSessions();
 
       await vi.advanceTimersByTimeAsync(30_000);
 
       await expect(refresh).resolves.toEqual({ refreshed: 0, failed: 1 });
-
-      const retry = bridge.refreshExtensionsForAllSessions();
+      await expect(overlappingRefresh).resolves.toEqual({
+        refreshed: 0,
+        failed: 1,
+      });
+      expect(stalledHandle.killed).toBe(false);
       expect(
-        handle.agent.extMethodCalls.filter(
+        stalledHandle.agent.extMethodCalls.filter(
           (call) =>
             call.method ===
             SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
         ),
       ).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(30_000);
-      await expect(retry).resolves.toEqual({ refreshed: 0, failed: 1 });
 
-      refreshGate.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
+      await bridge.closeSession(session.sessionId);
+      expect(stalledHandle.killed).toBe(true);
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       await expect(bridge.refreshExtensionsForAllSessions()).resolves.toEqual({
         refreshed: 1,
         failed: 0,
       });
+      expect(channelFactory).toHaveBeenCalledTimes(2);
       expect(
-        handle.agent.extMethodCalls.filter(
+        replacementHandle.agent.extMethodCalls.filter(
           (call) =>
             call.method ===
             SERVE_CONTROL_EXT_METHODS.workspaceExtensionsRefresh,
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
     } finally {
       refreshGate.resolve({});
       vi.useRealTimers();
@@ -4262,9 +6942,21 @@ describe('createAcpSessionBridge', () => {
     await expect(
       bridge.getSessionTasksStatus('missing'),
     ).rejects.toBeInstanceOf(SessionNotFoundError);
+    await expect(
+      bridge.getSessionAgentsStatus('missing'),
+    ).rejects.toBeInstanceOf(SessionNotFoundError);
+    await expect(bridge.getSessionAgentTrace('missing')).rejects.toBeInstanceOf(
+      SessionNotFoundError,
+    );
     await expect(bridge.getSessionLspStatus('missing')).rejects.toBeInstanceOf(
       SessionNotFoundError,
     );
+    await expect(
+      bridge.getSessionResourcesStatus('missing'),
+    ).rejects.toBeInstanceOf(SessionNotFoundError);
+    await expect(
+      bridge.getSessionSavedWorkflow('missing', 'deep-review'),
+    ).rejects.toBeInstanceOf(SessionNotFoundError);
   });
 
   it('reuses an echoed daemon-issued client id on attach', async () => {
@@ -4487,6 +7179,8 @@ describe('createAcpSessionBridge', () => {
     const loaded = await bridge.loadSession({
       sessionId: 'persisted-1',
       workspaceCwd: WS_A,
+      suppressWorktreeContextRestore: true,
+      deferAutomaticWorkUntilCwdRestore: true,
     });
 
     expect(loaded).toEqual({
@@ -4500,11 +7194,15 @@ describe('createAcpSessionBridge', () => {
       compactedReplay: [],
       liveJournal: [],
       lastEventId: 0,
+      replayProjectionWatermark: 0,
       eventEpoch: expect.any(String),
     });
     expect(handles[0]?.agent.loadSessionCalls).toEqual([
       {
-        _meta: {},
+        _meta: {
+          [DAEMON_SUPPRESS_WORKTREE_CONTEXT_RESTORE_META_KEY]: true,
+          [DAEMON_DEFER_AUTOMATIC_WORK_UNTIL_CWD_RESTORE_META_KEY]: true,
+        },
         sessionId: 'persisted-1',
         cwd: WS_A,
         mcpServers: [],
@@ -4519,6 +7217,64 @@ describe('createAcpSessionBridge', () => {
       }),
     ).resolves.toEqual({ stopReason: 'end_turn' });
     expect(handles[0]?.agent.promptCalls[0]?.sessionId).toBe('persisted-1');
+
+    await bridge.shutdown();
+  });
+
+  it('returns the explicit load approval override in restored state', async () => {
+    let approvalMode = ApprovalMode.PLAN;
+    const bridge = makeBridge({
+      channelFactory: async () =>
+        makeChannel({
+          loadSessionImpl: () =>
+            ({
+              modes: {
+                currentModeId: ApprovalMode.PLAN,
+                _meta: { planExecutionMode: ApprovalMode.YOLO },
+                availableModes: [],
+              },
+              configOptions: [
+                {
+                  id: 'mode',
+                  name: 'Approval mode',
+                  type: 'select',
+                  currentValue: ApprovalMode.PLAN,
+                  options: [],
+                },
+              ],
+            }) as unknown as LoadSessionResponse,
+          extMethodImpl: (method, params) => {
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionApprovalMode) {
+              const previous = approvalMode;
+              approvalMode = params['mode'] as ApprovalMode;
+              return { previous, current: approvalMode };
+            }
+            return {};
+          },
+        }).channel,
+    });
+
+    const loaded = await bridge.loadSession({
+      sessionId: 'persisted-approval',
+      workspaceCwd: WS_A,
+      approvalMode: ApprovalMode.DEFAULT,
+    });
+
+    expect(loaded.state.modes?.currentModeId).toBe(ApprovalMode.DEFAULT);
+    expect(loaded.state.modes?._meta?.['planExecutionMode']).toBeUndefined();
+    expect(
+      loaded.state.configOptions?.find((option) => option.id === 'mode'),
+    ).toMatchObject({ currentValue: ApprovalMode.DEFAULT });
+
+    const attached = await bridge.loadSession({
+      sessionId: 'persisted-approval',
+      workspaceCwd: WS_A,
+    });
+    expect(attached.state.modes?.currentModeId).toBe(ApprovalMode.DEFAULT);
+    expect(attached.state.modes?._meta?.['planExecutionMode']).toBeUndefined();
+    expect(
+      attached.state.configOptions?.find((option) => option.id === 'mode'),
+    ).toMatchObject({ currentValue: ApprovalMode.DEFAULT });
 
     await bridge.shutdown();
   });
@@ -4605,6 +7361,9 @@ describe('createAcpSessionBridge', () => {
     expect(loaded.artifactWarnings).toEqual([
       'skipped corrupt artifact record',
     ]);
+    expect(loaded.artifacts).toMatchObject([
+      { id: artifactId, title: 'Restored link', url: artifactUrl },
+    ]);
 
     await expect(
       bridge.getSessionArtifacts(loaded.sessionId),
@@ -4618,6 +7377,18 @@ describe('createAcpSessionBridge', () => {
         },
       ],
     });
+
+    // A warm re-attach (page reload / second tab on the still-live session)
+    // takes the already-live restore branch; it must carry the same snapshot
+    // so the header entry is early on the most common re-open path too.
+    const reattached = await bridge.loadSession({
+      sessionId,
+      workspaceCwd: WS_A,
+    });
+    expect(reattached.attached).toBe(true);
+    expect(reattached.artifacts).toMatchObject([
+      { id: artifactId, title: 'Restored link', url: artifactUrl },
+    ]);
 
     await bridge.shutdown();
   });
@@ -4652,6 +7423,7 @@ describe('createAcpSessionBridge', () => {
       'skipped artifact without id/title',
       'kept warning',
     ]);
+    expect(loaded).not.toHaveProperty('artifacts');
     await expect(
       bridge.getSessionArtifacts(loaded.sessionId),
     ).resolves.toMatchObject({
@@ -4662,37 +7434,540 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('clears durable artifacts but keeps live ephemerals when rewind returns an empty artifact snapshot', async () => {
-    const persistedSnapshots: unknown[] = [];
+  it('carries the live artifact count in the session summary, omitting zero', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        expect(method).toBe('qwen/control/session/artifacts/persist');
+        return {};
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    expect(
+      bridge.getSessionSummary(session.sessionId).artifactCount,
+    ).toBeUndefined();
+
+    await bridge.addSessionArtifact(
+      session.sessionId,
+      { title: 'Durable', url: 'https://example.com/summary-durable' },
+      { clientId: session.clientId },
+    );
+    await bridge.addSessionArtifact(
+      session.sessionId,
+      {
+        title: 'Ephemeral',
+        url: 'https://example.com/summary-ephemeral',
+        retention: 'ephemeral',
+      },
+      { clientId: session.clientId },
+    );
+
+    // The live summary count is the public list length (ephemeral included),
+    // matching what the header entry shows while the session is live.
+    expect(bridge.getSessionSummary(session.sessionId).artifactCount).toBe(2);
+    expect(
+      bridge
+        .listWorkspaceSessions(WS_A)
+        .find((s) => s.sessionId === session.sessionId)?.artifactCount,
+    ).toBe(2);
+
+    await bridge.shutdown();
+  });
+
+  it('keeps a restoring session visible with its artifact count withheld until the restore settles', async () => {
+    const sessionId = 'restore-window-summary';
+    const artifactUrl = 'https://example.com/restore-window';
+    const artifactId = stableSessionArtifactId(sessionId, `url:${artifactUrl}`);
+    let releaseRestore!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    const originalRestore = SessionArtifactStore.prototype.restore;
+    const restoreSpy = vi
+      .spyOn(SessionArtifactStore.prototype, 'restore')
+      .mockImplementation(async function (this: SessionArtifactStore, ...args) {
+        await restoreGate;
+        return originalRestore.apply(this, args);
+      });
+    // Release the gate and restore the prototype even when an assertion
+    // fails — otherwise one red case hangs every later restore in the file.
+    onTestFinished(() => {
+      releaseRestore();
+      restoreSpy.mockRestore();
+    });
     const bridge = makeBridge({
       channelFactory: async () =>
         makeChannel({
-          extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/artifacts/persist') {
-              if (params['kind'] === 'snapshot') {
-                persistedSnapshots.push(params['payload']);
-              }
-              return {};
-            }
-            expect(method).toBe('qwen/control/session/rewind');
-            return {
-              targetTurnIndex: 0,
-              filesChanged: [],
-              filesFailed: [],
+          loadSessionImpl: () =>
+            ({
               artifactSnapshot: {
                 v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
-                sessionId: SESS_A,
-                sequence: 0,
-                artifacts: [],
-                tombstonedIds: [],
-                stickyEphemeralIds: [],
+                sessionId,
+                sequence: 7,
+                artifacts: [
+                  {
+                    id: artifactId,
+                    kind: 'link',
+                    storage: 'external_url',
+                    source: 'client',
+                    status: 'available',
+                    title: 'Restore window link',
+                    url: artifactUrl,
+                    retention: 'restorable',
+                    clientRetained: true,
+                    createdAt: '2026-07-04T00:00:00.000Z',
+                    updatedAt: '2026-07-04T00:00:00.000Z',
+                  },
+                ],
                 warnings: [],
               },
-            };
-          },
+            }) as LoadSessionResponse,
         }).channel,
     });
+
+    const loadPromise = bridge.loadSession({ sessionId, workspaceCwd: WS_A });
+    // session/load registers the entry in byId before it awaits
+    // artifacts.restore(); getSessionSummary stops throwing once that
+    // registration lands, while the gated restore keeps the store empty.
+    await vi.waitFor(() => {
+      expect(() => bridge.getSessionSummary(sessionId)).not.toThrow();
+    });
+    // Inside that window the row must STAY visible (the accessor's contract
+    // is "all live sessions" — occupancy gates and live-state consume it),
+    // with the count withheld and the ambiguity carried explicitly so the
+    // list merge keeps the sidecar-enriched count instead of reading the
+    // omission as zero.
+    const pendingRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === sessionId);
+    expect(pendingRow).toBeDefined();
+    expect(pendingRow?.artifactCount).toBeUndefined();
+    expect(pendingRow?.artifactCountPending).toBe(true);
+
+    releaseRestore();
+    const loaded = await loadPromise;
+    expect(loaded.artifacts).toMatchObject([{ id: artifactId }]);
+    const settledRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === sessionId);
+    expect(settledRow?.artifactCount).toBe(1);
+    expect(settledRow?.artifactCountPending).toBeUndefined();
+
+    await bridge.shutdown();
+  });
+
+  it('withholds the partial count while a restore is repopulating the store', async () => {
+    const sessionId = 'restore-partial-summary';
+    const urls = [
+      'https://example.com/partial-a',
+      'https://example.com/partial-b',
+      'https://example.com/partial-c',
+    ];
+    const artifacts = urls.map((url) => ({
+      id: stableSessionArtifactId(sessionId, `url:${url}`),
+      kind: 'link',
+      storage: 'external_url',
+      source: 'client',
+      status: 'available',
+      title: url,
+      url,
+      retention: 'restorable',
+      clientRetained: true,
+      createdAt: '2026-07-04T00:00:00.000Z',
+      updatedAt: '2026-07-04T00:00:00.000Z',
+    }));
+    let releaseRestore!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    const originalRestore = SessionArtifactStore.prototype.restore;
+    const restoreSpy = vi
+      .spyOn(SessionArtifactStore.prototype, 'restore')
+      .mockImplementation(async function (
+        this: SessionArtifactStore,
+        snapshot,
+        options,
+      ) {
+        if (!snapshot) return originalRestore.call(this, snapshot, options);
+        // Apply the first artifact, then hold the restore mid-flight: the
+        // store now holds 1 of 3, the exact partial window a concurrent
+        // list request can land in.
+        const first = await originalRestore.call(
+          this,
+          { ...snapshot, artifacts: snapshot.artifacts.slice(0, 1) },
+          options,
+        );
+        await restoreGate;
+        const rest = await originalRestore.call(this, snapshot, options);
+        return [...first, ...rest];
+      });
+    onTestFinished(() => {
+      releaseRestore();
+      restoreSpy.mockRestore();
+    });
+    const bridge = makeBridge({
+      channelFactory: async () =>
+        makeChannel({
+          loadSessionImpl: () =>
+            ({
+              artifactSnapshot: {
+                v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+                sessionId,
+                sequence: 7,
+                artifacts,
+                warnings: [],
+              },
+            }) as LoadSessionResponse,
+        }).channel,
+    });
+
+    const loadPromise = bridge.loadSession({ sessionId, workspaceCwd: WS_A });
+    // Wait until the store really holds 1 of 3 (count() is the synchronous
+    // value stamped into the row; list() would queue behind the restore).
+    // The spy records the store as the call's this context (vitest types
+    // instances loosely, hence the double cast).
+    const capturedStore = () =>
+      restoreSpy.mock.instances[0] as unknown as
+        | SessionArtifactStore
+        | undefined;
+    await vi.waitFor(() => {
+      expect(capturedStore()?.count()).toBe(1);
+    });
+    // Mid-repopulation the row must carry ONLY the marker — a partial
+    // count would overlay the sidecar-enriched one in the list merge.
+    const partialRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === sessionId);
+    expect(partialRow).toBeDefined();
+    expect(partialRow?.artifactCount).toBeUndefined();
+    expect(partialRow?.artifactCountPending).toBe(true);
+
+    releaseRestore();
+    await loadPromise;
+    const settledRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === sessionId);
+    expect(settledRow?.artifactCount).toBe(3);
+    expect(settledRow?.artifactCountPending).toBeUndefined();
+
+    await bridge.shutdown();
+  });
+
+  it('withholds the artifact count while a rewind restore is repopulating the store', async () => {
+    const urls = [
+      'https://example.com/rewind-partial-a',
+      'https://example.com/rewind-partial-b',
+      'https://example.com/rewind-partial-c',
+    ];
+    let releaseRestore!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    const originalRestore = SessionArtifactStore.prototype.restore;
+    const restoreSpy = vi
+      .spyOn(SessionArtifactStore.prototype, 'restore')
+      .mockImplementation(async function (
+        this: SessionArtifactStore,
+        snapshot,
+        options,
+      ) {
+        if (!snapshot) return originalRestore.call(this, snapshot, options);
+        const first = await originalRestore.call(
+          this,
+          { ...snapshot, artifacts: snapshot.artifacts.slice(0, 1) },
+          options,
+        );
+        await restoreGate;
+        const rest = await originalRestore.call(this, snapshot, options);
+        return [...first, ...rest];
+      });
+    onTestFinished(() => {
+      releaseRestore();
+      restoreSpy.mockRestore();
+    });
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshot: {
+            v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+            sessionId: SESS_A,
+            sequence: 9,
+            artifacts: urls.map((url) => ({
+              id: stableSessionArtifactId(SESS_A, `url:${url}`),
+              kind: 'link',
+              storage: 'external_url',
+              source: 'client',
+              status: 'available',
+              title: url,
+              url,
+              retention: 'restorable',
+              clientRetained: true,
+              createdAt: '2026-07-04T00:00:00.000Z',
+              updatedAt: '2026-07-04T00:00:00.000Z',
+            })),
+            tombstonedIds: [],
+            stickyEphemeralIds: [],
+            warnings: [],
+          },
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
+    // Two pre-rewind durables make the partial window observable: the count
+    // drops 2 → 1 only once the gated restore applied the first snapshot
+    // artifact, so the waitFor cannot land on the pre-rewind state.
+    for (const url of [
+      'https://example.com/pre-rewind-a',
+      'https://example.com/pre-rewind-b',
+    ]) {
+      await bridge.addSessionArtifact(
+        session.sessionId,
+        { title: url, url },
+        { clientId: session.clientId },
+      );
+    }
+
+    const rewindPromise = bridge.rewindSession(
+      session.sessionId,
+      { promptId: 'prompt-1' },
+      { clientId: session.clientId },
+    );
+    const capturedStore = () =>
+      restoreSpy.mock.instances[0] as unknown as
+        | SessionArtifactStore
+        | undefined;
+    await vi.waitFor(() => {
+      expect(capturedStore()?.count()).toBe(1);
+    });
+    const partialRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === session.sessionId);
+    expect(partialRow).toBeDefined();
+    expect(partialRow?.artifactCount).toBeUndefined();
+    expect(partialRow?.artifactCountPending).toBe(true);
+
+    releaseRestore();
+    await expect(rewindPromise).resolves.toMatchObject({ targetTurnIndex: 0 });
+    const settledRow = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === session.sessionId);
+    expect(settledRow?.artifactCount).toBe(3);
+    expect(settledRow?.artifactCountPending).toBeUndefined();
+
+    await bridge.shutdown();
+  });
+
+  it('clears the rewind pending marker when the restore rejects', async () => {
+    // A leaked marker would stamp artifactCountPending on every later
+    // summary (the merge keeps the stale sidecar count forever), block
+    // conditional close, and stall the drain predicate.
+    const restoreSpy = vi
+      .spyOn(SessionArtifactStore.prototype, 'restore')
+      .mockRejectedValueOnce(new Error('snapshot directory missing'));
+    onTestFinished(() => restoreSpy.mockRestore());
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshot: {
+            v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+            sessionId: SESS_A,
+            sequence: 9,
+            artifacts: [
+              {
+                id: stableSessionArtifactId(
+                  SESS_A,
+                  'url:https://example.com/rewind-reject',
+                ),
+                kind: 'link',
+                storage: 'external_url',
+                source: 'client',
+                status: 'available',
+                title: 'Rewind reject link',
+                url: 'https://example.com/rewind-reject',
+                retention: 'restorable',
+                clientRetained: true,
+                createdAt: '2026-07-04T00:00:00.000Z',
+                updatedAt: '2026-07-04T00:00:00.000Z',
+              },
+            ],
+            tombstonedIds: [],
+            stickyEphemeralIds: [],
+            warnings: [],
+          },
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
+
+    await expect(
+      bridge.rewindSession(
+        session.sessionId,
+        { promptId: 'prompt-1' },
+        { clientId: session.clientId },
+      ),
+    ).rejects.toThrow('snapshot directory missing');
+
+    const row = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === session.sessionId);
+    expect(row).toBeDefined();
+    expect(row?.artifactCountPending).toBeUndefined();
+
+    await bridge.shutdown();
+  });
+
+  it('keys the pending-restore marker per session on a shared channel', async () => {
+    const restoringId = 'restore-keying-restoring';
+    const settledId = 'restore-keying-settled';
+    const link = (sessionId: string, url: string) => ({
+      id: stableSessionArtifactId(sessionId, `url:${url}`),
+      kind: 'link',
+      storage: 'external_url',
+      source: 'client',
+      status: 'available',
+      title: url,
+      url,
+      retention: 'restorable',
+      clientRetained: true,
+      createdAt: '2026-07-04T00:00:00.000Z',
+      updatedAt: '2026-07-04T00:00:00.000Z',
+    });
+    let releaseRestore!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    const originalRestore = SessionArtifactStore.prototype.restore;
+    const stores = new Map<string, SessionArtifactStore>();
+    const restoreSpy = vi
+      .spyOn(SessionArtifactStore.prototype, 'restore')
+      .mockImplementation(async function (
+        this: SessionArtifactStore,
+        snapshot,
+        options,
+      ) {
+        if (!snapshot) return originalRestore.call(this, snapshot, options);
+        // Key by the snapshot's session id — the store's own sessionId is
+        // private, and tsc --build typechecks the test files.
+        stores.set(snapshot.sessionId, this);
+        if (snapshot.sessionId !== restoringId) {
+          return originalRestore.call(this, snapshot, options);
+        }
+        const first = await originalRestore.call(
+          this,
+          { ...snapshot, artifacts: snapshot.artifacts.slice(0, 1) },
+          options,
+        );
+        await restoreGate;
+        const rest = await originalRestore.call(this, snapshot, options);
+        return [...first, ...rest];
+      });
+    onTestFinished(() => {
+      releaseRestore();
+      restoreSpy.mockRestore();
+    });
+    const bridge = makeBridge({
+      channelFactory: async () =>
+        makeChannel({
+          loadSessionImpl: (request) =>
+            ({
+              artifactSnapshot: {
+                v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+                sessionId: request.sessionId,
+                sequence: 7,
+                artifacts: [
+                  link(
+                    request.sessionId,
+                    `https://example.com/${request.sessionId}-a`,
+                  ),
+                  link(
+                    request.sessionId,
+                    `https://example.com/${request.sessionId}-b`,
+                  ),
+                ],
+                warnings: [],
+              },
+            }) as LoadSessionResponse,
+        }).channel,
+    });
+
+    const restoringLoad = bridge.loadSession({
+      sessionId: restoringId,
+      workspaceCwd: WS_A,
+    });
+    // The second session loads on the SAME channel while the first
+    // restore is gated: its settled count must not be withheld by the
+    // other session's pending marker.
+    await bridge.loadSession({ sessionId: settledId, workspaceCwd: WS_A });
+    await vi.waitFor(() => {
+      expect(stores.get(restoringId)?.count()).toBe(1);
+    });
+    const rows = bridge.listWorkspaceSessions(WS_A);
+    const restoringRow = rows.find((s) => s.sessionId === restoringId);
+    const settledRow = rows.find((s) => s.sessionId === settledId);
+    expect(restoringRow?.artifactCount).toBeUndefined();
+    expect(restoringRow?.artifactCountPending).toBe(true);
+    expect(settledRow?.artifactCount).toBe(2);
+    expect(settledRow?.artifactCountPending).toBeUndefined();
+
+    releaseRestore();
+    await restoringLoad;
+    const after = bridge
+      .listWorkspaceSessions(WS_A)
+      .find((s) => s.sessionId === restoringId);
+    expect(after?.artifactCount).toBe(2);
+    expect(after?.artifactCountPending).toBeUndefined();
+
+    await bridge.shutdown();
+  });
+
+  it('clears durable artifacts but keeps live ephemerals when rewind returns an empty artifact snapshot', async () => {
+    const persistedSnapshots: unknown[] = [];
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          if (params['kind'] === 'snapshot') {
+            persistedSnapshots.push(params['payload']);
+          }
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshot: {
+            v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+            sessionId: SESS_A,
+            sequence: 0,
+            artifacts: [],
+            tombstonedIds: [],
+            stickyEphemeralIds: [],
+            warnings: [],
+          },
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
     const durable = await bridge.addSessionArtifact(
       session.sessionId,
       {
@@ -4749,27 +8024,26 @@ describe('createAcpSessionBridge', () => {
 
   it('keeps durable artifacts when rewind cannot rebuild an artifact snapshot', async () => {
     const persistedSnapshots: unknown[] = [];
-    const bridge = makeBridge({
-      channelFactory: async () =>
-        makeChannel({
-          extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/artifacts/persist') {
-              if (params['kind'] === 'snapshot') {
-                persistedSnapshots.push(params['payload']);
-              }
-              return {};
-            }
-            expect(method).toBe('qwen/control/session/rewind');
-            return {
-              targetTurnIndex: 0,
-              filesChanged: [],
-              filesFailed: [],
-              artifactSnapshotUnavailable: 'artifact journal read failed',
-            };
-          },
-        }).channel,
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          if (params['kind'] === 'snapshot') {
+            persistedSnapshots.push(params['payload']);
+          }
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshotUnavailable: 'artifact journal read failed',
+        };
+      },
     });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
     const durable = await bridge.addSessionArtifact(
       session.sessionId,
       {
@@ -4806,26 +8080,25 @@ describe('createAcpSessionBridge', () => {
 
   it('keeps durable artifacts when rewind omits artifact snapshot metadata', async () => {
     const persistedSnapshots: unknown[] = [];
-    const bridge = makeBridge({
-      channelFactory: async () =>
-        makeChannel({
-          extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/artifacts/persist') {
-              if (params['kind'] === 'snapshot') {
-                persistedSnapshots.push(params['payload']);
-              }
-              return {};
-            }
-            expect(method).toBe('qwen/control/session/rewind');
-            return {
-              targetTurnIndex: 0,
-              filesChanged: [],
-              filesFailed: [],
-            };
-          },
-        }).channel,
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          if (params['kind'] === 'snapshot') {
+            persistedSnapshots.push(params['payload']);
+          }
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+        };
+      },
     });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
     const durable = await bridge.addSessionArtifact(
       session.sessionId,
       {
@@ -4873,64 +8146,63 @@ describe('createAcpSessionBridge', () => {
       `url:${stickyUrl}`,
     );
     const persistedSnapshots: unknown[] = [];
-    const bridge = makeBridge({
-      channelFactory: async () =>
-        makeChannel({
-          extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/artifacts/persist') {
-              if (params['kind'] === 'snapshot') {
-                persistedSnapshots.push(params['payload']);
-              }
-              return {};
-            }
-            expect(method).toBe('qwen/control/session/rewind');
-            return {
-              targetTurnIndex: 0,
-              filesChanged: [],
-              filesFailed: [],
-              artifactSnapshot: {
-                v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
-                sessionId: SESS_A,
-                sequence: 8,
-                artifacts: [
-                  {
-                    id: rewoundArtifactId,
-                    kind: 'link',
-                    storage: 'external_url',
-                    source: 'client',
-                    status: 'available',
-                    title: 'Rewound artifact',
-                    url: rewoundUrl,
-                    retention: 'restorable',
-                    clientRetained: true,
-                    createdAt: '2026-07-04T00:00:00.000Z',
-                    updatedAt: '2026-07-04T00:00:00.000Z',
-                  },
-                ],
-                tombstonedIds: [],
-                stickyEphemeralIds: [stickyArtifactId],
-                markerArtifacts: [
-                  {
-                    id: stickyArtifactId,
-                    kind: 'link',
-                    storage: 'external_url',
-                    source: 'client',
-                    status: 'available',
-                    title: 'Sticky artifact',
-                    url: stickyUrl,
-                    retention: 'restorable',
-                    clientRetained: true,
-                    createdAt: '2026-07-04T00:00:00.000Z',
-                    updatedAt: '2026-07-04T00:00:00.000Z',
-                  },
-                ],
-                warnings: [],
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          if (params['kind'] === 'snapshot') {
+            persistedSnapshots.push(params['payload']);
+          }
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 0,
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshot: {
+            v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+            sessionId: SESS_A,
+            sequence: 8,
+            artifacts: [
+              {
+                id: rewoundArtifactId,
+                kind: 'link',
+                storage: 'external_url',
+                source: 'client',
+                status: 'available',
+                title: 'Rewound artifact',
+                url: rewoundUrl,
+                retention: 'restorable',
+                clientRetained: true,
+                createdAt: '2026-07-04T00:00:00.000Z',
+                updatedAt: '2026-07-04T00:00:00.000Z',
               },
-            };
+            ],
+            tombstonedIds: [],
+            stickyEphemeralIds: [stickyArtifactId],
+            markerArtifacts: [
+              {
+                id: stickyArtifactId,
+                kind: 'link',
+                storage: 'external_url',
+                source: 'client',
+                status: 'available',
+                title: 'Sticky artifact',
+                url: stickyUrl,
+                retention: 'restorable',
+                clientRetained: true,
+                createdAt: '2026-07-04T00:00:00.000Z',
+                updatedAt: '2026-07-04T00:00:00.000Z',
+              },
+            ],
+            warnings: [],
           },
-        }).channel,
+        };
+      },
     });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(bridge, handle, session.sessionId);
     await bridge.addSessionArtifact(
       session.sessionId,
       {
@@ -5022,36 +8294,42 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('surfaces rewind artifact snapshot persistence warnings', async () => {
-    const bridge = makeBridge({
-      channelFactory: async () =>
-        makeChannel({
-          extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/artifacts/persist') {
-              if (params['kind'] === 'snapshot') {
-                throw new Error('disk full');
-              }
-              return {};
-            }
-            expect(method).toBe('qwen/control/session/rewind');
-            return {
-              targetTurnIndex: 0,
-              filesChanged: [],
-              filesFailed: [],
-              artifactSnapshot: {
-                v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
-                sessionId: SESS_A,
-                sequence: 0,
-                artifacts: [],
-                tombstonedIds: [],
-                stickyEphemeralIds: [],
-                warnings: [],
-              },
-            };
+  it('surfaces rewind artifact snapshot persistence warnings and preserves the target identity', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method === 'qwen/control/session/artifacts/persist') {
+          if (params['kind'] === 'snapshot') {
+            throw new Error('disk full');
+          }
+          return {};
+        }
+        expect(method).toBe('qwen/control/session/rewind');
+        return {
+          targetTurnIndex: 2,
+          daemonPromptId: 'daemon-echo-must-be-ignored',
+          filesChanged: [],
+          filesFailed: [],
+          artifactSnapshot: {
+            v: SESSION_ARTIFACT_PERSISTENCE_VERSION,
+            sessionId: SESS_A,
+            sequence: 0,
+            artifacts: [],
+            tombstonedIds: [],
+            stickyEphemeralIds: [],
+            warnings: [],
           },
-        }).channel,
+        };
+      },
     });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await seedRewindTarget(
+      bridge,
+      handle,
+      session.sessionId,
+      'prompt-1',
+      'daemon-B',
+    );
     const abort = new AbortController();
     const rewoundEvent = (async () => {
       for await (const event of bridge.subscribeEvents(session.sessionId, {
@@ -5061,24 +8339,40 @@ describe('createAcpSessionBridge', () => {
       }
       return undefined;
     })();
+    const stderr = vi
+      .spyOn(process.stderr, 'write')
+      .mockReturnValue(true as never);
 
-    await expect(
-      bridge.rewindSession(
-        session.sessionId,
-        { promptId: 'prompt-1' },
-        { clientId: session.clientId },
-      ),
-    ).resolves.toMatchObject({
-      targetTurnIndex: 0,
-      warnings: ['artifact snapshot not persisted'],
-    });
-    await expect(rewoundEvent).resolves.toMatchObject({
-      type: 'session_rewound',
-      data: { warnings: ['artifact snapshot not persisted'] },
-    });
-    abort.abort();
-
-    await bridge.shutdown();
+    try {
+      await expect(
+        bridge.rewindSession(
+          session.sessionId,
+          { promptId: 'prompt-1' },
+          { clientId: session.clientId },
+        ),
+      ).resolves.toMatchObject({
+        targetTurnIndex: 2,
+        warnings: ['artifact snapshot not persisted'],
+      });
+      await expect(rewoundEvent).resolves.toMatchObject({
+        type: 'session_rewound',
+        data: {
+          targetTurnIndex: 2,
+          daemonPromptId: 'daemon-B',
+          warnings: ['artifact snapshot not persisted'],
+        },
+      });
+      expect(stderr).toHaveBeenCalledWith(
+        expect.stringContaining('action=snapshot_failed'),
+      );
+      expect(stderr).toHaveBeenCalledWith(
+        expect.stringContaining('action=rewind_snapshot_warning'),
+      );
+    } finally {
+      abort.abort();
+      await bridge.shutdown();
+      stderr.mockRestore();
+    }
   });
 
   it('loads history replay from response metadata when requested', async () => {
@@ -5158,6 +8452,440 @@ describe('createAcpSessionBridge', () => {
     });
     await iterator.return?.();
     await bridge.shutdown();
+  });
+
+  it.each([
+    [1, 'executionLifecycle'],
+    [1025, 'executionLifecycle'],
+    [1, 'hookLifecycle'],
+    [1025, 'hookLifecycle'],
+  ] as const)(
+    'supplements a persisted page with %i unpersisted %s frames',
+    async (count, metaKey) => {
+      const handle = makeChannel({
+        extMethodImpl: (method, params) => {
+          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript)
+            throw new Error(`unexpected ${method}`);
+          return {
+            v: 1,
+            sessionId: params['sessionId'],
+            events: [],
+            hasMore: false,
+          };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        for (let index = 0; index < count; index++) {
+          await handle.agentConnection.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: 'body must not enter lifecycle supplement',
+              },
+              _meta: {
+                [metaKey]: {
+                  v: 1,
+                  kind: metaKey === 'hookLifecycle' ? 'hook' : 'request',
+                  executionId: `execution-${index}`,
+                  sessionId: session.sessionId,
+                  promptId: 'prompt',
+                  model: 'model',
+                  phase: 'ended',
+                  startedAt: 1,
+                  endedAt: 2,
+                  durationMs: 1,
+                  outcome: 'success',
+                },
+              },
+            },
+          });
+        }
+        const memory = bridge.getSessionReplaySnapshot(session.sessionId)!;
+        const refreshed = await bridge.loadSession({
+          sessionId: session.sessionId,
+          workspaceCwd: WS_A,
+          clientId: session.clientId,
+          historyReplay: 'response',
+          liveReplayMode: 'summary',
+          historyPageSize: 100,
+        });
+        expect(refreshed.compactedReplay).toEqual([]);
+        expect(refreshed.liveJournal).toEqual([]);
+        expect(refreshed.lifecycleReplay).toHaveLength(Math.min(count, 1024));
+        expect(refreshed.lifecycleReplayIncomplete).toBe(count > 1024);
+        expect(refreshed.lastEventId).toBe(memory.lastEventId);
+        expect(refreshed.eventEpoch).toBe(
+          bridge.getSessionEventEpoch(session.sessionId),
+        );
+        expect(JSON.stringify(refreshed.lifecycleReplay)).not.toContain(
+          'body must not enter',
+        );
+        expect(refreshed.lifecycleReplay?.at(-1)?.data).toMatchObject({
+          _meta: {
+            [metaKey]: { executionId: `execution-${count - 1}` },
+          },
+        });
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  it.each(['full', 'summary'] as const)(
+    'supplements a persisted page with retained Mod logs in %s replay',
+    async (liveReplayMode) => {
+      const persisted: BridgeEvent = {
+        v: 1,
+        type: 'session_update',
+        data: {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'persisted prompt' },
+        },
+      };
+      const handle = makeChannel({
+        promptImpl: async ({ sessionId }) => {
+          await handle.agentConnection.extNotification(
+            'qwen/notify/session/mod-log',
+            { sessionId, plugin: 'mod', text: 'during turn' },
+          );
+          return { stopReason: 'end_turn' };
+        },
+        extMethodImpl: (method, params) => {
+          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript)
+            throw new Error(`unexpected ${method}`);
+          return {
+            v: 1,
+            sessionId: params['sessionId'],
+            events: [persisted],
+            hasMore: true,
+            nextCursor: 'older-page',
+          };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const { sessionId } = session;
+        await bridge.sendPrompt(sessionId, {
+          sessionId,
+          prompt: [{ type: 'text', text: 'live prompt' }],
+        });
+        const idleLog = { sessionId, plugin: 'mod', text: 'after turn' };
+        await handle.agentConnection.extNotification(
+          'qwen/notify/session/mod-log',
+          idleLog,
+        );
+        await vi.waitFor(() => {
+          expect(
+            bridge.getSessionReplaySnapshot(sessionId)?.liveJournal,
+          ).toContainEqual(expect.objectContaining({ data: idleLog }));
+        });
+        const snapshot = bridge.getSessionReplaySnapshot(sessionId)!;
+        const refreshed = await bridge.loadSession({
+          sessionId,
+          workspaceCwd: WS_A,
+          clientId: session.clientId,
+          historyReplay: 'response',
+          historyPageSize: 100,
+          liveReplayMode,
+          compactedReplayMode: liveReplayMode,
+        });
+        expect(refreshed.compactedReplay).toEqual([
+          persisted,
+          expect.objectContaining({
+            type: 'mod_log',
+            data: { sessionId, plugin: 'mod', text: 'during turn' },
+          }),
+        ]);
+        expect(refreshed.liveJournal).toEqual([
+          expect.objectContaining({ type: 'mod_log', data: idleLog }),
+        ]);
+        expect(refreshed.historyHasMore).toBe(true);
+        expect(refreshed.lastEventId).toBe(snapshot.lastEventId);
+        expect(refreshed.eventEpoch).toBe(
+          bridge.getSessionEventEpoch(sessionId),
+        );
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  it('replays retained Mod logs before the next persisted prompt record', async () => {
+    const events: BridgeEvent[] = [];
+    const persisted = (
+      recordId: string,
+      timestamp: number | string,
+      sessionUpdate: string,
+      text: string,
+    ): BridgeEvent => ({
+      v: 1,
+      type: 'session_update',
+      data: {
+        sessionUpdate,
+        content: { type: 'text', text },
+        timestamp,
+        _meta: { timestamp, 'qwen.session.recordId': recordId },
+      },
+    });
+    let turns = 0;
+    const handle = makeChannel({
+      promptImpl: async ({ sessionId }) => {
+        await handle.agentConnection.extNotification(
+          'qwen/notify/session/mod-log',
+          { sessionId, plugin: 'mod', text: `turn ${++turns}` },
+        );
+        return { stopReason: 'end_turn' };
+      },
+      extMethodImpl: (method, params) => {
+        if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript)
+          throw new Error(`unexpected ${method}`);
+        return {
+          v: 1,
+          sessionId: params['sessionId'],
+          events,
+          hasMore: true,
+          nextCursor: 'older-page',
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const { sessionId, clientId } = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+      });
+      const log = (text: string) =>
+        expect.objectContaining({
+          type: 'mod_log',
+          data: { sessionId, plugin: 'mod', text },
+        });
+      const prompt = () =>
+        bridge.sendPrompt(sessionId, {
+          sessionId,
+          prompt: [{ type: 'text', text: 'live prompt' }],
+        });
+      await handle.agentConnection.extNotification(
+        'qwen/notify/session/mod-log',
+        { sessionId, plugin: 'mod', text: 'startup' },
+      );
+      const nextTimestampAfter = (replay: 'liveJournal' | 'compactedTurns') =>
+        vi.waitFor(() => {
+          const latest = bridge
+            .getSessionReplaySnapshot(sessionId)
+            ?.[replay].findLast((event) => event.type === 'mod_log');
+          const timestamp = latest?._meta?.['serverTimestamp'];
+          if (typeof timestamp !== 'number')
+            throw new Error('Missing Mod log bridge timestamp');
+          expect(Date.now()).toBeGreaterThan(timestamp);
+          return timestamp + 1;
+        });
+      const firstTime = await nextTimestampAfter('liveJournal');
+      await prompt();
+      const nextTime = new Date(
+        await nextTimestampAfter('compactedTurns'),
+      ).toISOString();
+      await prompt();
+      events.push(
+        persisted(
+          'prompt-one',
+          firstTime,
+          'user_message_chunk',
+          'First prompt',
+        ),
+        persisted('reply-one', firstTime, 'agent_message_chunk', 'First reply'),
+        // A synthetic gap update can precede the message in the same record.
+        persisted('prompt-two', nextTime, 'agent_message_chunk', 'Gap notice'),
+        persisted('prompt-two', nextTime, 'user_message_chunk', 'Next prompt'),
+        persisted('prompt-two', nextTime, 'user_message_chunk', 'More input'),
+        persisted('reply-two', nextTime, 'agent_message_chunk', 'Next reply'),
+      );
+      const loaded = await bridge.loadSession({
+        sessionId,
+        clientId,
+        workspaceCwd: WS_A,
+        historyReplay: 'response',
+        historyPageSize: 20,
+      });
+      expect(loaded.compactedReplay).toEqual([
+        log('startup'),
+        ...events.slice(0, 2),
+        log('turn 1'),
+        ...events.slice(2),
+        log('turn 2'),
+      ]);
+      expect(loaded.historyHasMore).toBe(true);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('supplements a persisted page with tool lifecycle metadata only', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method, params) => {
+        if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript)
+          throw new Error(`unexpected ${method}`);
+        return {
+          v: 1,
+          sessionId: params['sessionId'],
+          events: [],
+          hasMore: false,
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const lifecycle = {
+        v: 1,
+        kind: 'tool',
+        executionId: 'tool-execution',
+        sessionId: session.sessionId,
+        callId: 'tool-call',
+        toolName: 'read_file',
+        phase: 'ended',
+        startedAt: 1,
+        endedAt: 2,
+        executionDurationMs: 1,
+        executionStatus: 'success',
+        outcome: 'success',
+      };
+      await handle.agentConnection.sessionUpdate({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tool-call',
+          content: [
+            {
+              type: 'content',
+              content: { type: 'text', text: 'private tool body' },
+            },
+          ],
+          _meta: { toolLifecycle: lifecycle },
+        },
+      });
+      const refreshed = await bridge.loadSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+        clientId: session.clientId,
+        historyReplay: 'response',
+        liveReplayMode: 'summary',
+        historyPageSize: 100,
+      });
+      expect(refreshed.compactedReplay).toEqual([]);
+      expect(refreshed.lifecycleReplay).toEqual([
+        {
+          v: 1,
+          type: 'session_update',
+          id: expect.any(Number),
+          data: { _meta: { toolLifecycle: lifecycle } },
+        },
+      ]);
+      expect(refreshed.lifecycleReplayIncomplete).toBe(false);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('preserves completed request lifecycles before transcript persistence', async () => {
+    const handle = makeChannel({
+      promptImpl: async (params) => {
+        for (const executionId of ['request-one', 'request-two']) {
+          for (const phase of ['started', 'ended'] as const) {
+            await handle.agentConnection.sessionUpdate({
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: '' },
+                _meta: {
+                  executionLifecycle: {
+                    v: 1,
+                    kind: 'request',
+                    executionId,
+                    sessionId: params.sessionId,
+                    promptId: 'prompt',
+                    model: 'model',
+                    phase,
+                    startedAt: 1,
+                    ...(phase === 'ended'
+                      ? { endedAt: 2, durationMs: 1, outcome: 'success' }
+                      : {}),
+                  },
+                },
+              },
+            });
+          }
+        }
+        await handle.agentConnection.sessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'final visible answer' },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      extMethodImpl: (method, params) => {
+        if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript)
+          throw new Error(`unexpected ${method}`);
+        return {
+          v: 1,
+          sessionId: params['sessionId'],
+          events: [],
+          hasMore: false,
+        };
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    try {
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'two requests' }],
+      });
+      const memory = bridge.getSessionReplaySnapshot(session.sessionId)!;
+      expect(
+        memory.compactedTurns.some((event) => event.type === 'turn_complete'),
+      ).toBe(true);
+      const refreshed = await bridge.loadSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+        clientId: session.clientId,
+        historyReplay: 'response',
+        liveReplayMode: 'summary',
+        historyPageSize: 100,
+      });
+      expect(refreshed.compactedReplay).toEqual([]);
+      expect(refreshed.liveJournal).toEqual([]);
+      expect(refreshed.lifecycleReplayIncomplete).toBe(false);
+      expect(refreshed.lastEventId).toBe(memory.lastEventId);
+      for (const executionId of ['request-one', 'request-two']) {
+        for (const phase of ['started', 'ended']) {
+          expect(refreshed.lifecycleReplay).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                data: expect.objectContaining({
+                  _meta: expect.objectContaining({
+                    executionLifecycle: expect.objectContaining({
+                      executionId,
+                      phase,
+                    }),
+                  }),
+                }),
+              }),
+            ]),
+          );
+        }
+      }
+      expect(JSON.stringify(refreshed.lifecycleReplay)).not.toContain(
+        'final visible answer',
+      );
+    } finally {
+      await bridge.shutdown();
+    }
   });
 
   it('refreshes an attached load from a bounded persisted page', async () => {
@@ -5242,6 +8970,423 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  it.each([
+    {
+      label: 'question',
+      sessionSuffix: 'question',
+      toolCall: {
+        toolCallId: 'q1',
+        title: 'Ask user 1 question',
+        _meta: {
+          toolName: 'ask_user_question',
+          qwenInteractionKind: 'user_question',
+          qwenQuestions: [{ question: 'Continue?' }],
+        },
+      },
+      options: [
+        { optionId: 'proceed_once', name: 'Submit', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      waitFlag: 'isWaitingForUserQuestion' as const,
+      voteOptionId: 'proceed_once',
+      payloadMarks: ['Continue?', 'proceed_once'],
+    },
+    {
+      // The guard is kind-agnostic: a plain tool-approval request with no
+      // question metadata must be re-presented exactly like a question.
+      // Narrowing the guard to the question kind must turn this variant red.
+      label: 'tool permission',
+      sessionSuffix: 'permission',
+      toolCall: {
+        toolCallId: 'perm-1',
+        title: 'Run command',
+        kind: 'execute',
+      },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      waitFlag: 'isWaitingForPermission' as const,
+      voteOptionId: 'allow',
+      // 'allow' alone would be satisfied by the option kind ("allow_once")
+      // even if its optionId were stripped — match the frame's own spelling.
+      payloadMarks: ['Run command', '"optionId":"allow"'],
+    },
+  ])(
+    'serves the in-memory journal on refreshed load while a $label is pending',
+    async (variant) => {
+      const handle = makeChannel({
+        loadSessionImpl: () => ({
+          _meta: {
+            'qwen.session.loadReplay': {
+              v: 1,
+              updates: [
+                {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'initial prompt' },
+                },
+              ],
+            },
+          },
+        }),
+        extMethodImpl: (method, params) => {
+          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript) {
+            throw new Error(`unexpected extMethod ${method}`);
+          }
+          // The persisted page can never contain the pending interaction:
+          // permission requests are journaled in memory only.
+          return {
+            v: 1,
+            sessionId: params['sessionId'],
+            events: [
+              {
+                v: 1,
+                type: 'session_update',
+                data: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'persisted tail' },
+                  _meta: { 'qwen.session.recordId': 'record-persisted' },
+                },
+              },
+            ],
+            hasMore: false,
+          };
+        },
+      });
+      // Count only the refreshed-load loop's fetches (identified by the
+      // requested page size); the pagination-anchor backfill fetches with a
+      // different fixed limit and must not be attributed to the guard.
+      const loopTranscriptFetches = () =>
+        handle.agent.extMethodCalls.filter(
+          (call) =>
+            call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript &&
+            (call.params as { limit?: number }).limit === 100,
+        ).length;
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const loaded = await bridge.loadSession({
+        sessionId: `persisted-pending-${variant.sessionSuffix}`,
+        workspaceCwd: WS_A,
+        historyReplay: 'response',
+        historyPageSize: 100,
+      });
+
+      // Park the session on an unanswered interaction. A parked
+      // Goal/background-notification turn does not keep promptActive set, so
+      // the refreshed-load guard would otherwise serve the persisted page
+      // with an empty liveJournal — stranding the interaction (badge on, no
+      // card) for the re-opening client.
+      const pendingAnswer = (
+        handle.agentConnection as unknown as {
+          requestPermission(p: unknown): Promise<unknown>;
+        }
+      ).requestPermission({
+        sessionId: loaded.sessionId,
+        toolCall: variant.toolCall,
+        options: variant.options,
+      });
+      await vi.waitFor(() =>
+        expect(
+          bridge.getSessionSummary(loaded.sessionId)?.[variant.waitFlag],
+        ).toBe(true),
+      );
+
+      const reopened = await bridge.loadSession({
+        sessionId: loaded.sessionId,
+        workspaceCwd: WS_A,
+        clientId: 'client-reopen',
+        historyReplay: 'response',
+        historyPageSize: 100,
+      });
+
+      const frame = (reopened.liveJournal ?? []).find(
+        (event) => event.type === 'permission_request',
+      );
+      expect(frame).toBeDefined();
+      // The re-presented card must carry the payload that makes it
+      // answerable (questions + options), not merely the frame's type.
+      for (const mark of variant.payloadMarks) {
+        expect(JSON.stringify(frame?.data)).toContain(mark);
+      }
+      // The card the client renders must be the interaction the mediator
+      // accepts a vote for: the delivered frame's id equals the registry key.
+      const frameRequestId = (frame?.data as { requestId?: string } | undefined)
+        ?.requestId;
+      expect(frameRequestId).toBeDefined();
+      const registryRequestId = bridge.getSessionSummary(loaded.sessionId)
+        ?.pendingInteractions?.[0]?.requestId;
+      expect(frameRequestId).toBe(registryRequestId);
+      // The guard's observable effect: no persisted-page fetch happens at all
+      // while an interaction is pending (this fixture's journal emits no
+      // history_truncated marker, so the anchor backfill fetches nothing).
+      expect(loopTranscriptFetches()).toBe(0);
+      // The guarded branch switches the history source to the in-memory
+      // replay; the session's prior history must survive the switch.
+      const reopenedEvents = [
+        ...(reopened.compactedReplay ?? []),
+        ...(reopened.liveJournal ?? []),
+      ];
+      expect(
+        reopenedEvents.some(
+          (event) =>
+            event.type === 'session_update' &&
+            JSON.stringify(event.data).includes('initial prompt'),
+        ),
+      ).toBe(true);
+
+      // Delivery alone is not enough — the re-presented card must stay
+      // answerable for the client that just attached: vote with its
+      // registered identity through the session-scoped route.
+      expect(
+        bridge.respondToSessionPermission(
+          loaded.sessionId,
+          frameRequestId!,
+          {
+            outcome: {
+              outcome: 'selected',
+              optionId: variant.voteOptionId,
+            },
+          },
+          { clientId: reopened.clientId },
+        ),
+      ).toBe(true);
+      await expect(pendingAnswer).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: variant.voteOptionId },
+      });
+      await bridge.shutdown();
+    },
+  );
+
+  it.each([
+    {
+      label: 'question',
+      sessionSuffix: 'question',
+      toolCall: {
+        toolCallId: 'q-mid-fetch',
+        title: 'Ask user 1 question',
+        _meta: {
+          toolName: 'ask_user_question',
+          qwenInteractionKind: 'user_question',
+          qwenQuestions: [{ question: 'Continue?' }],
+        },
+      },
+      options: [
+        { optionId: 'proceed_once', name: 'Submit', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      waitFlag: 'isWaitingForUserQuestion' as const,
+      voteOptionId: 'proceed_once',
+      payloadMarks: ['Continue?', 'proceed_once'],
+    },
+    {
+      // The loop-exit break is kind-agnostic: a plain tool approval arriving
+      // mid-fetch must stop the retry exactly like a question does.
+      label: 'tool permission',
+      sessionSuffix: 'permission',
+      toolCall: {
+        toolCallId: 'perm-mid-fetch',
+        title: 'Run command',
+        kind: 'execute',
+      },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      waitFlag: 'isWaitingForPermission' as const,
+      voteOptionId: 'allow',
+      // 'allow' alone would be satisfied by the option kind ("allow_once");
+      // match the frame's own spelling so a stripped optionId fails here.
+      payloadMarks: ['Run command', '"optionId":"allow"'],
+    },
+  ])(
+    'stops refetching the persisted page when a $label arrives mid-fetch',
+    async (variant) => {
+      let pendingAnswer: Promise<unknown> | undefined;
+      let reopening = false;
+      let interactionRegistered = false;
+      const handle = makeChannel({
+        loadSessionImpl: () => ({
+          _meta: {
+            'qwen.session.loadReplay': {
+              v: 1,
+              updates: [
+                {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'initial prompt' },
+                },
+              ],
+            },
+          },
+        }),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript) {
+            throw new Error(`unexpected extMethod ${method}`);
+          }
+          if (reopening && pendingAnswer === undefined) {
+            // The interaction arrives while the reopened load's transcript
+            // fetch is in flight: publish + registration land before the
+            // page returns. Read the session id from the request itself —
+            // reading the later-declared `loaded` binding here would be a
+            // TDZ hazard if a cold load ever fetched a page.
+            pendingAnswer = (
+              handle.agentConnection as unknown as {
+                requestPermission(p: unknown): Promise<unknown>;
+              }
+            ).requestPermission({
+              sessionId: String(params['sessionId']),
+              toolCall: variant.toolCall,
+              options: variant.options,
+            });
+            await vi.waitFor(() =>
+              expect(
+                bridge.getSessionSummary(String(params['sessionId']))?.[
+                  variant.waitFlag
+                ],
+              ).toBe(true),
+            );
+            // Recorded outside the production catch: a failed precondition
+            // inside this mock would otherwise be swallowed by
+            // refreshedReplayFieldsFor's catch and leave the test green
+            // without ever exercising the guarded path.
+            interactionRegistered = true;
+          }
+          return {
+            v: 1,
+            sessionId: params['sessionId'],
+            events: [
+              {
+                v: 1,
+                type: 'session_update',
+                data: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: 'persisted tail' },
+                  _meta: { 'qwen.session.recordId': 'record-persisted' },
+                },
+              },
+            ],
+            hasMore: false,
+          };
+        },
+      });
+      // Count only the refreshed-load loop's fetches (identified by the
+      // requested page size); the pagination-anchor backfill fetches with a
+      // different fixed limit and must not be attributed to the guard.
+      const loopTranscriptFetches = () =>
+        handle.agent.extMethodCalls.filter(
+          (call) =>
+            call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript &&
+            (call.params as { limit?: number }).limit === 100,
+        ).length;
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const loaded = await bridge.loadSession({
+        sessionId: `persisted-mid-fetch-${variant.sessionSuffix}`,
+        workspaceCwd: WS_A,
+        historyReplay: 'response',
+        historyPageSize: 100,
+      });
+
+      // Premise: the cold load issues no fetch, so the one fetch asserted
+      // below belongs to the reopened load.
+      expect(loopTranscriptFetches()).toBe(0);
+      reopening = true;
+      const reopened = await bridge.loadSession({
+        sessionId: loaded.sessionId,
+        workspaceCwd: WS_A,
+        clientId: 'client-reopen',
+        historyReplay: 'response',
+        historyPageSize: 100,
+      });
+
+      expect(interactionRegistered).toBe(true);
+      // Exactly one fetch: the interaction arrived mid-fetch, so the loop
+      // leaves instead of re-fetching a page that cannot contain it.
+      expect(loopTranscriptFetches()).toBe(1);
+      // The fetched page was discarded, not spliced in front of the journal.
+      expect(
+        [
+          ...(reopened.compactedReplay ?? []),
+          ...(reopened.liveJournal ?? []),
+        ].some((event) =>
+          JSON.stringify(event.data).includes('persisted tail'),
+        ),
+      ).toBe(false);
+
+      const frame = (reopened.liveJournal ?? []).find(
+        (event) => event.type === 'permission_request',
+      );
+      expect(frame).toBeDefined();
+      for (const mark of variant.payloadMarks) {
+        expect(JSON.stringify(frame?.data)).toContain(mark);
+      }
+      const frameRequestId = (frame?.data as { requestId?: string } | undefined)
+        ?.requestId;
+      expect(frameRequestId).toBeDefined();
+      const registryRequestId = bridge.getSessionSummary(loaded.sessionId)
+        ?.pendingInteractions?.[0]?.requestId;
+      expect(frameRequestId).toBe(registryRequestId);
+
+      expect(
+        bridge.respondToSessionPermission(
+          loaded.sessionId,
+          frameRequestId!,
+          {
+            outcome: {
+              outcome: 'selected',
+              optionId: variant.voteOptionId,
+            },
+          },
+          { clientId: reopened.clientId },
+        ),
+      ).toBe(true);
+      await expect(pendingAnswer).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: variant.voteOptionId },
+      });
+      await bridge.shutdown();
+    },
+  );
+
+  it('forwards subscription quota context on terminal errors', async () => {
+    const subscriptionQuota = { type: 'subscription_quota', memberType: 'pro' };
+    const handle = makeChannel({
+      promptImpl: () => {
+        throw new RequestError(-32603, 'quota fallback', {
+          details: 'quota fallback',
+          subscriptionQuota,
+        });
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const abort = new AbortController();
+    const errorEvent = (async () => {
+      for await (const event of bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      })) {
+        if (event.type === 'turn_error') return event;
+      }
+      throw new Error('Missing terminal error');
+    })();
+    try {
+      await expect(
+        bridge.sendPrompt(
+          session.sessionId,
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: 'quota' }],
+          },
+          undefined,
+          { promptId: 'quota' },
+        ),
+      ).rejects.toThrow('quota fallback');
+      expect(await errorEvent).toMatchObject({
+        type: 'turn_error',
+        data: { message: 'quota fallback', subscriptionQuota },
+      });
+    } finally {
+      abort.abort();
+      await bridge.shutdown();
+    }
+  });
+
   it('keeps the current turn error when refreshing from persisted history', async () => {
     const handle = makeChannel({
       promptImpl: () => {
@@ -5249,6 +9394,9 @@ describe('createAcpSessionBridge', () => {
           code: 'LOOP_DETECTED',
           errorKind: 'loop_detected',
           loopType: 'turn_tool_call_cap',
+          loopReason: 'explicit_cap',
+          toolCallCount: 4,
+          toolCallLimit: 3,
         });
       },
       extMethodImpl: (method, params) => {
@@ -5307,6 +9455,8 @@ describe('createAcpSessionBridge', () => {
         content: { type: 'text', text: 'persisted turn content' },
       }),
     });
+    // The loop reason and tool-call numbers survive the refresh too, so Web
+    // Shell can keep showing the cause-specific text after a reload.
     expect(compactedReplay[compactedReplay.length - 1]).toMatchObject({
       type: 'turn_error',
       promptId: 'prompt-loop',
@@ -5314,6 +9464,9 @@ describe('createAcpSessionBridge', () => {
         code: 'LOOP_DETECTED',
         errorKind: 'loop_detected',
         loopType: 'turn_tool_call_cap',
+        loopReason: 'explicit_cap',
+        toolCallCount: 4,
+        toolCallLimit: 3,
       }),
     });
 
@@ -5455,6 +9608,7 @@ describe('createAcpSessionBridge', () => {
     'session_metadata_updated',
     'session_cwd_changed',
     'artifact_changed',
+    'sub_session_task_changed',
     'settings_changed',
     'extensions_changed',
     'mcp_server_changed',
@@ -5463,6 +9617,7 @@ describe('createAcpSessionBridge', () => {
     'approval_mode_changed',
     'model_switched',
     'prompt_cancelled',
+    'mod_log',
     'tool_toggled',
     'workspace_initialized',
     'mcp_server_restarted',
@@ -5547,6 +9702,7 @@ describe('createAcpSessionBridge', () => {
         return {};
       };
       let bridge: ReturnType<typeof makeBridge>;
+      let agentConnection: ChannelHandle['agentConnection'] | undefined;
       const isModelSwitchCase =
         bookkeepingType === 'model_switch_failed' ||
         bookkeepingType === 'model_switched' ||
@@ -5583,6 +9739,7 @@ describe('createAcpSessionBridge', () => {
         bridge = makeBridge({ channelFactory: factory });
       } else {
         const handle = makeChannel({ promptImpl, extMethodImpl });
+        agentConnection = handle.agentConnection;
         bridge = makeBridge({ channelFactory: async () => handle.channel });
       }
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -5622,8 +9779,8 @@ describe('createAcpSessionBridge', () => {
         bookkeepingType === 'settings_changed'
       ) {
         // The successful model-switch path publishes `model_switched`
-        // followed by a workspace-broadcast `settings_changed` with no
-        // `skipSessionId` — both land in every session's journal.
+        // followed by a workspace-broadcast `settings_changed` — both land in
+        // every session's journal.
         await bridge.setSessionModel(session.sessionId, {
           sessionId: session.sessionId,
           modelId: 'new-model',
@@ -5646,6 +9803,12 @@ describe('createAcpSessionBridge', () => {
         await bridge.manageMcpServer('loop-mcp-server', 'enable', undefined);
       } else if (bookkeepingType === 'prompt_cancelled') {
         await bridge.cancelSession(session.sessionId);
+      } else if (bookkeepingType === 'mod_log') {
+        await agentConnection!.extNotification('qwen/notify/session/mod-log', {
+          sessionId: session.sessionId,
+          plugin: 'fixture-mod',
+          text: 'Mod logged after the turn failed',
+        });
       } else if (bookkeepingType === 'language_changed') {
         await bridge.setSessionLanguage(session.sessionId, {
           language: 'zh-CN',
@@ -5669,6 +9832,7 @@ describe('createAcpSessionBridge', () => {
         bookkeepingType === 'agent_changed' ||
         bookkeepingType === 'git_status_changed' ||
         bookkeepingType === 'git_branch_changed' ||
+        bookkeepingType === 'sub_session_task_changed' ||
         bookkeepingType === 'github_setup_completed'
       ) {
         // The workspace service, git watcher, memory / agent CRUD, and the
@@ -5929,6 +10093,7 @@ describe('createAcpSessionBridge', () => {
         historyPageSize: 100,
       });
 
+      expect(refreshed.lifecycleReplayIncomplete).toBe(true);
       const compactedReplay = refreshed.compactedReplay ?? [];
       expect(compactedReplay).toHaveLength(2);
       expect(compactedReplay[0]).toMatchObject({
@@ -5953,13 +10118,19 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
-  it.each(['available_commands_update', 'current_mode_update'] as const)(
+  it.each([
+    'available_commands_update',
+    'current_mode_update',
+    'session_info_update',
+    'config_option_update',
+    'hookLifecycle',
+  ] as const)(
     'keeps the turn error on refresh when an idle %s session_update lands after it',
     async (subtype) => {
       // Latest-wins state snapshots fan out to idle sessions (a workspace
       // skills/settings refresh, an approval-mode change). They carry no
       // turn content for the persisted transcript and must not defeat the
-      // refresh-append of the terminal.
+      // refresh-append of the terminal. Late Hook diagnostics do not either.
       const handle = makeChannel({
         promptImpl: () => {
           throw new RequestError(-32603, 'Loop protection stopped this turn', {
@@ -6016,7 +10187,8 @@ describe('createAcpSessionBridge', () => {
           if (
             event.type === 'session_update' &&
             (event.data as { update?: { sessionUpdate?: string } })?.update
-              ?.sessionUpdate === subtype
+              ?.sessionUpdate ===
+              (subtype === 'hookLifecycle' ? 'agent_message_chunk' : subtype)
           ) {
             return;
           }
@@ -6032,7 +10204,31 @@ describe('createAcpSessionBridge', () => {
                 availableCommands: [],
                 _meta: { availableSkills: [] },
               }
-            : { sessionUpdate: subtype, currentModeId: 'plan' },
+            : subtype === 'current_mode_update'
+              ? { sessionUpdate: subtype, currentModeId: 'plan' }
+              : subtype === 'config_option_update'
+                ? { sessionUpdate: subtype, configOptions: [] }
+                : subtype === 'hookLifecycle'
+                  ? createTranscriptHookLifecycleUpdate({
+                      v: 1,
+                      kind: 'hook',
+                      executionId: 'late-hook',
+                      runtimeId: 'runtime',
+                      sessionId: session.sessionId,
+                      promptId: 'prompt-loop',
+                      agentId: null,
+                      eventName: 'StopFailure',
+                      name: 'late hook',
+                      hookType: 'command',
+                      source: 'project',
+                      startedAt: 100,
+                      phase: 'ended',
+                      endedAt: 120,
+                      durationMs: 20,
+                      outcome: 'error',
+                      exitCode: 1,
+                    })
+                  : { sessionUpdate: subtype, title: 'Durable title' },
       });
       await sawIdleUpdate;
 
@@ -6364,7 +10560,32 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  it('drops the stale turn error when a queued terminal folds newer automatic-turn content', async () => {
+  it.each([
+    ['agent_message_chunk', undefined, false],
+    [
+      'user_message_chunk',
+      { kind: 'agent_mention', mentionedAgentIds: [] },
+      false,
+    ],
+    [
+      'user_message_chunk',
+      {
+        kind: 'agent_mention',
+        mentionedAgentIds: [],
+        sentTo: { sessionId: 'other-session', workspaceCwd: WS_A },
+      },
+      true,
+    ],
+  ] as const)(
+    'refreshes after a queued terminal folds %s (%j)',
+    verifyQueuedTerminalRefresh,
+  );
+
+  async function verifyQueuedTerminalRefresh(
+    subtype: 'agent_message_chunk' | 'user_message_chunk',
+    qwenAgentMessage: Record<string, unknown> | undefined,
+    keepsError: boolean,
+  ) {
     // A queued terminal is a turn boundary on the bus: ingesting it folds
     // and resets the live journal. When newer turn content was journaled
     // after the pending loop terminal, that content supersedes the stale
@@ -6422,7 +10643,7 @@ describe('createAcpSessionBridge', () => {
         if (
           !sawContent &&
           event.type === 'session_update' &&
-          JSON.stringify(event.data).includes('automatic turn content')
+          JSON.stringify(event.data).includes('later transcript content')
         ) {
           sawContent = true;
           continue;
@@ -6480,45 +10701,49 @@ describe('createAcpSessionBridge', () => {
     );
     await expect(first).rejects.toThrow('Loop protection stopped this turn');
 
-    // An automatic turn journals content after the loop terminal; the
-    // queued terminal that follows folds it.
+    // The queued terminal folds this update, even when it came from an
+    // out-of-turn /send receipt.
     await handle.agentConnection.sessionUpdate({
       sessionId: session.sessionId,
       update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'automatic turn content' },
+        sessionUpdate: subtype,
+        content: { type: 'text', text: 'later transcript content' },
+        ...(qwenAgentMessage ? { _meta: { qwenAgentMessage } } : {}),
       },
     });
 
+    const assertRefresh = async () => {
+      const refreshed = await bridge.loadSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+        clientId: session.clientId,
+        historyReplay: 'response',
+        historyPageSize: 100,
+      });
+
+      const compactedReplay = refreshed.compactedReplay ?? [];
+      expect(compactedReplay[0]).toMatchObject({
+        type: 'session_update',
+        data: expect.objectContaining({
+          content: { type: 'text', text: 'persisted turn content' },
+        }),
+      });
+      expect(
+        compactedReplay.some(
+          (event) =>
+            event.type === 'turn_error' &&
+            (event.data as { errorKind?: string }).errorKind ===
+              'loop_detected',
+        ),
+      ).toBe(keepsError);
+    };
+    await assertRefresh();
     expect(
       bridge.removePendingPrompt(session.sessionId, 'prompt-queued'),
     ).toEqual({ removed: true });
     await sawContentThenQueuedTerminal;
-
-    const refreshed = await bridge.loadSession({
-      sessionId: session.sessionId,
-      workspaceCwd: WS_A,
-      clientId: session.clientId,
-      historyReplay: 'response',
-      historyPageSize: 100,
-    });
-
-    const compactedReplay = refreshed.compactedReplay ?? [];
-    expect(compactedReplay[0]).toMatchObject({
-      type: 'session_update',
-      data: expect.objectContaining({
-        content: { type: 'text', text: 'persisted turn content' },
-      }),
-    });
-    expect(
-      compactedReplay.some(
-        (event) =>
-          event.type === 'turn_error' &&
-          (event.data as { errorKind?: string }).errorKind === 'loop_detected',
-      ),
-    ).toBe(false);
-    // The supersede only drops the refresh-replay record; the session
-    // summary still carries the active turn's failure.
+    await assertRefresh();
+    // The session summary still carries the active turn's failure.
     expect(bridge.getSessionSummary(session.sessionId).turnError).toMatchObject(
       { code: 'LOOP_DETECTED' },
     );
@@ -6526,7 +10751,7 @@ describe('createAcpSessionBridge', () => {
     abort.abort();
     releaseCancel();
     await bridge.shutdown();
-  });
+  }
 
   it('drops the turn error on refresh after a subsequent successful interactive turn', async () => {
     // Loop reject, then a successful prompt, then refresh: the newer turn's
@@ -7449,4746 +11674,6 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
-  describe('adaptive live-journal growth pool', () => {
-    it('grows a breaching session from the pool instead of truncating', async () => {
-      const gate = deferred<void>();
-      const handle = makeChannel({
-        promptImpl: async () => {
-          await gate.promise;
-          return { stopReason: 'end_turn' };
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        maxJournalEvents: 2,
-        journalGrowthPoolBytes: 64 * 1024 * 1024,
-      });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const prompt = bridge.sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'grow' }],
-        },
-        undefined,
-        { clientId: session.clientId, promptId: 'prompt-grow' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-      for (const text of ['chunk-a', 'chunk-b', 'chunk-c']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const snap = await bridge.loadSession({
-        sessionId: session.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snap.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toBeUndefined();
-      for (const text of ['chunk-a', 'chunk-b', 'chunk-c']) {
-        expect(JSON.stringify(snap.liveJournal)).toContain(text);
-      }
-
-      gate.resolve();
-      await prompt;
-      await bridge.shutdown();
-    });
-
-    it('keeps granting across repeated doublings for one runaway turn', async () => {
-      // The production failure truncated 230,123 of 247,413 events; the
-      // three-event breach above exercises one tiny grant. Forty events
-      // at a two-entry baseline need five grants (2 -> 4 -> 8 -> 16 ->
-      // 32 -> 64 entries) before the caps alone retain them, so an
-      // integration that stopped granting — or stopped propagating the
-      // grown caps — after the first doubling fails here.
-      const gate = deferred<void>();
-      const handle = makeChannel({
-        promptImpl: async () => {
-          await gate.promise;
-          return { stopReason: 'end_turn' };
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 256 * 1024 * 1024,
-      });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const prompt = bridge.sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'grow' }],
-        },
-        undefined,
-        { clientId: session.clientId, promptId: 'prompt-multi-grow' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-      for (let i = 0; i < 40; i++) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text: `chunk-${i}` },
-          },
-        });
-      }
-
-      const snap = await bridge.loadSession({
-        sessionId: session.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snap.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toBeUndefined();
-      for (const text of ['chunk-0', 'chunk-19', 'chunk-39']) {
-        expect(JSON.stringify(snap.liveJournal)).toContain(text);
-      }
-      // The effective limits grew through every doubling up to the hard
-      // cap; a regression that grants once and then stops propagating
-      // caps would leave these at an intermediate value.
-      const status = bridge.getDaemonStatusSnapshot();
-      expect(status.sessions[0]?.maxJournalBytes).toBe(
-        JOURNAL_GROWTH_HARD_CAP_BYTES,
-      );
-      expect(status.sessions[0]?.maxJournalEvents).toBe(64);
-
-      gate.resolve();
-      await prompt;
-      await bridge.shutdown();
-    });
-
-    it('refuses growth for a second session once the first consumes the pool', async () => {
-      // Cross-session accounting is the pool's reason to exist: growth
-      // granted to one session must shrink the headroom every other live
-      // session sees. A pool equal to the baseline byte cap is fully
-      // consumed by the first session's first doubling.
-      const gates = new Map<
-        string,
-        { promise: Promise<void>; resolve: (value: void) => void }
-      >();
-      const handle = makeChannel({
-        promptImpl: async (req) => {
-          const gate = gates.get(req.sessionId);
-          if (gate) await gate.promise;
-          return { stopReason: 'end_turn' };
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        // 'thread' scope: each spawn creates its own session (the default
-        // 'single' scope would attach the second spawn to the first).
-        sessionScope: 'thread',
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 8 * 1024 * 1024,
-      });
-
-      const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      gates.set(first.sessionId, deferred<void>());
-      const firstPrompt = bridge.sendPrompt(
-        first.sessionId,
-        {
-          sessionId: first.sessionId,
-          prompt: [{ type: 'text', text: 'first' }],
-        },
-        undefined,
-        { clientId: first.clientId, promptId: 'prompt-first' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-      for (const text of ['a-1', 'a-2', 'a-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: first.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      gates.set(second.sessionId, deferred<void>());
-      const secondPrompt = bridge.sendPrompt(
-        second.sessionId,
-        {
-          sessionId: second.sessionId,
-          prompt: [{ type: 'text', text: 'second' }],
-        },
-        undefined,
-        { clientId: second.clientId, promptId: 'prompt-second' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(2));
-      for (const text of ['b-1', 'b-2', 'b-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: second.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const firstSnap = await bridge.loadSession({
-        sessionId: first.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        firstSnap.liveJournal?.find(
-          (event) => event.type === 'history_truncated',
-        ),
-      ).toBeUndefined();
-      // Positive content pin: the marker-absence check also passes on an
-      // empty journal, which would skip the grown session entirely.
-      for (const text of ['a-1', 'a-2', 'a-3']) {
-        expect(JSON.stringify(firstSnap.liveJournal)).toContain(text);
-      }
-
-      const secondSnap = await bridge.loadSession({
-        sessionId: second.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        secondSnap.liveJournal?.find(
-          (event) => event.type === 'history_truncated',
-        ),
-      ).toMatchObject({ data: { scope: 'live_journal' } });
-      // Pin the retained window too: marker presence alone also passes on
-      // an over-eviction that drops one extra entry.
-      expect(JSON.stringify(secondSnap.liveJournal)).toContain('b-2');
-      expect(JSON.stringify(secondSnap.liveJournal)).toContain('b-3');
-
-      gates.get(first.sessionId)?.resolve();
-      gates.get(second.sessionId)?.resolve();
-      await firstPrompt;
-      await secondPrompt;
-      await bridge.shutdown();
-    });
-
-    it('charges a mid-restore session for growth granted before registration', async () => {
-      // During a restore the bus exists in pendingRestoreEvents but the
-      // session is not registered in byId yet; a second breach before
-      // registration completes must still see the first grant charged
-      // against the pool, or the pool is over-granted.
-      const load = deferred<LoadSessionResponse>();
-      const handle = makeChannel({ loadSessionImpl: () => load.promise });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 8 * 1024 * 1024,
-      });
-
-      const restore = bridge.loadSession({
-        sessionId: 'restore-twice',
-        workspaceCwd: WS_A,
-      });
-      await vi.waitFor(() =>
-        expect(handle.agent.loadSessionCalls).toHaveLength(1),
-      );
-
-      // First breach doubles the caps (consuming the 8 MiB pool); the
-      // second breach must observe the grown cap and be refused.
-      for (const text of ['r-1', 'r-2', 'r-3', 'r-4', 'r-5']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: 'restore-twice',
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      load.resolve({});
-      await restore;
-
-      const snap = await bridge.loadSession({
-        sessionId: 'restore-twice',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snap.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toMatchObject({ data: { scope: 'live_journal' } });
-      // Pin the retained window too: marker presence alone also passes on
-      // an over-eviction that drops one extra entry.
-      expect(JSON.stringify(snap.liveJournal)).toContain('r-2');
-      expect(JSON.stringify(snap.liveJournal)).toContain('r-3');
-      expect(JSON.stringify(snap.liveJournal)).toContain('r-4');
-      expect(JSON.stringify(snap.liveJournal)).toContain('r-5');
-
-      await bridge.shutdown();
-    });
-
-    it('releases granted growth when the mid-restore session fails', async () => {
-      // Mid-restore growth accounting is covered elsewhere only on the
-      // restore-success exit. A restore that FAILs after its pending bus
-      // grew must leave the pool accounting with its dead cap: the
-      // failure-path cleanup deletes the pending bus, so a sibling session
-      // breaching afterwards grows from the returned headroom instead of
-      // truncating against a phantom grant.
-      const handles: ChannelHandle[] = [];
-      const load = deferred<LoadSessionResponse>();
-      const gate = deferred<void>();
-      const factory: ChannelFactory = async () => {
-        const h = makeChannel({
-          // Route by id: the failing restore holds its deferred promise;
-          // the later snapshot load for the sibling session resolves.
-          loadSessionImpl: (p) =>
-            p.sessionId === 'restore-fails' ? load.promise : {},
-          promptImpl: async () => {
-            await gate.promise;
-            return { stopReason: 'end_turn' };
-          },
-        });
-        handles.push(h);
-        return h.channel;
-      };
-      const bridge = makeBridge({
-        channelFactory: factory,
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 8 * 1024 * 1024,
-      });
-
-      const restore = bridge.loadSession({
-        sessionId: 'restore-fails',
-        workspaceCwd: WS_A,
-      });
-      await vi.waitFor(() => {
-        expect(handles).toHaveLength(1);
-        expect(handles[0]!.agent.loadSessionCalls).toHaveLength(1);
-      });
-
-      // Breach the pending bus so it grows (consuming the whole pool).
-      for (const text of ['f-1', 'f-2', 'f-3']) {
-        await handles[0]!.agentConnection.sessionUpdate({
-          sessionId: 'restore-fails',
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      // Fail the restore; its grown cap must leave the pool accounting.
-      load.reject(new Error('restore failed'));
-      await expect(restore).rejects.toThrow();
-
-      // A sibling session breaching now receives the returned headroom.
-      const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const secondPrompt = bridge.sendPrompt(
-        second.sessionId,
-        {
-          sessionId: second.sessionId,
-          prompt: [{ type: 'text', text: 'second' }],
-        },
-        undefined,
-        { clientId: second.clientId, promptId: 'prompt-second' },
-      );
-      await vi.waitFor(() => {
-        expect(handles).toHaveLength(2);
-        expect(handles[1]!.agent.promptCalls).toHaveLength(1);
-      });
-      for (const text of ['s-1', 's-2', 's-3']) {
-        await handles[1]!.agentConnection.sessionUpdate({
-          sessionId: second.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const snap = await bridge.loadSession({
-        sessionId: second.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snap.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toBeUndefined();
-      for (const text of ['s-1', 's-2', 's-3']) {
-        expect(JSON.stringify(snap.liveJournal)).toContain(text);
-      }
-
-      gate.resolve();
-      await secondPrompt;
-      await bridge.shutdown();
-    });
-
-    it('accounts concurrent in-flight restores against the shared pool', async () => {
-      // Two concurrent restores for different session ids hold buses in
-      // pendingRestoreEvents (not yet in byId); each ask must charge the
-      // other restore's already-granted growth, or both see the full pool
-      // as available and the pool is over-granted.
-      const loadA = deferred<LoadSessionResponse>();
-      const loadB = deferred<LoadSessionResponse>();
-      const handle = makeChannel({
-        loadSessionImpl: (p) =>
-          p.sessionId === 'restore-a' ? loadA.promise : loadB.promise,
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 8 * 1024 * 1024,
-      });
-
-      const restoreA = bridge.loadSession({
-        sessionId: 'restore-a',
-        workspaceCwd: WS_A,
-      });
-      const restoreB = bridge.loadSession({
-        sessionId: 'restore-b',
-        workspaceCwd: WS_A,
-      });
-      await vi.waitFor(() =>
-        expect(handle.agent.loadSessionCalls).toHaveLength(2),
-      );
-
-      // Breach A's journal mid-restore: the pool (one baseline's worth)
-      // fully funds A's doubling.
-      for (const text of ['a-1', 'a-2', 'a-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: 'restore-a',
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-      // Breach B's journal: with A's in-flight restore accounted, no
-      // headroom remains and B falls back to eviction.
-      for (const text of ['b-1', 'b-2', 'b-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: 'restore-b',
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      loadA.resolve({});
-      loadB.resolve({});
-      await Promise.all([restoreA, restoreB]);
-
-      const snapA = await bridge.loadSession({
-        sessionId: 'restore-a',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snapA.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toBeUndefined();
-      // Positive content pin: the marker-absence check also passes on an
-      // empty journal, which would skip the grown session entirely.
-      for (const text of ['a-1', 'a-2', 'a-3']) {
-        expect(JSON.stringify(snapA.liveJournal)).toContain(text);
-      }
-
-      const snapB = await bridge.loadSession({
-        sessionId: 'restore-b',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snapB.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toMatchObject({ data: { scope: 'live_journal' } });
-      // Pin the retained window too: marker presence alone also passes on
-      // an over-eviction that drops one extra entry.
-      expect(JSON.stringify(snapB.liveJournal)).toContain('b-2');
-      expect(JSON.stringify(snapB.liveJournal)).toContain('b-3');
-
-      await bridge.shutdown();
-    });
-
-    it('returns granted headroom to the pool when the grown session is closed', async () => {
-      // The accounting is stateless — current caps are read from byId on
-      // each ask — so once a grown session is closed, another session can
-      // grow into the returned headroom.
-      const gates = new Map<
-        string,
-        { promise: Promise<void>; resolve: (value: void) => void }
-      >();
-      const handle = makeChannel({
-        promptImpl: async (req) => {
-          const gate = gates.get(req.sessionId);
-          if (gate) await gate.promise;
-          return { stopReason: 'end_turn' };
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        sessionScope: 'thread',
-        channelIdleTimeoutMs: 60_000,
-        maxJournalEvents: 2,
-        maxJournalBytes: 8 * 1024 * 1024,
-        journalGrowthPoolBytes: 8 * 1024 * 1024,
-      });
-
-      const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      gates.set(first.sessionId, deferred<void>());
-      const firstPrompt = bridge.sendPrompt(
-        first.sessionId,
-        {
-          sessionId: first.sessionId,
-          prompt: [{ type: 'text', text: 'first' }],
-        },
-        undefined,
-        { clientId: first.clientId, promptId: 'prompt-first' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-      for (const text of ['a-1', 'a-2', 'a-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: first.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-      gates.get(first.sessionId)?.resolve();
-      await firstPrompt;
-      // The first session's doubling consumed the whole pool; closing it
-      // returns the headroom.
-      await bridge.closeSession(first.sessionId);
-
-      const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      gates.set(second.sessionId, deferred<void>());
-      const secondPrompt = bridge.sendPrompt(
-        second.sessionId,
-        {
-          sessionId: second.sessionId,
-          prompt: [{ type: 'text', text: 'second' }],
-        },
-        undefined,
-        { clientId: second.clientId, promptId: 'prompt-second' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(2));
-      for (const text of ['b-1', 'b-2', 'b-3']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: second.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const snap = await bridge.loadSession({
-        sessionId: second.sessionId,
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      });
-      expect(
-        snap.liveJournal?.find((event) => event.type === 'history_truncated'),
-      ).toBeUndefined();
-      // Positively pin that session 2 breached and grew from the returned
-      // headroom: the negative marker check also passes on an empty
-      // journal, which would skip the returned-headroom path entirely.
-      for (const text of ['b-1', 'b-2', 'b-3']) {
-        expect(JSON.stringify(snap.liveJournal)).toContain(text);
-      }
-
-      gates.get(second.sessionId)?.resolve();
-      await secondPrompt;
-      await bridge.shutdown();
-    });
-
-    it('reports the growth pool and grown caps on the daemon status snapshot', async () => {
-      const gate = deferred<void>();
-      const handle = makeChannel({
-        promptImpl: async () => {
-          await gate.promise;
-          return { stopReason: 'end_turn' };
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        maxJournalEvents: 2,
-        journalGrowthPoolBytes: 64 * 1024 * 1024,
-      });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const prompt = bridge.sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'grow' }],
-        },
-        undefined,
-        { clientId: session.clientId, promptId: 'prompt-status' },
-      );
-      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-      for (const text of ['chunk-a', 'chunk-b', 'chunk-c']) {
-        await handle.agentConnection.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-          },
-        });
-      }
-
-      const snap = bridge.getDaemonStatusSnapshot();
-      expect(snap.limits.journalGrowth).toEqual({
-        poolBytes: 64 * 1024 * 1024,
-        hardCapBytes: JOURNAL_GROWTH_HARD_CAP_BYTES,
-      });
-      expect(snap.sessions).toHaveLength(1);
-      expect(snap.sessions[0]?.maxJournalEvents).toBeGreaterThan(
-        snap.limits.maxJournalEvents,
-      );
-      expect(snap.sessions[0]?.maxJournalBytes).toBeGreaterThan(
-        snap.limits.maxJournalBytes,
-      );
-
-      gate.resolve();
-      await prompt;
-      await bridge.shutdown();
-
-      const unmanaged = makeBridge({
-        channelFactory: async () => handle.channel,
-      });
-      expect(
-        unmanaged.getDaemonStatusSnapshot().limits.journalGrowth,
-      ).toBeNull();
-      await unmanaged.shutdown();
-    });
-  });
-
-  it('accounts growth across bridges sharing one daemon-wide pool', async () => {
-    // `runQwenServe` wires every bridge to ONE aggregate: a shared
-    // provider set plus one aggregator handed to each bridge. Two
-    // sibling workspaces breaching concurrently must therefore share a
-    // single pool — the first growth exhausts it and the second bridge
-    // truncates, where per-bridge pools would have funded both.
-    const {
-      providers,
-      journalGrowthSessionLimits,
-      registerJournalGrowthSessionLimits,
-    } = makeGrowthAggregator();
-    const sharedGrowthOpts = {
-      maxJournalEvents: 2,
-      maxJournalBytes: 8 * 1024 * 1024,
-      journalGrowthPoolBytes: 8 * 1024 * 1024,
-      journalGrowthSessionLimits,
-      registerJournalGrowthSessionLimits,
-    };
-    const gates = new Map<
-      string,
-      { promise: Promise<void>; resolve: (value: void) => void }
-    >();
-    const heldPromptImpl = async (req: { sessionId: string }) => {
-      const gate = gates.get(req.sessionId);
-      if (gate) await gate.promise;
-      return { stopReason: 'end_turn' as const };
-    };
-    const handleA = makeChannel({ promptImpl: heldPromptImpl });
-    // A distinct agent-side id prefix keeps the two sessions' gates
-    // apart — the default prefix would synthesize the same
-    // `sess:<cwd>` id on both channels.
-    const handleB = makeChannel({
-      promptImpl: heldPromptImpl,
-      sessionIdPrefix: 'sess-b',
-    });
-    const bridgeA = makeBridge({
-      channelFactory: async () => handleA.channel,
-      ...sharedGrowthOpts,
-    });
-    const bridgeB = makeBridge({
-      channelFactory: async () => handleB.channel,
-      ...sharedGrowthOpts,
-    });
-
-    const sessionA = await bridgeA.spawnOrAttach({ workspaceCwd: WS_A });
-    gates.set(sessionA.sessionId, deferred<void>());
-    const promptA = bridgeA.sendPrompt(
-      sessionA.sessionId,
-      {
-        sessionId: sessionA.sessionId,
-        prompt: [{ type: 'text', text: 'first' }],
-      },
-      undefined,
-      { clientId: sessionA.clientId, promptId: 'prompt-a' },
-    );
-    await vi.waitFor(() => expect(handleA.agent.promptCalls).toHaveLength(1));
-    for (const text of ['a-1', 'a-2', 'a-3']) {
-      await handleA.agentConnection.sessionUpdate({
-        sessionId: sessionA.sessionId,
-        update: {
-          sessionUpdate: 'user_message_chunk',
-          content: { type: 'text', text },
-        },
-      });
-    }
-
-    const sessionB = await bridgeB.spawnOrAttach({ workspaceCwd: WS_A });
-    gates.set(sessionB.sessionId, deferred<void>());
-    const promptB = bridgeB.sendPrompt(
-      sessionB.sessionId,
-      {
-        sessionId: sessionB.sessionId,
-        prompt: [{ type: 'text', text: 'second' }],
-      },
-      undefined,
-      { clientId: sessionB.clientId, promptId: 'prompt-b' },
-    );
-    await vi.waitFor(() => expect(handleB.agent.promptCalls).toHaveLength(1));
-    for (const text of ['b-1', 'b-2', 'b-3']) {
-      await handleB.agentConnection.sessionUpdate({
-        sessionId: sessionB.sessionId,
-        update: {
-          sessionUpdate: 'user_message_chunk',
-          content: { type: 'text', text },
-        },
-      });
-    }
-
-    // A's doubling consumed the whole shared pool; B's breach must see
-    // A's grown cap through the aggregator and fall back to eviction.
-    const snapA = await bridgeA.loadSession({
-      sessionId: sessionA.sessionId,
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-    });
-    expect(
-      snapA.liveJournal?.find((event) => event.type === 'history_truncated'),
-    ).toBeUndefined();
-    // Positive content pin: the marker-absence check also passes on an
-    // empty journal, which would skip the grown session entirely.
-    for (const text of ['a-1', 'a-2', 'a-3']) {
-      expect(JSON.stringify(snapA.liveJournal)).toContain(text);
-    }
-
-    const snapB = await bridgeB.loadSession({
-      sessionId: sessionB.sessionId,
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-    });
-    expect(
-      snapB.liveJournal?.find((event) => event.type === 'history_truncated'),
-    ).toMatchObject({ data: { scope: 'live_journal' } });
-    // Pin the retained window too: marker presence alone also passes on an
-    // over-eviction that drops one extra entry.
-    expect(JSON.stringify(snapB.liveJournal)).toContain('b-2');
-    expect(JSON.stringify(snapB.liveJournal)).toContain('b-3');
-
-    gates.get(sessionA.sessionId)?.resolve();
-    gates.get(sessionB.sessionId)?.resolve();
-    await promptA;
-    await promptB;
-    // The shared view carries the grown cap from A's doubling (the whole
-    // pool) plus B's untouched baseline, each with its own baseline.
-    expect(journalGrowthSessionLimits()).toEqual([
-      { limitBytes: 16 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
-      { limitBytes: 8 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
-    ]);
-    await bridgeA.shutdown();
-    // A shut-down bridge's provider must leave the daemon-wide aggregator:
-    // left registered it keeps reporting (and leaks) until daemon restart.
-    expect(providers.size).toBe(1);
-    expect(journalGrowthSessionLimits()).toEqual([
-      { limitBytes: 8 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
-    ]);
-    await bridgeB.shutdown();
-    expect(providers.size).toBe(0);
-    expect(journalGrowthSessionLimits()).toEqual([]);
-  }, 15_000);
-
-  it('does not mischarge an untouched sibling baseline against the shared pool', async () => {
-    // Bridges sharing one pool may run different baselines. A session on
-    // the 16 MiB-baseline bridge sitting AT its baseline has not grown;
-    // the 8 MiB-baseline bridge's policy must not read it as 8 MiB of
-    // granted growth — that would exhaust the pool while it is unused
-    // and refuse every grant.
-    const { journalGrowthSessionLimits, registerJournalGrowthSessionLimits } =
-      makeGrowthAggregator();
-    const sharedGrowthOpts = {
-      journalGrowthPoolBytes: 8 * 1024 * 1024,
-      journalGrowthSessionLimits,
-      registerJournalGrowthSessionLimits,
-    };
-    const gates = new Map<
-      string,
-      { promise: Promise<void>; resolve: (value: void) => void }
-    >();
-    const heldPromptImpl = async (req: { sessionId: string }) => {
-      const gate = gates.get(req.sessionId);
-      if (gate) await gate.promise;
-      return { stopReason: 'end_turn' as const };
-    };
-    const handleA = makeChannel({ promptImpl: heldPromptImpl });
-    // A distinct agent-side id prefix keeps the two sessions' gates
-    // apart — the default prefix would synthesize the same
-    // `sess:<cwd>` id on both channels.
-    const handleB = makeChannel({
-      promptImpl: heldPromptImpl,
-      sessionIdPrefix: 'sess-b',
-    });
-    // A breaches at a two-entry / 8 MiB baseline; B runs a 16 MiB
-    // baseline and never breaches, so its session stays exactly at its
-    // own baseline.
-    const bridgeA = makeBridge({
-      channelFactory: async () => handleA.channel,
-      maxJournalEvents: 2,
-      maxJournalBytes: 8 * 1024 * 1024,
-      ...sharedGrowthOpts,
-    });
-    const bridgeB = makeBridge({
-      channelFactory: async () => handleB.channel,
-      maxJournalEvents: 10,
-      maxJournalBytes: 16 * 1024 * 1024,
-      ...sharedGrowthOpts,
-    });
-
-    const sessionB = await bridgeB.spawnOrAttach({ workspaceCwd: WS_A });
-    gates.set(sessionB.sessionId, deferred<void>());
-    const promptB = bridgeB.sendPrompt(
-      sessionB.sessionId,
-      {
-        sessionId: sessionB.sessionId,
-        prompt: [{ type: 'text', text: 'baseline-holder' }],
-      },
-      undefined,
-      { clientId: sessionB.clientId, promptId: 'prompt-b' },
-    );
-    await vi.waitFor(() => expect(handleB.agent.promptCalls).toHaveLength(1));
-    for (const text of ['b-1', 'b-2', 'b-3']) {
-      await handleB.agentConnection.sessionUpdate({
-        sessionId: sessionB.sessionId,
-        update: {
-          sessionUpdate: 'user_message_chunk',
-          content: { type: 'text', text },
-        },
-      });
-    }
-
-    const sessionA = await bridgeA.spawnOrAttach({ workspaceCwd: WS_A });
-    gates.set(sessionA.sessionId, deferred<void>());
-    const promptA = bridgeA.sendPrompt(
-      sessionA.sessionId,
-      {
-        sessionId: sessionA.sessionId,
-        prompt: [{ type: 'text', text: 'grow' }],
-      },
-      undefined,
-      { clientId: sessionA.clientId, promptId: 'prompt-a' },
-    );
-    await vi.waitFor(() => expect(handleA.agent.promptCalls).toHaveLength(1));
-    for (const text of ['a-1', 'a-2', 'a-3']) {
-      await handleA.agentConnection.sessionUpdate({
-        sessionId: sessionA.sessionId,
-        update: {
-          sessionUpdate: 'user_message_chunk',
-          content: { type: 'text', text },
-        },
-      });
-    }
-
-    // B's untouched 16 MiB baseline is not growth: A's breach must still
-    // receive the full pool and retain all three events.
-    const snapA = await bridgeA.loadSession({
-      sessionId: sessionA.sessionId,
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-    });
-    expect(
-      snapA.liveJournal?.find((event) => event.type === 'history_truncated'),
-    ).toBeUndefined();
-    for (const text of ['a-1', 'a-2', 'a-3']) {
-      expect(JSON.stringify(snapA.liveJournal)).toContain(text);
-    }
-
-    gates.get(sessionA.sessionId)?.resolve();
-    gates.get(sessionB.sessionId)?.resolve();
-    await promptA;
-    await promptB;
-    await bridgeA.shutdown();
-    await bridgeB.shutdown();
-  }, 15_000);
-
-  it('backfills historyAnchorRecordId from the transcript when the truncation marker carries no recordId', async () => {
-    // Live-session regression: recordId is only stamped during replay of
-    // the persisted transcript, never on the live stream. A seeded replay
-    // whose events carry no recordId produces a truncation marker with no
-    // anchor; an attach that falls back to the in-memory snapshot (no
-    // historyPageSize) must then backfill `historyAnchorRecordId` from
-    // the persisted transcript so the client can still page backward.
-    let transcriptCalls = 0;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () => ({
-          _meta: {
-            'qwen.session.loadReplay': {
-              v: 1,
-              updates: [
-                {
-                  sessionUpdate: 'user_message_chunk',
-                  content: { type: 'text', text: `old-${'x'.repeat(600)}` },
-                },
-                {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: `new-${'y'.repeat(600)}` },
-                },
-              ],
-            },
-          },
-        }),
-        extMethodImpl: (method, params) => {
-          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript) {
-            throw new Error(`unexpected extMethod ${method}`);
-          }
-          transcriptCalls += 1;
-          return {
-            v: 1,
-            sessionId: params['sessionId'],
-            // Two-record page (chronological ascending): the backfill
-            // must return the OLDEST recordId (first hit), not the
-            // newest — a conservative anchor that cannot re-fetch
-            // records the client already displays.
-            events: [
-              {
-                v: 1,
-                type: 'session_update',
-                data: {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: 'persisted oldest' },
-                  _meta: { 'qwen.session.recordId': 'record-oldest' },
-                },
-              },
-              {
-                v: 1,
-                type: 'session_update',
-                data: {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: 'persisted newest' },
-                  _meta: { 'qwen.session.recordId': 'record-newest' },
-                },
-              },
-            ],
-            hasMore: true,
-          };
-        },
-      }).channel;
-    const bridge = makeBridge({
-      channelFactory: factory,
-      compactedReplayMaxBytes: 512,
-    });
-
-    // First load seeds the in-memory snapshot. The seeded updates carry
-    // no recordId, so the truncation marker has none either.
-    const loaded = await bridge.loadSession({
-      sessionId: 'anchor-backfill',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-    });
-    expect(loaded.compactedReplay?.[0]?.type).toBe('history_truncated');
-    expect(loaded.compactedReplay?.[0]?.data).not.toHaveProperty('recordId');
-
-    // Attach WITHOUT historyPageSize → in-memory snapshot path → marker
-    // still has no recordId → daemon backfills from the transcript.
-    const attached = await bridge.loadSession({
-      sessionId: loaded.sessionId,
-      workspaceCwd: WS_A,
-      clientId: loaded.clientId,
-      historyReplay: 'response',
-    });
-    expect(attached.historyAnchorRecordId).toBe('record-oldest');
-    expect(transcriptCalls).toBeGreaterThan(0);
-
-    await bridge.shutdown();
-  });
-
-  it('skips transcript backfill when the truncation marker already carries a recordId', async () => {
-    // When the compaction engine stamps a recordId on the marker (e.g.
-    // a prior turn boundary was ingested then evicted), the backfill
-    // must not fire — the client can anchor on the marker directly.
-    let transcriptCalls = 0;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () => ({
-          _meta: {
-            'qwen.session.loadReplay': {
-              v: 1,
-              updates: [
-                {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: `old-${'x'.repeat(600)}` },
-                  _meta: { 'qwen.session.recordId': 'record-seeded' },
-                },
-                {
-                  sessionUpdate: 'agent_message_chunk',
-                  content: { type: 'text', text: `new-${'y'.repeat(600)}` },
-                },
-              ],
-            },
-          },
-        }),
-        extMethodImpl: (method, params) => {
-          if (method !== SERVE_STATUS_EXT_METHODS.sessionTranscript) {
-            throw new Error(`unexpected extMethod ${method}`);
-          }
-          transcriptCalls += 1;
-          return {
-            v: 1,
-            sessionId: params['sessionId'],
-            events: [],
-            hasMore: false,
-          };
-        },
-      }).channel;
-    const bridge = makeBridge({
-      channelFactory: factory,
-      compactedReplayMaxBytes: 512,
-    });
-
-    const loaded = await bridge.loadSession({
-      sessionId: 'marker-has-anchor',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-    });
-    // The seeded recordId survives on the marker via the pre-scan.
-    expect(loaded.compactedReplay?.[0]?.type).toBe('history_truncated');
-    expect(loaded.compactedReplay?.[0]?.data).toMatchObject({
-      recordId: 'record-seeded',
-    });
-
-    // Attach WITHOUT historyPageSize → in-memory snapshot path → marker
-    // already carries a recordId → no backfill RPC.
-    transcriptCalls = 0;
-    const attached = await bridge.loadSession({
-      sessionId: loaded.sessionId,
-      workspaceCwd: WS_A,
-      clientId: loaded.clientId,
-      historyReplay: 'response',
-    });
-    expect(attached.historyAnchorRecordId).toBeUndefined();
-    expect(transcriptCalls).toBe(0);
-
-    await bridge.shutdown();
-  });
-
-  it('rejects oversized response-mode load replay payloads', async () => {
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () => ({
-          _meta: {
-            'qwen.session.loadReplay': {
-              v: 1,
-              updates: Array.from({ length: 10_001 }, () => ({
-                sessionUpdate: 'agent_message_chunk',
-              })),
-            },
-          },
-        }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'persisted-huge-bulk-history',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      }),
-    ).rejects.toThrow(
-      'qwen.session.loadReplay updates exceed limit (10001 > 10000)',
-    );
-
-    await bridge.shutdown();
-  });
-
-  it('removes a response-mode restore entry if replay seeding throws', async () => {
-    const seedSpy = vi
-      .spyOn(EventBus.prototype, 'seedReplayEvents')
-      .mockImplementationOnce(() => {
-        throw new Error('seed boom');
-      });
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: () => ({
-          _meta: {
-            'qwen.session.loadReplay': {
-              v: 1,
-              updates: [{ sessionUpdate: 'agent_message_chunk' }],
-            },
-          },
-        }),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    try {
-      await expect(
-        bridge.loadSession({
-          sessionId: 'persisted-seed-fails',
-          workspaceCwd: WS_A,
-          historyReplay: 'response',
-        }),
-      ).rejects.toThrow('seed boom');
-      expect(bridge.sessionCount).toBe(0);
-      expect(handles[0]?.killed).toBe(true);
-
-      await expect(
-        bridge.loadSession({
-          sessionId: 'persisted-seed-fails',
-          workspaceCwd: WS_A,
-          historyReplay: 'response',
-        }),
-      ).resolves.toMatchObject({
-        sessionId: 'persisted-seed-fails',
-        attached: false,
-      });
-      expect(
-        handles.reduce(
-          (count, handle) => count + handle.agent.loadSessionCalls.length,
-          0,
-        ),
-      ).toBe(2);
-    } finally {
-      seedSpy.mockRestore();
-      await bridge.shutdown();
-    }
-  });
-
-  it('reports the bad index when response-mode load replay is invalid', async () => {
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () => ({
-          _meta: {
-            'qwen.session.loadReplay': {
-              v: 1,
-              updates: [
-                { sessionUpdate: 'agent_message_chunk' },
-                { sessionUpdate: 'future_update_type' },
-              ],
-            },
-          },
-        }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'persisted-bad-bulk-history',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      }),
-    ).rejects.toThrow(
-      /Invalid qwen\.session\.loadReplay update at index 1 .*count=2.*future_update_type/,
-    );
-
-    await bridge.shutdown();
-  });
-
-  it('orders response-mode replay before restore-time buffered events', async () => {
-    let capturedConn: AgentSideConnection | undefined;
-    const factory: ChannelFactory = async () => {
-      const { clientStream, agentStream } = createInMemoryChannel();
-      const fakeAgent = new FakeAgent({
-        loadSessionImpl: async (p) => {
-          void capturedConn!.extNotification(
-            'qwen/notify/session/mcp-budget-event',
-            {
-              v: 1,
-              sessionId: p.sessionId,
-              kind: 'budget_warning',
-              liveCount: 4,
-              reservedCount: 4,
-              budget: 4,
-              thresholdRatio: 0.75,
-              mode: 'warn',
-            },
-          );
-          await new Promise((r) => setTimeout(r, 20));
-          return {
-            _meta: {
-              'qwen.session.loadReplay': {
-                v: 1,
-                updates: [
-                  {
-                    sessionUpdate: 'agent_message_chunk',
-                    content: { type: 'text', text: 'loaded answer' },
-                  },
-                ],
-              },
-            },
-          };
-        },
-      });
-      capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
-      return {
-        stream: clientStream,
-        exited: new Promise<
-          | { exitCode: number | null; signalCode: NodeJS.Signals | null }
-          | undefined
-        >(() => {}),
-        kill: async () => {},
-        killSync: () => {},
-      };
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const loaded = await bridge.loadSession({
-      sessionId: 'bulk-replay-plus-early-event',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-    });
-
-    expect(loaded.compactedReplay?.map((event) => event.type)).toEqual([
-      'session_update',
-    ]);
-    expect(loaded.liveJournal?.map((event) => event.type)).toEqual([
-      'mcp_budget_warning',
-    ]);
-    expect(loaded.compactedReplay?.[0]?.id).toBe(1);
-    expect(loaded.liveJournal?.[0]?.id).toBe(2);
-
-    await bridge.shutdown();
-  });
-
-  it('buffers load replay events until the restored session is registered', async () => {
-    let capturedConn: AgentSideConnection | undefined;
-    const factory: ChannelFactory = async () => {
-      const { clientStream, agentStream } = createInMemoryChannel();
-      const fakeAgent = new FakeAgent({
-        loadSessionImpl: async (p) => {
-          await capturedConn!.sessionUpdate({
-            sessionId: p.sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: 'replayed' },
-            },
-          });
-          return {};
-        },
-      });
-      capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
-      return {
-        stream: clientStream,
-        exited: new Promise<
-          | { exitCode: number | null; signalCode: NodeJS.Signals | null }
-          | undefined
-        >(() => {}),
-        kill: async () => {},
-        killSync: () => {},
-      };
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const loaded = await bridge.loadSession({
-      sessionId: 'persisted-history',
-      workspaceCwd: WS_A,
-    });
-    const iterator = bridge
-      .subscribeEvents(loaded.sessionId, { lastEventId: 0 })
-      [Symbol.asyncIterator]();
-    let timer: NodeJS.Timeout | undefined;
-    const next = await Promise.race([
-      iterator.next(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('timed out waiting for replay event')),
-          500,
-        );
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-
-    expect(next.value.type).toBe('session_update');
-    expect(next.value.data).toMatchObject({
-      sessionId: 'persisted-history',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { text: 'replayed' },
-      },
-    });
-
-    await iterator.return?.();
-    await bridge.shutdown();
-  });
-
-  it('keeps streamed load replay if response mode returns no bulk payload', async () => {
-    let capturedConn: AgentSideConnection | undefined;
-    const factory: ChannelFactory = async () => {
-      const { clientStream, agentStream } = createInMemoryChannel();
-      const fakeAgent = new FakeAgent({
-        loadSessionImpl: async (p) => {
-          expect(p._meta).toMatchObject({
-            'qwen.session.loadReplayMode': 'bulk',
-          });
-          await capturedConn!.sessionUpdate({
-            sessionId: p.sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: 'legacy-streamed' },
-            },
-          });
-          return {};
-        },
-      });
-      capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
-      return {
-        stream: clientStream,
-        exited: new Promise<
-          | { exitCode: number | null; signalCode: NodeJS.Signals | null }
-          | undefined
-        >(() => {}),
-        kill: async () => {},
-        killSync: () => {},
-      };
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const loaded = await bridge.loadSession({
-      sessionId: 'persisted-history-response-fallback',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-    });
-
-    expect(loaded.liveJournal).toHaveLength(1);
-    expect(loaded.liveJournal?.[0]?.data).toMatchObject({
-      sessionId: 'persisted-history-response-fallback',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { text: 'legacy-streamed' },
-      },
-    });
-
-    await bridge.shutdown();
-  });
-
-  it('resumes an existing ACP session without calling session/load', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        resumeSessionImpl: () => ({ modes: null }),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const resumed = await bridge.resumeSession({
-      sessionId: 'persisted-2',
-      workspaceCwd: WS_A,
-    });
-
-    expect(resumed).toEqual({
-      sessionId: 'persisted-2',
-      workspaceCwd: WS_A,
-      attached: false,
-      clientId: expect.stringMatching(/^client_/),
-      createdAt: expect.any(String),
-      hasActivePrompt: false,
-      state: { modes: null },
-      lastEventId: 0,
-      eventEpoch: expect.any(String),
-    });
-    expect(handles[0]?.agent.loadSessionCalls).toHaveLength(0);
-    expect(handles[0]?.agent.resumeSessionCalls).toEqual([
-      { _meta: {}, sessionId: 'persisted-2', cwd: WS_A, mcpServers: [] },
-    ]);
-
-    await bridge.shutdown();
-  });
-
-  it('attaches to an already live session and returns the cached restore state', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        // `_meta` is the permissive escape hatch on the ACP response
-        // schema — any record-shaped payload survives the wire. The
-        // assertions only need the bridge to forward it intact.
-        loadSessionImpl: () => ({ _meta: { tag: 'restored-foo' } }),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const loaded = await bridge.loadSession({
-      sessionId: 'persisted-3',
-      workspaceCwd: WS_A,
-    });
-    const attached = await bridge.resumeSession({
-      sessionId: 'persisted-3',
-      workspaceCwd: WS_A,
-    });
-
-    expect(loaded.attached).toBe(false);
-    expect(loaded.state).toEqual({ _meta: { tag: 'restored-foo' } });
-    // Late attachers must observe the SAME restore state the original
-    // caller saw — `entry.restoreState` is cached at load time.
-    expect(attached).toEqual({
-      sessionId: 'persisted-3',
-      workspaceCwd: WS_A,
-      attached: true,
-      clientId: expect.stringMatching(/^client_/),
-      createdAt: expect.any(String),
-      hasActivePrompt: false,
-      state: { _meta: { tag: 'restored-foo' } },
-      lastEventId: expect.any(Number),
-      eventEpoch: expect.any(String),
-    });
-    expect(attached.clientId).not.toBe(loaded.clientId);
-    expect(handles[0]?.agent.loadSessionCalls).toHaveLength(1);
-    expect(handles[0]?.agent.resumeSessionCalls).toHaveLength(0);
-
-    await bridge.shutdown();
-  });
-
-  it('propagates the original ACP state to coalesced restore waiters', async () => {
-    let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = resolve;
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-state',
-      workspaceCwd: WS_A,
-    });
-    // Wait for the first call to register inFlight before issuing
-    // the second.
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-state',
-      workspaceCwd: WS_A,
-    });
-
-    releaseLoad!({ _meta: { tag: 'restored-baz' } });
-    const [r1, r2] = await Promise.all([first, second]);
-
-    expect(r1.attached).toBe(false);
-    expect(r1.state).toEqual({ _meta: { tag: 'restored-baz' } });
-    expect(r2.attached).toBe(true);
-    // Coalesced waiter sees the same state, not `{}`.
-    expect(r2.state).toEqual({ _meta: { tag: 'restored-baz' } });
-
-    await bridge.shutdown();
-  });
-
-  it('preserves summary replay when a restore loses the registration race', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => load.promise,
-      newSessionImpl: () => ({ sessionId: 'raced-summary' }),
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      maxJournalEvents: 2,
-      channelFactory: async () => handle.channel,
-    });
-
-    const restoring = bridge.loadSession({
-      sessionId: 'raced-summary',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'summary',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-    await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'thread',
-    });
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'raced-summary',
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'agent-1',
-        status: 'in_progress',
-      },
-    });
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'raced-summary',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'nested detail' },
-        _meta: { parentToolCallId: 'agent-1' },
-      },
-    });
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'raced-summary',
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'agent-1',
-        status: 'completed',
-      },
-    });
-
-    load.resolve({});
-    const restored = await restoring;
-
-    expect(restored.attached).toBe(true);
-    expect(restored.liveJournal).not.toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-    expect(restored.liveJournal?.map((event) => event.id)).toEqual([1, 3]);
-
-    await bridge.shutdown();
-  });
-
-  it('coalesces response restores with the same history page', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-page',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-    });
-    for (let i = 0; i < 50 && handle.agent.loadSessionCalls.length !== 1; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-page',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-    });
-
-    load.resolve({ _meta: { tag: 'same-page' } });
-    const [owner, waiter] = await Promise.all([first, second]);
-
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    expect(handle.agent.loadSessionCalls[0]?._meta).toMatchObject({
-      'qwen.session.loadReplayMode': 'bulk',
-      'qwen.session.loadReplayPageSize': 100,
-    });
-    expect(owner).toMatchObject({
-      attached: false,
-      state: { _meta: { tag: 'same-page' } },
-    });
-    expect(waiter).toMatchObject({
-      attached: true,
-      state: { _meta: { tag: 'same-page' } },
-    });
-    expect(waiter.clientId).not.toBe(owner.clientId);
-
-    await bridge.shutdown();
-  });
-
-  it.each([0, 501, 1.5])(
-    'rejects invalid response history page %s before restore',
-    async (historyPageSize) => {
-      const handle = makeChannel();
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-      });
-
-      await expect(
-        bridge.loadSession({
-          sessionId: 'invalid-page',
-          workspaceCwd: WS_A,
-          historyReplay: 'response',
-          historyPageSize,
-        }),
-      ).rejects.toThrow('Invalid historyPageSize');
-      expect(handle.agent.loadSessionCalls).toHaveLength(0);
-      await bridge.shutdown();
-    },
-  );
-
-  it.each(['sumary', null, 0, false])(
-    'rejects invalid live replay mode %j before restore',
-    async (liveReplayMode) => {
-      const handle = makeChannel();
-      const channelFactory = vi.fn(async () => handle.channel);
-      const bridge = makeBridge({ channelFactory });
-
-      await expect(
-        bridge.loadSession({
-          sessionId: 'invalid-live-replay-mode',
-          workspaceCwd: WS_A,
-          liveReplayMode,
-        } as unknown as Parameters<typeof bridge.loadSession>[0]),
-      ).rejects.toThrow('Invalid liveReplayMode');
-      expect(channelFactory).not.toHaveBeenCalled();
-      expect(handle.agent.loadSessionCalls).toHaveLength(0);
-      expect(() =>
-        bridge.getSessionSummary('invalid-live-replay-mode'),
-      ).toThrow(SessionNotFoundError);
-
-      await bridge.shutdown();
-    },
-  );
-
-  it('rejects an invalid live replay mode on resume', async () => {
-    const handle = makeChannel();
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-
-    await expect(
-      bridge.resumeSession({
-        sessionId: 'invalid-resume-live-replay-mode',
-        workspaceCwd: WS_A,
-        liveReplayMode: 'sumary',
-      } as unknown as Parameters<typeof bridge.resumeSession>[0]),
-    ).rejects.toThrow('Invalid liveReplayMode');
-    expect(handle.agent.resumeSessionCalls).toHaveLength(0);
-
-    await bridge.shutdown();
-  });
-
-  it.each([
-    ['a different explicit page', 500],
-    ['an omitted page', undefined],
-  ] as const)(
-    'rejects response restore coalescing with %s',
-    async (_label, historyPageSize) => {
-      const load = deferred<LoadSessionResponse>();
-      const handle = makeChannel({ loadSessionImpl: () => load.promise });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-      });
-
-      const first = bridge.loadSession({
-        sessionId: 'mismatched-page',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-        historyPageSize: 100,
-      });
-      for (
-        let i = 0;
-        i < 50 && handle.agent.loadSessionCalls.length !== 1;
-        i++
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-
-      await expect(
-        bridge.loadSession({
-          sessionId: 'mismatched-page',
-          workspaceCwd: WS_A,
-          historyReplay: 'response',
-          ...(historyPageSize !== undefined ? { historyPageSize } : {}),
-        }),
-      ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-      load.resolve({});
-      const restored = await first;
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-      await bridge.killSession(restored.sessionId, {
-        requireZeroAttaches: true,
-      });
-      expect(bridge.sessionCount).toBe(0);
-      await bridge.shutdown();
-    },
-  );
-
-  it('ignores history pages when coalescing streamed loads', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-
-    const first = bridge.loadSession({
-      sessionId: 'stream-pages-ignored',
-      workspaceCwd: WS_A,
-      historyReplay: 'stream',
-      historyPageSize: 100,
-    });
-    for (let i = 0; i < 50 && handle.agent.loadSessionCalls.length !== 1; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    const second = bridge.loadSession({
-      sessionId: 'stream-pages-ignored',
-      workspaceCwd: WS_A,
-      historyReplay: 'stream',
-      historyPageSize: 500,
-    });
-
-    load.resolve({});
-    await Promise.all([first, second]);
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    expect(handle.agent.loadSessionCalls[0]?._meta).not.toHaveProperty(
-      'qwen.session.loadReplayPageSize',
-    );
-    await bridge.shutdown();
-  });
-
-  it('ignores history pages when coalescing resumes', async () => {
-    const resume = deferred<ResumeSessionResponse>();
-    const handle = makeChannel({
-      resumeSessionImpl: () => resume.promise,
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-
-    const first = bridge.resumeSession({
-      sessionId: 'resume-pages-ignored',
-      workspaceCwd: WS_A,
-      historyPageSize: 100,
-    });
-    for (
-      let i = 0;
-      i < 50 && handle.agent.resumeSessionCalls.length !== 1;
-      i++
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    const second = bridge.resumeSession({
-      sessionId: 'resume-pages-ignored',
-      workspaceCwd: WS_A,
-      historyPageSize: 500,
-    });
-
-    resume.resolve({});
-    await Promise.all([first, second]);
-    expect(handle.agent.resumeSessionCalls).toHaveLength(1);
-    await bridge.shutdown();
-  });
-
-  it('rejects restore coalescing with different inherited-history policies', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-inherited-policy',
-      workspaceCwd: WS_A,
-      hideInheritedHistory: true,
-    });
-    for (let i = 0; i < 50 && handle.agent.loadSessionCalls.length !== 1; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'coalesce-inherited-policy',
-        workspaceCwd: WS_A,
-        hideInheritedHistory: false,
-      }),
-    ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-    load.resolve({});
-    await first;
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    await bridge.shutdown();
-  });
-
-  it('rejects coalescing load requests with incompatible replay modes', async () => {
-    let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = resolve;
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-replay-mode',
-      workspaceCwd: WS_A,
-      historyReplay: 'stream',
-    });
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'coalesce-replay-mode',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-      }),
-    ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-    releaseLoad!({});
-    await first;
-    await bridge.shutdown();
-  });
-
-  it('lets a summary load coalesce onto an in-flight full restore', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      maxJournalEvents: 2,
-    });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-live-replay-mode',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'full',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-
-    // Flood the in-flight restore's journals past the two-entry cap: root
-    // frames around a burst of nested subagent chunks. The full journal
-    // truncates and evicts the early root frame; the summary journal keeps
-    // both root frames marker-free.
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-live-replay-mode',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-before' },
-      },
-    });
-    for (const text of ['nested-a', 'nested-b', 'nested-c']) {
-      await handle.agentConnection.sessionUpdate({
-        sessionId: 'coalesce-live-replay-mode',
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text },
-          _meta: { parentToolCallId: 'agent-1' },
-        },
-      });
-    }
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-live-replay-mode',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-after' },
-      },
-    });
-
-    // The two journals can diverge under cap pressure (each evicts
-    // independently against the shared caps), so the summary waiter shares
-    // the in-flight full restore only because once the restore settles the
-    // bridge recomputes the waiter's own-mode replay fields from the
-    // registered entry — the owner's projected fields are never reused or
-    // filtered down for a waiter of a different mode.
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-live-replay-mode',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'summary',
-    });
-
-    load.resolve({});
-    const [r1, r2] = await Promise.all([first, second]);
-    expect(r1.attached).toBe(false);
-    expect(r2.attached).toBe(true);
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-
-    // The owner's full-mode view carries the truncation marker; the
-    // coalesced summary waiter must NOT inherit it — its re-projected
-    // journal retains the root frames, excludes the nested frames, and
-    // never truncated.
-    expect(r1.liveJournal).toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-    expect(r2.liveJournal).not.toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-    const waiterJournal = JSON.stringify(r2.liveJournal);
-    expect(waiterJournal).toContain('root-before');
-    expect(waiterJournal).toContain('root-after');
-    expect(waiterJournal).not.toContain('nested-');
-    await bridge.shutdown();
-  });
-
-  it('rejects a full load joining an in-flight summary restore', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      maxJournalEvents: 2,
-    });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-live-replay-mode-full-after-summary',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'summary',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-
-    // Flood the in-flight restore past the two-entry cap so the owner's
-    // response exercises the summary projection on the fresh-restore path.
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-live-replay-mode-full-after-summary',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-before' },
-      },
-    });
-    for (const text of ['nested-a', 'nested-b', 'nested-c']) {
-      await handle.agentConnection.sessionUpdate({
-        sessionId: 'coalesce-live-replay-mode-full-after-summary',
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text },
-          _meta: { parentToolCallId: 'agent-1' },
-        },
-      });
-    }
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-live-replay-mode-full-after-summary',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-after' },
-      },
-    });
-
-    // A full request cannot share the in-flight summary restore — the
-    // projection lacks the nested detail the full client expects — so it
-    // stays fenced instead of coalescing onto the wrong replay.
-    await expect(
-      bridge.loadSession({
-        sessionId: 'coalesce-live-replay-mode-full-after-summary',
-        workspaceCwd: WS_A,
-        historyReplay: 'response',
-        liveReplayMode: 'full',
-      }),
-    ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-    load.resolve({});
-    const owner = await first;
-    // The owner's fresh-restore replay fields are projected for its own
-    // summary mode: root frames retained, nested frames excluded, and no
-    // truncation marker inherited from the full journal.
-    expect(owner.liveJournal).not.toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-    expect(owner.liveJournal).not.toContainEqual(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          update: expect.objectContaining({
-            _meta: { parentToolCallId: 'agent-1' },
-          }),
-        }),
-      }),
-    );
-    const ownerJournal = JSON.stringify(owner.liveJournal);
-    expect(ownerJournal).toContain('root-before');
-    expect(ownerJournal).toContain('root-after');
-    expect(ownerJournal).not.toContain('nested-');
-    await bridge.shutdown();
-  });
-
-  it('coalesces a summary load onto an in-flight summary restore', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({ loadSessionImpl: () => load.promise });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      maxJournalEvents: 2,
-    });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-summary-onto-summary',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'summary',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-
-    // Flood the in-flight restore past the two-entry cap so both responses
-    // carry a real summary projection to assert on.
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-summary-onto-summary',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-before' },
-      },
-    });
-    for (const text of ['nested-a', 'nested-b', 'nested-c']) {
-      await handle.agentConnection.sessionUpdate({
-        sessionId: 'coalesce-summary-onto-summary',
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text },
-          _meta: { parentToolCallId: 'agent-1' },
-        },
-      });
-    }
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-summary-onto-summary',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-after' },
-      },
-    });
-
-    // Same-mode coalescing: a second summary client shares the in-flight
-    // summary restore instead of failing with RestoreInProgressError.
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-summary-onto-summary',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      liveReplayMode: 'summary',
-    });
-
-    load.resolve({});
-    const [r1, r2] = await Promise.all([first, second]);
-    expect(r1.attached).toBe(false);
-    expect(r2.attached).toBe(true);
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-
-    // Both responses carry the owner's marker-free summary projection.
-    for (const restored of [r1, r2]) {
-      expect(restored.liveJournal).not.toContainEqual(
-        expect.objectContaining({ type: 'history_truncated' }),
-      );
-      expect(restored.liveJournal).not.toContainEqual(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            update: expect.objectContaining({
-              _meta: { parentToolCallId: 'agent-1' },
-            }),
-          }),
-        }),
-      );
-      const journal = JSON.stringify(restored.liveJournal);
-      expect(journal).toContain('root-before');
-      expect(journal).toContain('root-after');
-      expect(journal).not.toContain('nested-');
-    }
-    await bridge.shutdown();
-  });
-
-  it('re-projects a history-paged coalesced waiter from its own replay mode', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => load.promise,
-      // Fail the transcript page fetch deterministically so the waiter's
-      // recomputation falls back to the in-memory replay — the branch this
-      // test fences — instead of depending on the fake's default response.
-      extMethodImpl: (method) => {
-        if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
-          throw new Error('transcript unavailable');
-        }
-        return {};
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      maxJournalEvents: 2,
-    });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-waiter-history-page',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-      liveReplayMode: 'full',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-
-    // Flood the in-flight restore past the two-entry cap so the two modes'
-    // projections observably differ.
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-waiter-history-page',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-before' },
-      },
-    });
-    for (const text of ['nested-a', 'nested-b', 'nested-c']) {
-      await handle.agentConnection.sessionUpdate({
-        sessionId: 'coalesce-waiter-history-page',
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text },
-          _meta: { parentToolCallId: 'agent-1' },
-        },
-      });
-    }
-    await handle.agentConnection.sessionUpdate({
-      sessionId: 'coalesce-waiter-history-page',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'root-after' },
-      },
-    });
-
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-waiter-history-page',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-      liveReplayMode: 'summary',
-    });
-
-    load.resolve({});
-    const [r1, r2] = await Promise.all([first, second]);
-    expect(handle.agent.loadSessionCalls).toHaveLength(1);
-
-    // The owner keeps its full-mode replay, truncation marker included.
-    expect(r1.liveJournal).toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-
-    // The waiter requested a history page, so its recompute takes the
-    // refreshedReplayFieldsFor arm; the settle fallback must project with
-    // the WAITER's mode, not the owner's.
-    expect(
-      handle.agent.extMethodCalls.some(
-        (call) => call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript,
-      ),
-    ).toBe(true);
-    expect(r2.liveJournal).not.toContainEqual(
-      expect.objectContaining({ type: 'history_truncated' }),
-    );
-    expect(r2.liveJournal).not.toContainEqual(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          update: expect.objectContaining({
-            _meta: { parentToolCallId: 'agent-1' },
-          }),
-        }),
-      }),
-    );
-    const waiterJournal = JSON.stringify(r2.liveJournal);
-    expect(waiterJournal).toContain('root-before');
-    expect(waiterJournal).toContain('root-after');
-    expect(waiterJournal).not.toContain('nested-');
-    await bridge.shutdown();
-  });
-
-  it('rejects a coalesced summary waiter when the channel dies during its replay recompute', async () => {
-    const load = deferred<LoadSessionResponse>();
-    const transcript = deferred<Record<string, unknown>>();
-    const handle = makeChannel({
-      loadSessionImpl: () => load.promise,
-      // Park the waiter's transcript-page fetch on a deferred so the
-      // channel can die deterministically mid-await.
-      extMethodImpl: (method) => {
-        if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
-          return transcript.promise;
-        }
-        return {};
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-    });
-
-    const first = bridge.loadSession({
-      sessionId: 'coalesce-waiter-channel-death',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-      liveReplayMode: 'full',
-    });
-    await vi.waitFor(() => {
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-    });
-
-    // A summary load with a history page coalesces onto the in-flight full
-    // restore; its recompute takes the `refreshedReplayFieldsFor` arm.
-    const second = bridge.loadSession({
-      sessionId: 'coalesce-waiter-channel-death',
-      workspaceCwd: WS_A,
-      historyReplay: 'response',
-      historyPageSize: 100,
-      liveReplayMode: 'summary',
-    });
-
-    load.resolve({});
-    const owner = await first;
-    expect(owner.attached).toBe(false);
-
-    // Once the waiter is parked on the transcript fetch, kill the channel
-    // out from under it. `refreshedReplayFieldsFor` swallows the fetch
-    // failure into the in-memory fallback, so only the post-recompute
-    // re-assert can stop the waiter attaching to the torn-down session.
-    await vi.waitFor(() => {
-      expect(
-        handle.agent.extMethodCalls.some(
-          (call) => call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript,
-        ),
-      ).toBe(true);
-    });
-    handle.crash({ exitCode: null, signalCode: 'SIGKILL' });
-    transcript.reject(new Error('channel gone'));
-
-    await expect(second).rejects.toBeInstanceOf(SessionNotFoundError);
-    expect(bridge.sessionCount).toBe(0);
-    await bridge.shutdown();
-  });
-
-  it('survives spawn-owner disconnect kill while a coalesced restore is mid-flight', async () => {
-    let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = resolve;
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const first = bridge.loadSession({
-      sessionId: 'race-target',
-      workspaceCwd: WS_A,
-    });
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-
-    // Second caller coalesces synchronously and reserves the attach.
-    const second = bridge.loadSession({
-      sessionId: 'race-target',
-      workspaceCwd: WS_A,
-    });
-
-    releaseLoad!({});
-    const r1 = await first;
-    expect(r1.attached).toBe(false);
-
-    // First caller "disconnected" — simulate by issuing the same
-    // disconnect-cleanup the route handler would. The
-    // `requireZeroAttaches` guard MUST see B's reserved attach and
-    // skip the kill, otherwise B observes a 404'd sessionId on its
-    // next call.
-    await bridge.killSession(r1.sessionId, { requireZeroAttaches: true });
-
-    // The session must still be alive for B.
-    expect(bridge.sessionCount).toBe(1);
-    const r2 = await second;
-    expect(r2.attached).toBe(true);
-    expect(r2.sessionId).toBe('race-target');
-
-    await bridge.shutdown();
-  });
-
-  it('does not kill the channel when the last live session leaves while a restore is pending', async () => {
-    let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = resolve;
-          }),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    // Spawn a regular session first, then kick off a slow restore on
-    // the same channel.
-    const spawned = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const restore = bridge.loadSession({
-      sessionId: 'pending-restore',
-      workspaceCwd: WS_A,
-    });
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-
-    // Kill the only registered session; the channel must NOT die
-    // because pendingRestoreIds is non-empty.
-    await bridge.killSession(spawned.sessionId);
-    expect(handles[0]?.killed).toBe(false);
-
-    // Let the restore finish — it joins the channel as the new
-    // sole session.
-    releaseLoad!({});
-    const restored = await restore;
-    expect(restored.sessionId).toBe('pending-restore');
-    expect(bridge.sessionCount).toBe(1);
-    expect(handles[0]?.killed).toBe(false);
-
-    await bridge.shutdown();
-  });
-
-  it('does not kill the channel when restore fails while a spawn is pending', async () => {
-    const handles: ChannelHandle[] = [];
-    const newSession = deferred<NewSessionResponse>();
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        newSessionImpl: () => newSession.promise,
-        loadSessionImpl: () => {
-          throw new Error('restore failed while spawn pending');
-        },
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const spawn = bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    for (
-      let i = 0;
-      i < 50 && handles[0]?.agent.newSessionCalls.length !== 1;
-      i++
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(handles).toHaveLength(1);
-    expect(handles[0]!.agent.newSessionCalls).toHaveLength(1);
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'failed-restore',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toThrow();
-    expect(handles[0]!.killed).toBe(false);
-
-    newSession.resolve({ sessionId: 'spawned-after-restore-failure' });
-    const spawned = await spawn;
-    expect(spawned.sessionId).toBe('spawned-after-restore-failure');
-    expect(handles[0]!.killed).toBe(false);
-
-    await bridge.shutdown();
-  });
-
-  it('keeps a shared channel usable when restore fails beside a live session', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: () => {
-          throw new Error('restore failed beside live session');
-        },
-        extMethodImpl: () => ({
-          language: 'en',
-          outputLanguage: null,
-          refreshed: false,
-        }),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      channelFactory: factory,
-      channelIdleTimeoutMs: 60_000,
-    });
-
-    const live = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    await expect(
-      bridge.loadSession({
-        sessionId: 'failed-restore',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toThrow();
-    expect(handles[0]!.killed).toBe(false);
-
-    await expect(
-      bridge.setSessionLanguage(live.sessionId, {
-        language: 'en',
-        syncOutputLanguage: false,
-      }),
-    ).resolves.toMatchObject({
-      language: 'en',
-      outputLanguage: null,
-      refreshed: false,
-    });
-    expect(handles).toHaveLength(1);
-    expect(handles[0]!.agent.extMethodCalls).toHaveLength(1);
-
-    await bridge.closeSession(live.sessionId);
-    expect(handles[0]!.killed).toBe(false);
-
-    const next = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(next.sessionId).toBeTruthy();
-    expect(handles).toHaveLength(1);
-
-    await bridge.shutdown();
-  });
-
-  it('does not promote a restored session into the omitted-id attach default', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: () => ({}),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    await bridge.loadSession({
-      sessionId: 'persisted-explicit',
-      workspaceCwd: WS_A,
-    });
-    // A subsequent omitted-id `POST /session` (single scope) MUST
-    // create a fresh session rather than silently attaching to the
-    // explicitly restored one.
-    const spawned = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(spawned.sessionId).not.toBe('persisted-explicit');
-    expect(spawned.attached).toBe(false);
-    expect(bridge.sessionCount).toBe(2);
-
-    await bridge.shutdown();
-  });
-
-  it('maps an ACP missing persisted session to SessionNotFoundError', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: (p) => {
-          throw RequestError.resourceNotFound(`session:${p.sessionId}`);
-        },
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'missing-persisted',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toMatchObject({
-      name: 'SessionNotFoundError',
-      sessionId: 'missing-persisted',
-    });
-    expect(bridge.sessionCount).toBe(0);
-    expect(handles[0]?.killed).toBe(false);
-
-    await bridge.shutdown();
-  });
-
-  // The `isAcpSessionResourceNotFound` `message`-fallback path can't
-  // be exercised through the FakeAgent end-to-end: the ACP SDK
-  // normalizes non-RequestError throws to `-32603 Internal error`,
-  // so a fake-agent thrown plain Object with `code: -32002` arrives
-  // at the bridge as -32603 with the original message buried under
-  // `data.details`. The fallback covers ACP variants that emit the
-  // URI in `message` directly (without `data.uri`); the primary
-  // `data.uri` path is covered by the test above. The exact-match
-  // tightening (vs. substring) is exercised by inspection.
-
-  it('rejects load while a resume for the same session is in flight', async () => {
-    let releaseResume: (() => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        resumeSessionImpl: () =>
-          new Promise<ResumeSessionResponse>((resolve) => {
-            releaseResume = () => resolve({});
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const resume = bridge.resumeSession({
-      sessionId: 'persisted-race',
-      workspaceCwd: WS_A,
-    });
-    for (let i = 0; i < 50 && !releaseResume; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseResume).toBeDefined();
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'persisted-race',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-    releaseResume?.();
-    await resume;
-    await bridge.shutdown();
-  });
-
-  it('rejects resume while a load for the same session is in flight (mirror of load-on-resume)', async () => {
-    let releaseLoad: (() => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = () => resolve({});
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const load = bridge.loadSession({
-      sessionId: 'persisted-mirror',
-      workspaceCwd: WS_A,
-    });
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-
-    // Resume coalescing onto load would silently subscribe the
-    // resume client to history-replay frames it explicitly opted
-    // out of; it must throw instead.
-    await expect(
-      bridge.resumeSession({
-        sessionId: 'persisted-mirror',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-    releaseLoad?.();
-    await load;
-    await bridge.shutdown();
-  });
-
-  it('does not kill a shared channel when one of multiple pending restores fails', async () => {
-    let releaseGood: (() => void) | undefined;
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        loadSessionImpl: (p) => {
-          if (p.sessionId === 'bad-restore') {
-            throw RequestError.resourceNotFound(`session:${p.sessionId}`);
-          }
-          return new Promise<LoadSessionResponse>((resolve) => {
-            releaseGood = () => resolve({});
-          });
-        },
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const good = bridge.loadSession({
-      sessionId: 'good-restore',
-      workspaceCwd: WS_A,
-    });
-    for (
-      let i = 0;
-      i < 50 && handles[0]?.agent.loadSessionCalls.length !== 1;
-      i++
-    ) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(handles[0]?.agent.loadSessionCalls[0]?.sessionId).toBe(
-      'good-restore',
-    );
-
-    await expect(
-      bridge.loadSession({
-        sessionId: 'bad-restore',
-        workspaceCwd: WS_A,
-      }),
-    ).rejects.toBeInstanceOf(SessionNotFoundError);
-    expect(handles[0]?.killed).toBe(false);
-
-    releaseGood?.();
-    await expect(good).resolves.toMatchObject({
-      sessionId: 'good-restore',
-      attached: false,
-    });
-
-    await bridge.shutdown();
-  });
-
-  it('does not surface an unhandledRejection when the channel exits after a successful restore', async () => {
-    // Regression for the dangling-rejection bug: `transportClosed`
-    // is a fresh `.then(throw)` promise per restore. If `withTimeout`
-    // wins the race, `transportClosed` stays pending and a later
-    // channel exit fires the inner `throw` with no observer attached
-    // — Node 22 logs `unhandledRejection`, and
-    // `--unhandled-rejections=throw` deployments crash the daemon.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ loadSessionImpl: () => ({}) });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => {
-      unhandled.push(reason);
-    };
-    process.on('unhandledRejection', onUnhandled);
-    try {
-      const restored = await bridge.loadSession({
-        sessionId: 'persisted-leak',
-        workspaceCwd: WS_A,
-      });
-      expect(restored.attached).toBe(false);
-      // Now resolve `channel.exited` AFTER the restore promise has
-      // already settled. `transportClosed` was the race-loser, so
-      // its `.then(throw)` fires now. With the `.catch(() => {})`
-      // suppression in place, no `unhandledRejection` is emitted;
-      // without it, the test would observe one.
-      handles[0]!.crash({ exitCode: null, signalCode: null });
-      // Give the rejection a tick to surface if it were unhandled.
-      await new Promise((r) => setTimeout(r, 50));
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off('unhandledRejection', onUnhandled);
-      await bridge.shutdown();
-    }
-  });
-
-  it('shutdown awaits in-flight restores before resolving', async () => {
-    // `shutdown()` adds `inFlightRestoreAwaits` to the wait list so
-    // shutting the daemon down doesn't orphan a half-completed
-    // restore. Verify by racing the restore-settled signal against
-    // the shutdown-resolved signal: if shutdown is awaiting the
-    // restore, the restore MUST settle first (or simultaneously
-    // — `Promise.race` ties go to the earlier-registered handler,
-    // which is the restore here).
-    let releaseLoad: (() => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        loadSessionImpl: () =>
-          new Promise<LoadSessionResponse>((resolve) => {
-            releaseLoad = () => resolve({});
-          }),
-      }).channel;
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const restore = bridge.loadSession({
-      sessionId: 'persisted-shutdown',
-      workspaceCwd: WS_A,
-    });
-    for (let i = 0; i < 50 && !releaseLoad; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(releaseLoad).toBeDefined();
-
-    const restoreFirst = restore
-      .catch(() => undefined)
-      .then(() => 'restore' as const);
-    const shutdownFirst = bridge.shutdown().then(() => 'shutdown' as const);
-    const winner = await Promise.race([restoreFirst, shutdownFirst]);
-    expect(winner).toBe('restore');
-    // Both must have settled cleanly by the end.
-    await Promise.all([restoreFirst, shutdownFirst]);
-  });
-
-  it('times out an empty restore channel without stopping the bridge', async () => {
-    vi.useFakeTimers();
-    const first = makeChannel({
-      loadSessionImpl: () => new Promise<LoadSessionResponse>(() => {}),
-    });
-    const second = makeChannel();
-    const handles = [first, second];
-    const restoreEvents = recordRestoreEvents();
-    const bridge = makeBridge({
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handles.shift()!.channel,
-      telemetry: restoreEvents.telemetry,
-    });
-
-    try {
-      const restore = bridge.loadSession({
-        sessionId: 'restore-timeout-empty',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toMatchObject({
-        name: 'SessionRestoreTimeoutError',
-        sessionId: 'restore-timeout-empty',
-        action: 'load',
-        timeoutMs: 20,
-      } satisfies Partial<SessionRestoreTimeoutError>);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(first.killed).toBe(true);
-
-      // The kill_empty decision has to be visible to operators, not just
-      // correct — this is the signal the next #8678-shaped incident is read
-      // through.
-      expect(restoreEvents.named('public_result')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.action': 'load',
-          'qwen-code.daemon.session_restore.result': 'timeout',
-          'qwen-code.daemon.session_restore.timeout_ms': 20,
-          'qwen-code.daemon.session_restore.channel_was_empty': true,
-          'session.id': 'restore-timeout-empty',
-        }),
-      ]);
-
-      await expect(
-        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
-      ).resolves.toMatchObject({ sessionId: SESS_A });
-      expect(second.agent.newSessionCalls).toHaveLength(1);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(['load', 'resume'] as const)(
-    'traces and injects context into session/%s',
-    async (action) => {
-      const handle = makeChannel();
-      const spans: Array<{
-        operation: string;
-        attributes: Record<string, string | number | boolean>;
-      }> = [];
-      const timeline: string[] = [];
-      const injectPromptContext = vi.fn(<T extends object>(request: T): T => {
-        const meta =
-          (request as { _meta?: Record<string, unknown> })._meta ?? {};
-        return {
-          ...request,
-          _meta: { ...meta, 'qwen.telemetry.traceparent': 'restore-parent' },
-        };
-      });
-      const telemetry: BridgeTelemetry = {
-        captureContext: () => undefined,
-        runWithContext: async (_captured, fn) => await fn(),
-        withSpan: async (operation, attributes, fn) => {
-          spans.push({ operation, attributes });
-          return await fn();
-        },
-        event: (name, attributes) => {
-          if (name === 'session.restore.public_result') {
-            timeline.push(
-              `public:${String(attributes['qwen-code.daemon.session_restore.result'])}`,
-            );
-          }
-        },
-        injectPromptContext,
-      };
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        telemetry,
-        sessionLifecycle: (event) => {
-          if (event.type === 'registered') timeline.push('registered');
-        },
-      });
-
-      try {
-        const request = {
-          sessionId: `restore-trace-${action}`,
-          workspaceCwd: WS_A,
-        };
-        if (action === 'load') {
-          await bridge.loadSession(request);
-          expect(handle.agent.loadSessionCalls[0]).toMatchObject({
-            _meta: { 'qwen.telemetry.traceparent': 'restore-parent' },
-          });
-        } else {
-          await bridge.resumeSession(request);
-          expect(handle.agent.resumeSessionCalls[0]).toMatchObject({
-            _meta: { 'qwen.telemetry.traceparent': 'restore-parent' },
-          });
-        }
-        expect(injectPromptContext).toHaveBeenCalledOnce();
-        expect(spans).toContainEqual({
-          operation: 'session.restore',
-          attributes: expect.objectContaining({
-            'qwen-code.daemon.bridge.operation': `session.${action}`,
-            'qwen-code.daemon.session_restore.action': action,
-            'qwen-code.daemon.session_restore.timeout_ms': 60_000,
-            'session.id': `restore-trace-${action}`,
-          }),
-        });
-        expect(timeline).toEqual(['registered', 'public:success']);
-      } finally {
-        await bridge.shutdown();
-      }
-    },
-  );
-
-  it('lets transport close win when it settles before the restore deadline', async () => {
-    const handle = makeChannel({
-      loadSessionImpl: () => new Promise<LoadSessionResponse>(() => {}),
-    });
-    const bridge = makeBridge({
-      sessionRestoreTimeoutMs: 1_000,
-      channelFactory: async () => handle.channel,
-    });
-    const restore = bridge.loadSession({
-      sessionId: 'restore-transport-closes-first',
-      workspaceCwd: WS_A,
-    });
-    await vi.waitFor(() =>
-      expect(handle.agent.loadSessionCalls).toHaveLength(1),
-    );
-
-    handle.crash({ exitCode: 1, signalCode: null });
-
-    await expect(restore).rejects.toBeInstanceOf(BridgeChannelClosedError);
-    await bridge.shutdown();
-  });
-
-  it('does not reap a timed-out restore channel during workspace control', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const workspaceControl = deferred<Record<string, unknown>>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-      extMethodImpl: (method) =>
-        method === SERVE_CONTROL_EXT_METHODS.workspaceMemoryRememberAvailability
-          ? workspaceControl.promise
-          : {},
-    });
-    const bridge = makeBridge({
-      sessionRestoreTimeoutMs: 20,
-      // A positive idle budget matters here: with the default 0,
-      // `startIdleTimer` kills the channel outright, which would stand in for
-      // the reap junction this test is supposed to pin.
-      channelIdleTimeoutMs: 60_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const control = bridge.isWorkspaceMemoryRememberAvailable();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.agent.extMethodCalls).toContainEqual({
-        method: SERVE_CONTROL_EXT_METHODS.workspaceMemoryRememberAvailability,
-        params: { cwd: WS_A },
-      });
-
-      const restore = bridge.loadSession({
-        sessionId: 'restore-timeout-workspace-control',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-
-      // The deferral is only half the contract. Draining the control call
-      // while the abandoned restore is still unsettled must actually fire the
-      // reap junction in `withWorkspaceControl`'s finally — otherwise the
-      // condemned channel lingers warm for the whole idle window, and on a
-      // permanently hung restore the transport close that would release it
-      // never happens.
-      workspaceControl.resolve({ available: true });
-      await expect(control).resolves.toBe(true);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.killed).toBe(true);
-
-      // With the channel gone, the late arrival settles through transport
-      // close rather than a child round trip: no `session/close` is sent to a
-      // process that is already being torn down.
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-timeout-workspace-control',
-        ),
-      ).toHaveLength(0);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('fences a shared timed-out restore until one late close settles', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const releaseAdmission = vi.fn();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const restoreEvents = recordRestoreEvents();
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 2,
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-      telemetry: restoreEvents.telemetry,
-      freshSessionAdmission: (context) =>
-        context.operation === 'load'
-          ? { release: releaseAdmission }
-          : undefined,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge.loadSession({
-        sessionId: 'restore-timeout-shared',
-        workspaceCwd: WS_A,
-      });
-      const outcome = timedOut.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-      expect(releaseAdmission).not.toHaveBeenCalled();
-      const fenced = await bridge
-        .loadSession({
-          sessionId: 'restore-timeout-shared',
-          workspaceCwd: WS_A,
-        })
-        .catch((error: unknown) => error);
-      expect(fenced).toBeInstanceOf(RestoreInProgressError);
-      // The fence outlives the public deadline, so it must be distinguishable
-      // from an ordinary in-flight restore: a client that keeps retrying at
-      // the 5s cadence would spin against a 409 it cannot clear.
-      expect(fenced).toMatchObject({ reason: 'awaiting_abandoned_cleanup' });
-      await expect(
-        bridge.spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-        }),
-      ).rejects.toThrow(/session limit/i);
-      await expect(
-        bridge.sendPrompt(sibling.sessionId, {
-          sessionId: sibling.sessionId,
-          prompt: [{ type: 'text', text: 'still alive' }],
-        }),
-      ).resolves.toMatchObject({ stopReason: 'end_turn' });
-      expect(() => bridge.getSessionSummary('restore-timeout-shared')).toThrow(
-        SessionNotFoundError,
-      );
-
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-timeout-shared',
-        ),
-      ).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(releaseAdmission).toHaveBeenCalledOnce();
-
-      // The fence_shared decision, the late arrival, and how it was cleaned up
-      // are the trail an operator follows after a timeout; assert all three.
-      expect(restoreEvents.named('public_result')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.result': 'timeout',
-          'qwen-code.daemon.session_restore.channel_was_empty': false,
-          'session.id': 'restore-timeout-shared',
-        }),
-      ]);
-      expect(restoreEvents.named('late_result')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.result': 'success',
-          'session.id': 'restore-timeout-shared',
-        }),
-      ]);
-      expect(restoreEvents.named('cleanup')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.cleanup_result': 'closed',
-          'session.id': 'restore-timeout-shared',
-        }),
-      ]);
-
-      await expect(
-        bridge.loadSession({
-          sessionId: 'restore-timeout-shared',
-          workspaceCwd: WS_A,
-        }),
-      ).resolves.toMatchObject({ sessionId: 'restore-timeout-shared' });
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('drains a settlement-overdue channel without waiting on its wedged child', async () => {
-    // Regression for the interaction between the active-work close protocol
-    // and the abandoned-restore bound. `confirmChildUnheld` normally asks the
-    // child before closing a detached session, but a child wedged in a
-    // non-cancellable restore is exactly the one that cannot answer — and on
-    // an overdue channel that drain IS the teardown that releases the hung
-    // request. If the drain waits on the child, the bound never fires.
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      // An old v1 child cannot report the newer shell category. Ordinary
-      // cleanup must retain it, but once the restore lifecycle condemns this
-      // channel the existing bounded force-recovery path still has to run.
-      initializeImpl: () =>
-        activeWorkInitializeResponse({
-          categories: [...ACTIVE_WORK_LEGACY_HOLD_CATEGORIES],
-        }),
-      loadSessionImpl: () => lateRestore.promise,
-      // The wedged child answers NO close at all — neither the hold probe nor
-      // the plain agent close. An earlier version of this test let the plain
-      // close succeed, which hid the real hazard: skipping the bounded probe
-      // only helps if what replaces it is also bounded.
-      extMethodImpl: (method) =>
-        method === SERVE_CONTROL_EXT_METHODS.sessionClose
-          ? new Promise<Record<string, unknown>>(() => {})
-          : Promise.resolve({}),
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelIdleTimeoutMs: 60_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'wedged', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      // One further budget with no settlement marks the channel overdue.
-      await vi.advanceTimersByTimeAsync(20);
-      expect(handle.killed).toBe(false);
-
-      // The last client leaves the sibling. Every close the bridge sends this
-      // child goes unanswered, so the detach must not be able to wait on one
-      // forever — `detachClient` itself has to return, or `POST /detach` hangs
-      // too and nothing ever drains.
-      const detached = bridge.detachClient(sibling.sessionId, sibling.clientId);
-      let detachSettled = false;
-      void detached.then(
-        () => {
-          detachSettled = true;
-        },
-        () => {
-          detachSettled = true;
-        },
-      );
-      await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS);
-      await detached;
-      expect(detachSettled).toBe(true);
-
-      // The bounded close expiring is an unknown outcome, which recovers by
-      // killing the channel — and that teardown is what the drain was waiting
-      // for.
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.killed).toBe(true);
-    } finally {
-      lateRestore.reject(new Error('channel torn down'));
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('refuses a caller-supplied id that a restore still owns', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      // Sibling keeps the channel off the empty-reap path.
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'contested', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-
-      // While the restore is still active.
-      const duringActive = await bridge
-        .spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-          sessionId: 'contested',
-        })
-        .catch((error: unknown) => error);
-      expect(duringActive).toBeInstanceOf(RestoreInProgressError);
-      // The caller issued a spawn, so that is what the 409 must name — both
-      // for log readers and for the endpoint the retry instruction points at.
-      expect(duringActive).toMatchObject({
-        reason: 'restore_in_progress',
-        activeAction: 'load',
-        requestedAction: 'spawn',
-      });
-      expect((duringActive as Error).message).toContain('retry the spawn');
-
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      // And after the deadline, while the abandoned restore is still fenced.
-      // Admitting it here would hand the new session an id whose events the
-      // fence silently drops and whose late cleanup would close it.
-      const duringAbandoned = await bridge
-        .spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-          sessionId: 'contested',
-        })
-        .catch((error: unknown) => error);
-      expect(duringAbandoned).toBeInstanceOf(RestoreInProgressError);
-      expect(duringAbandoned).toMatchObject({
-        reason: 'awaiting_abandoned_cleanup',
-      });
-    } finally {
-      lateRestore.reject(new Error('channel torn down'));
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('reserves a caller-supplied id against concurrent restores until spawn settles', async () => {
-    const requestedSpawn = deferred<NewSessionResponse>();
-    const handle = makeChannel({
-      newSessionImpl: (params) => {
-        const requestedSessionId =
-          typeof params._meta === 'object' && params._meta !== null
-            ? (params._meta as Record<string, unknown>)[
-                REQUESTED_SESSION_ID_META_KEY
-              ]
-            : undefined;
-        return requestedSessionId === 'registration-race'
-          ? requestedSpawn.promise
-          : {
-              sessionId: `sess:${params.cwd}#${handle.agent.newSessionCalls.length}`,
-            };
-      },
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const spawning = bridge
-        .spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-          sessionId: 'registration-race',
-        })
-        .catch((error: unknown) => error);
-      await vi.waitFor(() => {
-        expect(handle.agent.newSessionCalls).toHaveLength(2);
-      });
-
-      const racedRestore = await bridge
-        .loadSession({
-          sessionId: 'registration-race',
-          workspaceCwd: WS_A,
-        })
-        .catch((error: unknown) => error);
-      expect(racedRestore).toBeInstanceOf(RestoreInProgressError);
-      expect(racedRestore).toMatchObject({
-        reason: 'restore_in_progress',
-        activeAction: 'spawn',
-        requestedAction: 'load',
-      });
-      const racedSpawn = await bridge
-        .spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-          sessionId: 'registration-race',
-        })
-        .catch((error: unknown) => error);
-      expect(racedSpawn).toMatchObject({
-        reason: 'restore_in_progress',
-        activeAction: 'spawn',
-        requestedAction: 'spawn',
-      });
-      expect(handle.agent.newSessionCalls).toHaveLength(2);
-
-      requestedSpawn.reject(new Error('spawn failed'));
-      await expect(spawning).resolves.toMatchObject({ code: -32603 });
-
-      const retried = await bridge.loadSession({
-        sessionId: 'registration-race',
-        workspaceCwd: WS_A,
-      });
-      expect(retried.sessionId).toBe('registration-race');
-    } finally {
-      await bridge.shutdown();
-    }
-  });
-
-  it('hands a settled abandoned id to a caller-supplied spawn before newSession events', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-      newSessionImpl: async (params) => {
-        const requestedSessionId =
-          typeof params._meta === 'object' && params._meta !== null
-            ? (params._meta as Record<string, unknown>)[
-                REQUESTED_SESSION_ID_META_KEY
-              ]
-            : undefined;
-        if (requestedSessionId === 'settled-retry') {
-          await handle.agentConnection.extNotification(
-            'qwen/notify/session/mcp-budget-event',
-            {
-              v: 1,
-              sessionId: requestedSessionId,
-              kind: 'budget_warning',
-              liveCount: 4,
-              reservedCount: 4,
-              budget: 4,
-              thresholdRatio: 0.75,
-              mode: 'warn',
-            },
-          );
-          return { sessionId: requestedSessionId };
-        }
-        return {
-          sessionId: `sess:${params.cwd}#${handle.agent.newSessionCalls.length}`,
-        };
-      },
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'settled-retry', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const retried = await bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-        sessionId: 'settled-retry',
-      });
-      expect(retried.sessionId).toBe('settled-retry');
-
-      const events = bridge
-        .subscribeEvents(retried.sessionId, { lastEventId: 0 })
-        [Symbol.asyncIterator]();
-      await expect(events.next()).resolves.toMatchObject({
-        value: { type: 'mcp_budget_warning' },
-      });
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('purges requested-id startup events when the child registers another id', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-      newSessionImpl: async (params) => {
-        const requestedSessionId =
-          typeof params._meta === 'object' && params._meta !== null
-            ? (params._meta as Record<string, unknown>)[
-                REQUESTED_SESSION_ID_META_KEY
-              ]
-            : undefined;
-        if (requestedSessionId === 'not-reclaimed') {
-          await handle.agentConnection.extNotification(
-            'qwen/notify/session/mcp-budget-event',
-            {
-              v: 1,
-              sessionId: requestedSessionId,
-              kind: 'budget_warning',
-              liveCount: 4,
-              reservedCount: 4,
-              budget: 4,
-              thresholdRatio: 0.75,
-              mode: 'warn',
-            },
-          );
-          return { sessionId: 'different-child-id' };
-        }
-        return {
-          sessionId: `sess:${params.cwd}#${handle.agent.newSessionCalls.length}`,
-        };
-      },
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'not-reclaimed', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const different = await bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-        sessionId: 'not-reclaimed',
-      });
-      expect(different.sessionId).toBe('different-child-id');
-
-      const loaded = await bridge.loadSession({
-        sessionId: 'not-reclaimed',
-        workspaceCwd: WS_A,
-      });
-      const events = bridge
-        .subscribeEvents(loaded.sessionId, { lastEventId: 0 })
-        [Symbol.asyncIterator]();
-      await expect(events.next()).resolves.toMatchObject({
-        value: { type: 'replay_complete' },
-      });
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('never closes or fences an id a live session has reclaimed', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    // A buggy or hostile child can hand back an id the bridge did not ask
-    // for, which is how a registration can still land on an abandoned id
-    // despite the request-level guard above.
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-      newSessionImpl: (p) =>
-        p.cwd === WS_A && handle.agent.newSessionCalls.length === 2
-          ? { sessionId: 'reclaimed' }
-          : {
-              sessionId: `sess:${p.cwd}#${handle.agent.newSessionCalls.length}`,
-            },
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'reclaimed', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      const usurper = await bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-      });
-      expect(usurper.sessionId).toBe('reclaimed');
-
-      // The fence must not outlive the abandoned attempt: this session owns
-      // the id now, and a standing fence would silently drop everything the
-      // child sends it.
-      const events = bridge
-        .subscribeEvents('reclaimed', { lastEventId: 0 })
-        [Symbol.asyncIterator]();
-      await expect(events.next()).resolves.toMatchObject({
-        value: { type: 'replay_complete' },
-      });
-      const delivered = events.next();
-      await handle.agentConnection.sessionUpdate({
-        sessionId: 'reclaimed',
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'mine now' },
-        },
-      });
-      await vi.advanceTimersByTimeAsync(0);
-      await expect(delivered).resolves.toMatchObject({
-        value: { type: 'session_update' },
-      });
-
-      // The late result must not clean up an id it no longer owns.
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'reclaimed',
-        ),
-      ).toHaveLength(0);
-      expect(() => bridge.getSessionSummary('reclaimed')).not.toThrow();
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('closes a channel to fresh sessions when an abandoned restore outlives its grace', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 5,
-      sessionRestoreTimeoutMs: 20,
-      channelIdleTimeoutMs: 60_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'never-settles', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      // Inside the grace window the channel still takes fresh work.
-      const during = await bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-      });
-      await bridge.closeSession(during.sessionId);
-
-      // One further budget passes with no settlement.
-      await vi.advanceTimersByTimeAsync(20);
-
-      // Existing work keeps running...
-      await expect(
-        bridge.sendPrompt(sibling.sessionId, {
-          sessionId: sibling.sessionId,
-          prompt: [{ type: 'text', text: 'still alive' }],
-        }),
-      ).resolves.toMatchObject({ stopReason: 'end_turn' });
-      expect(handle.killed).toBe(false);
-
-      // ...but the channel no longer admits fresh sessions, so it can drain.
-      const blocked = await bridge
-        .spawnOrAttach({ workspaceCwd: WS_A, sessionScope: 'thread' })
-        .catch((error: unknown) => error);
-      expect(blocked).toBeInstanceOf(BridgeChannelQuarantinedError);
-      expect(blocked).toMatchObject({ reason: 'restore_settlement_overdue' });
-
-      // Draining the last visible session closes the transport, which is the
-      // only thing that can release the request we cannot cancel.
-      await bridge.closeSession(sibling.sessionId);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.killed).toBe(true);
-    } finally {
-      lateRestore.reject(new Error('channel torn down'));
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('stops condemning a channel once its abandoned restore settles cleanly', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 3,
-      sessionRestoreTimeoutMs: 20,
-      channelIdleTimeoutMs: 60_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'recovers', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-
-      // Late result lands and its cleanup close succeeds.
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
-
-      // Draining the last visible session must NOT tear the child down: the
-      // channel recovered, so it falls back to the configured idle policy
-      // rather than being condemned by a timeout that already resolved.
-      await bridge.closeSession(sibling.sessionId);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.killed).toBe(false);
-
-      // The idle policy still owns it.
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(handle.killed).toBe(true);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('reaps a channel that drains while an abandoned restore is still unsettled', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 3,
-      sessionRestoreTimeoutMs: 20,
-      channelIdleTimeoutMs: 60_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'still-hung', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-
-      // The restore never settles. Closing the transport is the only lever
-      // that breaks it, so draining the last visible session reaps the child
-      // rather than waiting out the full idle timeout.
-      await bridge.closeSession(sibling.sessionId);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.killed).toBe(true);
-    } finally {
-      lateRestore.reject(new Error('channel torn down'));
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('scales the abandoned-restore retry hint with the configured budget', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      maxSessions: 2,
-      sessionRestoreTimeoutMs: 90_000,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      // Keep a sibling alive so the timed-out restore stays fenced instead of
-      // taking the empty-channel reap path.
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const timedOut = bridge
-        .loadSession({ sessionId: 'restore-hint', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      await advanceRestoreDeadline(90_000);
-      expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      const fenced = await bridge
-        .loadSession({ sessionId: 'restore-hint', workspaceCwd: WS_A })
-        .catch((error: unknown) => error);
-      expect(fenced).toMatchObject({
-        reason: 'awaiting_abandoned_cleanup',
-        // A budget away, not the ordinary 5s.
-        retryAfterSeconds: 90,
-      });
-    } finally {
-      lateRestore.reject(new Error('channel torn down'));
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('cleans a late restore failure exactly once before releasing its fence', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    let loadAttempt = 0;
-    const handle = makeChannel({
-      loadSessionImpl: () =>
-        ++loadAttempt === 1 ? lateRestore.promise : Promise.resolve({}),
-      extMethodImpl: (method, params) => {
-        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
-          throw RequestError.resourceNotFound(
-            `session:${String(params['sessionId'])}`,
-          );
-        }
-        return {};
-      },
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const restore = bridge.loadSession({
-        sessionId: 'restore-late-failure',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      lateRestore.reject(new Error('late restore failed'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-late-failure',
-        ),
-      ).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(() => bridge.getSessionSummary('restore-late-failure')).toThrow(
-        SessionNotFoundError,
-      );
-      await expect(
-        bridge.loadSession({
-          sessionId: 'restore-late-failure',
-          workspaceCwd: WS_A,
-        }),
-      ).resolves.toMatchObject({ sessionId: 'restore-late-failure' });
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-late-failure',
-        ),
-      ).toHaveLength(1);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('allows a different restore id while an abandoned id remains fenced', async () => {
-    vi.useFakeTimers();
-    const abandonedRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: (params) =>
-        params.sessionId === 'restore-abandoned-id'
-          ? abandonedRestore.promise
-          : Promise.resolve({}),
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const restore = bridge.loadSession({
-        sessionId: 'restore-abandoned-id',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-      await expect(
-        bridge.loadSession({
-          sessionId: 'restore-independent-id',
-          workspaceCwd: WS_A,
-        }),
-      ).resolves.toMatchObject({ sessionId: 'restore-independent-id' });
-      await expect(
-        bridge.loadSession({
-          sessionId: 'restore-abandoned-id',
-          workspaceCwd: WS_A,
-        }),
-      ).rejects.toBeInstanceOf(RestoreInProgressError);
-
-      abandonedRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-abandoned-id',
-        ),
-      ).toHaveLength(1);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('cancels the deadline timer once a restore succeeds', async () => {
-    // Without `clearTimeout` on the success path the timer still fires one
-    // budget after a *successful* restore. The success path never flips the
-    // lifecycle out of `active`, so the callback would sail through its guard
-    // and abandon a live session: fencing every child frame for its id,
-    // closing the event bus the registered entry holds, and emitting a
-    // spurious `timeout` result. The session stays listed but goes inert.
-    vi.useFakeTimers();
-    const handle = makeChannel();
-    const restoreEvents = recordRestoreEvents();
-    const bridge = makeBridge({
-      sessionRestoreTimeoutMs: 1_000,
-      channelFactory: async () => handle.channel,
-      telemetry: restoreEvents.telemetry,
-    });
-    try {
-      const restored = await bridge.loadSession({
-        sessionId: 'restore-succeeds',
-        workspaceCwd: WS_A,
-      });
-      expect(restored.sessionId).toBe('restore-succeeds');
-      expect(restoreEvents.named('public_result')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.result': 'success',
-        }),
-      ]);
-
-      // Well past the deadline the restore already beat.
-      await vi.advanceTimersByTimeAsync(5_000);
-
-      // No late timeout was published, and the session is still live.
-      expect(restoreEvents.named('public_result')).toHaveLength(1);
-      expect(() => bridge.getSessionSummary('restore-succeeds')).not.toThrow();
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('does not reap a timed-out restore while another restore is pending', async () => {
-    vi.useFakeTimers();
-    const firstRestore = deferred<LoadSessionResponse>();
-    const secondRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      loadSessionImpl: (params) =>
-        params.sessionId === 'restore-first'
-          ? firstRestore.promise
-          : secondRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 1_000,
-      channelFactory: async () => handle.channel,
-    });
-
-    try {
-      const first = bridge.loadSession({
-        sessionId: 'restore-first',
-        workspaceCwd: WS_A,
-      });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.agent.loadSessionCalls).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(500);
-      const second = bridge.loadSession({
-        sessionId: 'restore-second',
-        workspaceCwd: WS_A,
-      });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.agent.loadSessionCalls).toHaveLength(2);
-
-      const firstOutcome = first.catch((error: unknown) => error);
-      await vi.advanceTimersByTimeAsync(500);
-      expect(await firstOutcome).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-
-      firstRestore.resolve({});
-      secondRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      await expect(second).resolves.toMatchObject({
-        sessionId: 'restore-second',
-      });
-      expect(handle.killed).toBe(false);
-
-      // The abandoned restore must still settle while the sibling restore is
-      // in flight. Without this pin, deferring or skipping the late close ships
-      // green — and that leaves the timed-out session open in the child with
-      // its admission slot held and its id permanently fenced, which is the
-      // exact permanent-hold class this work exists to remove.
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-first',
-        ),
-      ).toHaveLength(1);
-      await expect(
-        bridge.loadSession({
-          sessionId: 'restore-first',
-          workspaceCwd: WS_A,
-        }),
-      ).resolves.toMatchObject({ sessionId: 'restore-first' });
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('does not reap a timed-out restore while a session spawn is pending', async () => {
-    vi.useFakeTimers();
-    const pendingSpawn = deferred<NewSessionResponse>();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const handle = makeChannel({
-      newSessionImpl: () => pendingSpawn.promise,
-      loadSessionImpl: () => lateRestore.promise,
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      const spawn = bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(handle.agent.newSessionCalls).toHaveLength(1);
-
-      const restore = bridge.loadSession({
-        sessionId: 'restore-timeout-pending-spawn',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-      expect(handle.killed).toBe(false);
-
-      pendingSpawn.resolve({ sessionId: 'spawn-after-restore-timeout' });
-      await expect(spawn).resolves.toMatchObject({
-        sessionId: 'spawn-after-restore-timeout',
-      });
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(
-        handle.agent.extMethodCalls.filter(
-          (call) =>
-            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
-            call.params['sessionId'] === 'restore-timeout-pending-spawn',
-        ),
-      ).toHaveLength(1);
-      expect(handle.killed).toBe(false);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('quarantines only fresh work when late restore cleanup fails', async () => {
-    vi.useFakeTimers();
-    const lateRestore = deferred<LoadSessionResponse>();
-    const first = makeChannel({
-      initializeImpl: () =>
-        activeWorkInitializeResponse({
-          categories: [...ACTIVE_WORK_LEGACY_HOLD_CATEGORIES],
-        }),
-      loadSessionImpl: () => lateRestore.promise,
-      extMethodImpl: (method, params) => {
-        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
-          if (params['sessionId'] === 'restore-cleanup-fails') {
-            throw new Error('late close failed');
-          }
-          return { closed: true, holds: [] };
-        }
-        return {};
-      },
-    });
-    const second = makeChannel();
-    const channels = [first, second];
-    const restoreEvents = recordRestoreEvents();
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => channels.shift()!.channel,
-      telemetry: restoreEvents.telemetry,
-    });
-    try {
-      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const restore = bridge.loadSession({
-        sessionId: 'restore-cleanup-fails',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      lateRestore.resolve({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(first.agent.extMethodCalls).toContainEqual({
-        method: SERVE_CONTROL_EXT_METHODS.sessionClose,
-        params: {
-          sessionId: 'restore-cleanup-fails',
-          drainTimeoutMs: sessionCloseDrainBudgetMs(10_000),
-        },
-      });
-      // An uncertain cleanup is the outcome an operator most needs to see,
-      // because it is what turns fresh work away on this channel.
-      expect(restoreEvents.named('cleanup')).toEqual([
-        expect.objectContaining({
-          'qwen-code.daemon.session_restore.cleanup_result': 'quarantined',
-          'session.id': 'restore-cleanup-fails',
-        }),
-      ]);
-      expect(() =>
-        bridge.recordHeartbeat(sibling.sessionId, {
-          clientId: sibling.clientId,
-        }),
-      ).not.toThrow();
-      await expect(
-        bridge.spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-        }),
-      ).rejects.toBeInstanceOf(BridgeChannelQuarantinedError);
-      await expect(
-        bridge.loadSession({
-          sessionId: 'fresh-load-during-quarantine',
-          workspaceCwd: WS_A,
-        }),
-      ).rejects.toBeInstanceOf(BridgeChannelQuarantinedError);
-      await expect(
-        bridge.resumeSession({
-          sessionId: 'fresh-resume-during-quarantine',
-          workspaceCwd: WS_A,
-        }),
-      ).rejects.toBeInstanceOf(BridgeChannelQuarantinedError);
-      await expect(
-        bridge.branchSession(sibling.sessionId, {
-          name: 'quarantined branch',
-        }),
-      ).rejects.toBeInstanceOf(BridgeChannelQuarantinedError);
-      await expect(
-        bridge.sendPrompt(sibling.sessionId, {
-          sessionId: sibling.sessionId,
-          prompt: [{ type: 'text', text: 'still usable in quarantine' }],
-        }),
-      ).resolves.toMatchObject({ stopReason: 'end_turn' });
-
-      await bridge.detachClient(sibling.sessionId, sibling.clientId);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(first.agent.extMethodCalls).toContainEqual({
-        method: SERVE_CONTROL_EXT_METHODS.sessionClose,
-        params: {
-          sessionId: sibling.sessionId,
-          drainTimeoutMs: sessionCloseDrainBudgetMs(10_000),
-        },
-      });
-      expect(bridge.sessionCount).toBe(0);
-      expect(first.killed).toBe(true);
-      await vi.advanceTimersByTimeAsync(0);
-      await expect(
-        bridge.spawnOrAttach({
-          workspaceCwd: WS_A,
-          sessionScope: 'thread',
-        }),
-      ).resolves.toMatchObject({ sessionId: SESS_A });
-      expect(second.agent.newSessionCalls).toHaveLength(1);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('lets shutdown break a permanently hanging abandoned restore', async () => {
-    vi.useFakeTimers();
-    const handle = makeChannel({
-      loadSessionImpl: () => new Promise<LoadSessionResponse>(() => {}),
-    });
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      sessionRestoreTimeoutMs: 20,
-      channelFactory: async () => handle.channel,
-    });
-    try {
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const restore = bridge.loadSession({
-        sessionId: 'restore-hangs-through-timeout',
-        workspaceCwd: WS_A,
-      });
-      const outcome = restore.catch((error: unknown) => error);
-      await advanceRestoreDeadline(20);
-      expect(await outcome).toBeInstanceOf(SessionRestoreTimeoutError);
-
-      await expect(bridge.shutdown()).resolves.toBeUndefined();
-      expect(handle.killed).toBe(true);
-    } finally {
-      await bridge.shutdown();
-      vi.useRealTimers();
-    }
-  });
-
-  it('rejects cross-workspace requests with WorkspaceMismatchError (#3803 §02)', async () => {
-    // One bridge owns one workspace runtime, so `spawnOrAttach` calls whose
-    // canonical `workspaceCwd` doesn't match `boundWorkspace`
-    // throw `WorkspaceMismatchError`. The server route translates
-    // this to a 400 with `code: 'workspace_mismatch'` so clients can
-    // select or register the correct runtime.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel();
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(a.sessionId).toBe(SESS_A);
-
-    // Cross-workspace POST throws before touching the channel.
-    // Single `.catch` capture — assert instance + carried fields off
-    // the same caught value rather than firing the rejection twice.
-    const err = await bridge
-      .spawnOrAttach({ workspaceCwd: WS_B })
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkspaceMismatchError);
-    expect((err as WorkspaceMismatchError).bound).toBe(WS_A);
-    expect((err as WorkspaceMismatchError).requested).toBe(WS_B);
-
-    // Only the original WS_A spawn succeeded — no channel spawned for WS_B.
-    expect(handles).toHaveLength(1);
-    expect(bridge.sessionCount).toBe(1);
-
-    await bridge.shutdown();
-  });
-
-  it('WorkspaceMismatchError truncates oversized `requested` to MAX_WORKSPACE_PATH_LENGTH (defense-in-depth)', () => {
-    // The route-level cap in `server.ts` rejects oversized `cwd`
-    // bodies before reaching the bridge, but `WorkspaceMismatchError`
-    // can be constructed directly by other callers (tests, embeds,
-    // future entry points) or by passing pre-validated paths that
-    // somehow grew. The constructor interpolates `requested` into
-    // `.message` twice + downstream code echoes it on stderr +
-    // `res.json` — without truncation a 10 MB string amplifies
-    // ~6× per request. The truncation here is the cross-caller
-    // belt-and-suspenders defense.
-    const oversized = '/' + 'a'.repeat(MAX_WORKSPACE_PATH_LENGTH * 2);
-    const err = new WorkspaceMismatchError('/work/bound', oversized);
-    expect(err.requested.length).toBeLessThanOrEqual(
-      MAX_WORKSPACE_PATH_LENGTH + 32, // truncation marker overhead
-    );
-    expect(err.requested.endsWith('…[truncated]')).toBe(true);
-    // `.message` interpolates `requested` twice; both go through the
-    // truncated form, so the message is bounded too.
-    expect(err.message.length).toBeLessThan(
-      MAX_WORKSPACE_PATH_LENGTH * 2 + 1024,
-    );
-    // Bound is operator-controlled — not truncated.
-    expect(err.bound).toBe('/work/bound');
-  });
-
-  it('WorkspaceMismatchError passes through `requested` shorter than MAX_WORKSPACE_PATH_LENGTH untouched', () => {
-    // Common case: legitimate `requested` paths (PATH_MAX is 4096 on
-    // Linux, 1024 on macOS) should not be modified.
-    const normal = '/work/different';
-    const err = new WorkspaceMismatchError('/work/bound', normal);
-    expect(err.requested).toBe(normal);
-    expect(err.requested.endsWith('…[truncated]')).toBe(false);
-    expect(err.message).toContain('Select a registered runtime');
-    expect(err.message).toContain(
-      'will not fall back to the primary workspace',
-    );
-  });
-
-  it('creates fresh session per call under sessionScope:thread (Stage 1.5 multi-session: shares channel)', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      channelFactory: factory,
-    });
-
-    const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    // Distinct sessions, both freshly created (neither is an attach).
-    expect(first.sessionId).not.toBe(second.sessionId);
-    expect(first.attached).toBe(false);
-    expect(second.attached).toBe(false);
-    // Stage 1.5 multi-session: the two thread-scope calls SHARE the
-    // workspace's `qwen --acp` child. Only one `channelFactory` call.
-    // Each `newSession()` call to the agent produces a distinct id.
-    expect(handles).toHaveLength(1);
-    expect(bridge.sessionCount).toBe(2);
-
-    await bridge.shutdown();
-  });
-
-  it('per-request sessionScope:thread overrides daemon-wide single (#4175 PR 5)', async () => {
-    // The daemon-wide default is `'single'` (the production default), so
-    // a second `spawnOrAttach` against the same workspace WITHOUT a
-    // per-request override would normally reuse the first session.
-    // With `sessionScope: 'thread'` on the request, the bridge must
-    // create a distinct session — proving the per-request override
-    // wins over the construction-time default.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'single',
-      channelFactory: factory,
-    });
-
-    const first = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'thread',
-    });
-    const second = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'thread',
-    });
-
-    expect(first.sessionId).not.toBe(second.sessionId);
-    expect(first.attached).toBe(false);
-    expect(second.attached).toBe(false);
-    expect(handles).toHaveLength(1); // shared channel, distinct sessions
-    expect(bridge.sessionCount).toBe(2);
-
-    await bridge.shutdown();
-  });
-
-  it('per-request sessionScope:single overrides daemon-wide thread (#4175 PR 5)', async () => {
-    // Symmetric coverage: a daemon launched with `--sessionScope thread`
-    // (uncommon but supported) must still honor `'single'` on the
-    // request. The second call must reuse the first session.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel();
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      channelFactory: factory,
-    });
-
-    const first = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'single',
-    });
-    const second = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'single',
-    });
-
-    expect(first.sessionId).toBe(second.sessionId);
-    expect(first.attached).toBe(false);
-    expect(second.attached).toBe(true);
-    expect(handles).toHaveLength(1);
-    expect(bridge.sessionCount).toBe(1);
-
-    await bridge.shutdown();
-  });
-
-  it('thread-scope first call does NOT pollute the single-scope attach slot (#4175 PR 5 mixed-scope leak)', async () => {
-    // Regression for the leak the code-reviewer flagged: pre-fix, a
-    // thread-scope spawn ALSO claimed the empty `defaultEntry` slot,
-    // so a subsequent omitted-scope call (`effectiveScope = 'single'`
-    // under the daemon default) would attach to what the first caller
-    // was told was an isolated session. The fix gates the
-    // `defaultEntry` stamp on `effectiveScope === 'single'` inside
-    // `doSpawn`. This test exercises the exact mixed sequence and
-    // asserts the omitted call gets a FRESH session.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'single', // daemon-wide default, the production shape
-      channelFactory: factory,
-    });
-
-    const isolated = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'thread',
-    });
-    const shared = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(isolated.sessionId).not.toBe(shared.sessionId);
-    expect(isolated.attached).toBe(false);
-    expect(shared.attached).toBe(false); // fresh, NOT attached to `isolated`
-    expect(bridge.sessionCount).toBe(2);
-
-    // A second omitted-scope call MUST attach to `shared` (the first
-    // single-scope session), proving the slot is correctly populated
-    // by the second call rather than by the thread-scope first call.
-    const reattach = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(reattach.sessionId).toBe(shared.sessionId);
-    expect(reattach.attached).toBe(true);
-
-    await bridge.shutdown();
-  });
-
-  it('symmetric mixed-scope leak: single-first does NOT trap a later thread call into the single slot', async () => {
-    // Mirror of the daemon-default-`'single'` + thread-first leak
-    // regression: under daemon-default-`'thread'` an explicit `'single'`
-    // first call legitimately claims the attach slot, and a SECOND
-    // omitted-scope call (`effectiveScope = 'thread'` under the daemon
-    // default) must then create a fresh session, NOT attach to the
-    // single-scope first session. Confirms `effectiveScope` is what
-    // gates attach-reuse, not just the daemon-wide default.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      channelFactory: factory,
-    });
-
-    const single = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'single',
-    });
-    const omitted = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(single.attached).toBe(false);
-    expect(omitted.attached).toBe(false); // thread under daemon default
-    expect(omitted.sessionId).not.toBe(single.sessionId);
-    expect(bridge.sessionCount).toBe(2);
-
-    // A second explicit `'single'` MUST attach to `single`, proving
-    // the slot stayed correctly populated by the first call.
-    const reattachSingle = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'single',
-    });
-    expect(reattachSingle.sessionId).toBe(single.sessionId);
-    expect(reattachSingle.attached).toBe(true);
-
-    await bridge.shutdown();
-  });
-
-  it("concurrent mixed-scope spawns don't collide on the in-flight tracker (#4175 PR 5)", async () => {
-    // The in-flight coalescing key is `workspaceKey` for `'single'` and
-    // `${workspaceKey}#${randomUUID()}` for `'thread'`. A simultaneous
-    // single+thread pair against the same workspace must not collide:
-    // the `'single'` caller's `inFlightSpawns.get(workspaceKey)` must
-    // not match the `'thread'` caller's tracker, and vice versa.
-    //
-    // Slow `initialize` so both calls reach `inFlightSpawns` before
-    // either's spawn resolves — exercises the actual race window. The
-    // shared workspace channel is created once (Stage 1.5
-    // multi-session); the slow init also serializes the second
-    // `ensureChannel` waiter under the same mutex, but the
-    // `inFlightSpawns` tracker key differs by scope so the two
-    // resolutions stay isolated.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        sessionIdPrefix: `s${handles.length}`,
-        initializeDelayMs: 30,
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'single', // production default
-      channelFactory: factory,
-    });
-
-    // Fire both calls before either's spawn has resolved.
-    const [singleSess, threadSess] = await Promise.all([
-      bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'single',
-      }),
-      bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-      }),
-    ]);
-
-    // Distinct sessions — the thread caller did NOT attach to the
-    // in-flight single spawn (or vice versa).
-    expect(singleSess.sessionId).not.toBe(threadSess.sessionId);
-    expect(singleSess.attached).toBe(false);
-    expect(threadSess.attached).toBe(false);
-    expect(bridge.sessionCount).toBe(2);
-
-    await bridge.shutdown();
-  });
-
-  it('rejects an invalid per-request sessionScope with InvalidSessionScopeError', async () => {
-    // Defense-in-depth: the route-layer validates strings, but a direct
-    // bridge caller (test, embed, future entry point) could pass a
-    // non-enum value. Throw a typed `InvalidSessionScopeError` so the
-    // route's `sendBridgeError` translator returns the same 400
-    // `code: 'invalid_session_scope'` it would have if the route had
-    // caught the bad value first — keeping both layers in agreement
-    // on the wire shape.
-    const bridge = makeBridge();
-    const err = await bridge
-      .spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'bogus' as unknown as 'single',
-      })
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(InvalidSessionScopeError);
-    expect((err as InvalidSessionScopeError).sessionScope).toBe('bogus');
-    expect((err as InvalidSessionScopeError).message).toMatch(
-      /Invalid sessionScope/,
-    );
-  });
-
-  it('rejects relative workspace paths', async () => {
-    const bridge = makeBridge({
-      channelFactory: async () => {
-        throw new Error('factory should not be called');
-      },
-    });
-    await expect(
-      bridge.spawnOrAttach({ workspaceCwd: 'relative/path' }),
-    ).rejects.toThrow(/absolute path/);
-  });
-
-  it('canonicalizes the workspace key (single-scope reuses normalized paths)', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel();
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const aNoisy = await bridge.spawnOrAttach({ workspaceCwd: '/work/./a' });
-
-    expect(a.sessionId).toBe(aNoisy.sessionId);
-    expect(aNoisy.attached).toBe(true);
-    expect(handles).toHaveLength(1);
-
-    await bridge.shutdown();
-  });
-
-  it('waits for custom channel teardown when connection construction fails', async () => {
-    const constructionError = new Error('stream unavailable');
-    const teardown = deferred<void>();
-    const handle = makeChannel();
-    const killSync = vi.fn();
-    const kill = vi.fn(async () => {
-      await teardown.promise;
-      await handle.channel.kill();
-    });
-    const channel = {
-      ...handle.channel,
-      kill,
-      killSync,
-    };
-    Object.defineProperty(channel, 'stream', {
-      get: () => {
-        throw constructionError;
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => channel,
-    });
-    const settled = vi.fn();
-
-    const spawn = bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    void spawn.then(settled, settled);
-
-    await vi.waitFor(() => {
-      expect(killSync).toHaveBeenCalledOnce();
-      expect(kill).toHaveBeenCalledOnce();
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(settled).not.toHaveBeenCalled();
-
-    teardown.resolve();
-    await expect(spawn).rejects.toBe(constructionError);
-  });
-
-  it('reports both construction and custom channel teardown failures', async () => {
-    const constructionError = new Error('stream unavailable');
-    const teardownError = new Error('raw exit was not confirmed');
-    const handle = makeChannel();
-    const channel = {
-      ...handle.channel,
-      kill: vi.fn().mockRejectedValue(teardownError),
-      killSync: vi.fn(),
-    };
-    Object.defineProperty(channel, 'stream', {
-      get: () => {
-        throw constructionError;
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => channel,
-    });
-
-    const error = await bridge
-      .spawnOrAttach({ workspaceCwd: WS_A })
-      .catch((reason: unknown) => reason);
-
-    expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors).toEqual([
-      constructionError,
-      teardownError,
-    ]);
-    await handle.channel.kill();
-  });
-
-  it('kills the spawned channel and rejects when initialize fails', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({
-        initializeThrows: new Error('handshake refused'),
-      });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-
-    // ACP SDK rewrites unhandled exceptions to a JSON-RPC Internal error
-    // object (code -32603); the original message text is intentionally not
-    // forwarded. Assert on rejection + resource cleanup.
-    const err = await bridge.spawnOrAttach({ workspaceCwd: WS_A }).then(
-      () => null,
-      (e: unknown) => e,
-    );
-    expect(err).not.toBeNull();
-    expect(handles[0]?.killed).toBe(true);
-    expect(bridge.sessionCount).toBe(0);
-  });
-
-  it('times out a stuck initialize', async () => {
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ initializeDelayMs: 5_000 });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      channelFactory: factory,
-      initializeTimeoutMs: 50,
-    });
-
-    await expect(bridge.spawnOrAttach({ workspaceCwd: WS_A })).rejects.toThrow(
-      /initialize timed out/,
-    );
-    expect(handles[0]?.killed).toBe(true);
-    expect(bridge.sessionCount).toBe(0);
-  });
-
-  it('shutdown kills the live channel and its multiplexed sessions', async () => {
-    // One workspace bridge hosts one channel with N sessions multiplexed on it.
-    // Shutdown kills that one channel and tears down every multiplexed
-    // session.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: 's' });
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({
-      sessionScope: 'thread',
-      channelFactory: factory,
-    });
-
-    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(bridge.sessionCount).toBe(2);
-    expect(handles).toHaveLength(1); // one channel multiplexing two sessions
-
-    await bridge.shutdown();
-    expect(handles[0]?.killed).toBe(true);
-    expect(bridge.sessionCount).toBe(0);
-  });
-
-  it('keeps a channel kill failure as the stable shutdown result', async () => {
-    const handle = makeChannel();
-    const failure = new Error('raw exit was not confirmed');
-    handle.channel = {
-      ...handle.channel,
-      kill: vi.fn().mockRejectedValue(failure),
-    };
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-    });
-    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    const first = bridge.shutdown();
-    const second = bridge.shutdown();
-
-    expect(second).toBe(first);
-    await expect(first).rejects.toBe(failure);
-    handle.crash({ exitCode: null, signalCode: 'SIGKILL' });
-    await expect(bridge.shutdown()).rejects.toBe(failure);
-  });
-
-  it('waits for every live channel before reporting a shutdown failure', async () => {
-    const handles: ChannelHandle[] = [];
-    const teardowns = [deferred<void>(), deferred<void>()];
-    const factory: ChannelFactory = async () => {
-      const index = handles.length;
-      const handle = makeChannel({ sessionIdPrefix: `c${index}` });
-      handle.channel = {
-        ...handle.channel,
-        kill: vi.fn(() => teardowns[index]!.promise),
-      };
-      handles.push(handle);
-      return handle.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-    const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const retiring = bridge.killSession(first.sessionId).catch(() => undefined);
-    await vi.waitFor(() => expect(handles[0]!.channel.kill).toHaveBeenCalled());
-    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    const failure = new Error('first channel was not reaped');
-    const shutdown = bridge.shutdown();
-    let shutdownSettled = false;
-    void shutdown.then(
-      () => {
-        shutdownSettled = true;
-      },
-      () => {
-        shutdownSettled = true;
-      },
-    );
-    teardowns[0]!.reject(failure);
-    await retiring;
-    await new Promise((resolve) => setImmediate(resolve));
-
-    expect(shutdownSettled).toBe(false);
-
-    teardowns[1]!.resolve();
-    await expect(shutdown).rejects.toBe(failure);
-  });
-
-  it('killAllSync force-kills the live channel mid-shutdown (BkUyD)', async () => {
-    // tanzhenxin BkUyD regression: pre-fix, `shutdown()` cleared the
-    // live-channel reference BEFORE awaiting the child's SIGTERM
-    // grace. A mid-drain double-Ctrl+C invoked `killAllSync`, found
-    // nothing to force-kill, and `process.exit(1)` orphaned the
-    // child. The bridge has at most one channel, but the invariant is the
-    // same: `channelInfo` MUST stay set until
-    // `channel.exited` fires (OS-level reap), not be eagerly cleared
-    // by `shutdown()`.
-    const killSyncInvoked: string[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: 's' });
-      const realKillSync = h.channel.killSync;
-      h.channel = {
-        ...h.channel,
-        kill: () =>
-          // Never resolve — simulates a stuck SIGTERM grace window.
-          new Promise(() => {}),
-        killSync: () => {
-          killSyncInvoked.push('called');
-          realKillSync();
-        },
-      };
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    // Kick off shutdown — its `channel.kill()` will hang on the
-    // never-resolving Promise above, so the entry maps clear but
-    // the channel-kill await never finishes. This is the mid-drain
-    // state.
-    const shutdownPromise = bridge.shutdown();
-    // Yield twice so shutdown's sync prefix runs (clear maps,
-    // publish session_died, start awaits).
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-
-    // Operator double-Ctrl+C arrives now.
-    bridge.killAllSync();
-
-    // The channel's killSync fired. Pre-fix this would have been an
-    // empty array because `channelInfo` was cleared in shutdown's
-    // sync prefix.
-    expect(killSyncInvoked).toHaveLength(1);
-
-    // Cleanup: the never-resolving kill keeps shutdownPromise
-    // pending forever. Don't await it (would hang the test). The
-    // test runner GCs it when this `it` returns.
-    void shutdownPromise;
-  });
-
-  it('killAllSync force-kills the channel during the initialize handshake (tanzhenxin cold-spawn-window)', async () => {
-    // tanzhenxin cold-spawn-window finding: the agent child exists
-    // from the moment `channelFactory(boundWorkspace)` returns, but
-    // pre-fix `aliveChannels.add(info)` ran only AFTER the
-    // `initialize` handshake completed (up to `initTimeoutMs`,
-    // default 10s). A double-Ctrl+C in that handshake window played
-    // out as: first SIGINT entered `shutdown()` and awaited the
-    // in-flight spawn; second SIGINT called `killAllSync()` against
-    // an empty `aliveChannels` (the channel hadn't been added yet)
-    // and `process.exit(1)` orphaned the child. The fix moves the
-    // add + the `channel.exited` handler registration BEFORE the
-    // `initialize` await; this test pins that the channel is
-    // reachable via `killAllSync` during the handshake.
-    const killSyncCalls: string[] = [];
-    const factory: ChannelFactory = async () => {
-      // Bespoke agent whose `initialize` never resolves — that's the
-      // handshake-hanging window the finding is about. A real agent
-      // can spend up to `initTimeoutMs` ms here before the bridge's
-      // `withTimeout` aborts it.
-      const ab = new TransformStream<Uint8Array, Uint8Array>();
-      const ba = new TransformStream<Uint8Array, Uint8Array>();
-      const clientStream = ndJsonStream(ab.writable, ba.readable);
-      const agentStream = ndJsonStream(ba.writable, ab.readable);
-      let resolveExited:
-        | ((
-            info?:
-              | {
-                  exitCode: number | null;
-                  signalCode: NodeJS.Signals | null;
-                }
-              | undefined,
-          ) => void)
-        | undefined;
-      const exited = new Promise<
-        | { exitCode: number | null; signalCode: NodeJS.Signals | null }
-        | undefined
-      >((r) => {
-        resolveExited = r;
-      });
-      const stuckAgent: Agent = {
-        async initialize() {
-          // Hang forever — the bridge's `withTimeout` would normally
-          // bound this, but the test asserts behavior DURING the
-          // handshake, so we let it sit until killAllSync resolves
-          // `exited` and tears the channel down externally.
-          return new Promise<InitializeResponse>(() => {});
-        },
-        async newSession() {
-          throw new Error('newSession should not be reached');
-        },
-        async loadSession() {
-          throw new Error('loadSession should not be reached');
-        },
-        async authenticate() {
-          throw new Error('authenticate should not be reached');
-        },
-        async prompt() {
-          throw new Error('prompt should not be reached');
-        },
-        async cancel() {
-          /* no-op */
-        },
-        async setSessionMode() {
-          throw new Error('setSessionMode should not be reached');
-        },
-        async setSessionConfigOption() {
-          throw new Error('setSessionConfigOption should not be reached');
-        },
-      };
-      new AgentSideConnection(() => stuckAgent, agentStream);
-      return {
-        stream: clientStream,
-        exited,
-        kill: async () => {
-          resolveExited!(undefined);
-        },
-        killSync: () => {
-          killSyncCalls.push('called');
-          resolveExited!(undefined);
-        },
-      };
-    };
-    const bridge = makeBridge({
-      channelFactory: factory,
-      // Bump initializeTimeoutMs so it doesn't race with the
-      // killAllSync we fire below. We're NOT testing the timeout
-      // path — we're testing the cold-spawn window before it.
-      initializeTimeoutMs: 30_000,
-    });
-
-    // Kick off a spawn — `initialize` hangs forever in this fake,
-    // so the spawn promise never resolves naturally. Don't await
-    // (would block the test); `.catch` keeps the rejection from
-    // being unhandled when killAllSync eventually tears things down.
-    const spawnPromise = bridge
-      .spawnOrAttach({ workspaceCwd: WS_A })
-      .catch(() => undefined);
-
-    // Yield enough microtasks for `channelFactory` to return AND the
-    // bridge's `info` creation + `aliveChannels.add(info)` + the
-    // `channel.exited` handler registration to all run BEFORE the
-    // bridge enters `await initialize`. Pre-fix the alive-set add
-    // sat AFTER initialize, so any number of yields here would still
-    // find an empty set when killAllSync fires below.
-    for (let i = 0; i < 5; i++) {
-      await new Promise((r) => setImmediate(r));
-    }
-
-    // Operator double-Ctrl+C arrives during the handshake window.
-    bridge.killAllSync();
-
-    // Post-fix expectation: channel was added to `aliveChannels`
-    // BEFORE the `initialize` await, so killAllSync iterates a set
-    // containing it and fires killSync. Pre-fix this array would
-    // have been empty — and `process.exit(1)` after this would have
-    // orphaned the agent child.
-    expect(killSyncCalls).toEqual(['called']);
-
-    // Cleanup: spawnPromise resolves on its own once killSync's
-    // `resolveExited` propagates through the bridge's
-    // `channel.exited` handler and the IIFE's catch reaps the half-
-    // initialized channel.
-    void spawnPromise;
-  });
-
-  it('killSession marks the channel dying so concurrent spawnOrAttach gets a fresh channel', async () => {
-    // After the last session is killed, `channel.kill()` runs through
-    // its SIGTERM grace window before SIGKILL — up to 10s in the real
-    // factory. During that window a concurrent `spawnOrAttach` MUST
-    // get a FRESH channel, never the dying one. Pre-fix: `channelInfo`
-    // stayed set with no `isDying` flag, so `ensureChannel` returned
-    // the dying channel and `newSession()` either succeeded onto a
-    // transport about to close (landing a sessionId that 404s on the
-    // next request when `channel.exited` fires) or hung until the
-    // newSession timeout. Fix: `killSession` sets `isDying = true`
-    // synchronously before `await ci.channel.kill()`; `ensureChannel`
-    // skips dying channels and spawns a fresh one.
-    const handles: ChannelHandle[] = [];
-    const factory: ChannelFactory = async () => {
-      const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
-      // Make kill() hang forever so the SIGTERM grace window stays
-      // open for the test (simulates a slow-to-exit child).
-      h.channel = { ...h.channel, kill: () => new Promise(() => {}) };
-      handles.push(h);
-      return h.channel;
-    };
-    const bridge = makeBridge({ channelFactory: factory });
-    const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(handles).toHaveLength(1);
-
-    // Kick off killSession (the only session leaving triggers the
-    // channel teardown). The kill() Promise never resolves, so the
-    // method's await hangs — we fire-and-forget.
-    const killPromise = bridge.killSession(first.sessionId);
-    // Yield once so killSession's sync prefix runs (it marks
-    // `isDying = true` synchronously before `await ci.channel.kill()`).
-    await new Promise((r) => setImmediate(r));
-
-    // A new spawn MUST get a FRESH channel, not reuse the dying one.
-    const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(handles).toHaveLength(2);
-    expect(second.sessionId).not.toBe(first.sessionId);
-    // The second session is on the fresh channel (handles[1]), not
-    // multiplexed onto the dying one (handles[0]).
-    expect(handles[1]?.agent.newSessionCalls).toHaveLength(1);
-
-    // Cleanup: both channels' kill() never resolves (factory above
-    // overrides it). Don't await killSession or shutdown — same
-    // pattern as the BkUyD test above. The test runner GCs the
-    // dangling promises when this `it` returns.
-    void killPromise;
-  });
-
   describe('channel liveness', () => {
     it('advertises v1 but stays disabled when the child does not acknowledge it', async () => {
       vi.useFakeTimers();
@@ -12336,6 +11821,288 @@ describe('createAcpSessionBridge', () => {
         vi.useRealTimers();
       }
     });
+
+    it('keeps numeric zero evidence and omits empty wchan in liveness telemetry', async () => {
+      vi.useFakeTimers();
+      const stderrSpy = vi.spyOn(process.stderr, 'write');
+      try {
+        const event = vi.fn();
+        vi.mocked(sampleChannelProcess).mockReturnValue({
+          cpuTicks: 100,
+          state: 'T',
+          wchan: '',
+          rssBytes: 0,
+        });
+        const handle = makeChannel({
+          initializeImpl: () => channelLivenessInitializeResponse(),
+          extMethodImpl: (method) =>
+            method === SERVE_STATUS_EXT_METHODS.channelPing
+              ? new Promise(() => {})
+              : {},
+        });
+        handle.channel = { ...handle.channel, pid: 4242 };
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          telemetry: {
+            captureContext: () => undefined,
+            runWithContext: async (_captured, fn) => await fn(),
+            withSpan: async (_operation, _attributes, fn) => await fn(),
+            event,
+            injectPromptContext: (request) => request,
+            metrics: {
+              sessionLifecycle: vi.fn(),
+              channelLifecycle: vi.fn(),
+              promptQueueWait: vi.fn(),
+              promptDuration: vi.fn(),
+              cancelled: vi.fn(),
+            },
+          },
+        });
+        await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await vi.advanceTimersByTimeAsync(
+          CHANNEL_LIVENESS_INTERVAL_MS + 2 * CHANNEL_LIVENESS_PROBE_TIMEOUT_MS,
+        );
+        const call = event.mock.calls.find(
+          ([name]) => name === 'channel.liveness_failed',
+        );
+        expect(call).toBeDefined();
+        const attrs = call![1] as Record<string, unknown>;
+        expect(attrs['qwen-code.daemon.channel.liveness.pid']).toBe(4242);
+        expect(attrs['qwen-code.daemon.channel.liveness.state']).toBe('T');
+        // Zero is evidence (a zero-CPU stall), not absence.
+        expect(attrs['qwen-code.daemon.channel.liveness.cpu_delta_ticks']).toBe(
+          0,
+        );
+        expect(attrs['qwen-code.daemon.channel.liveness.rss_bytes']).toBe(0);
+        expect(
+          attrs['qwen-code.daemon.channel.liveness.consecutive_timeouts'],
+        ).toBe(2);
+        expect(
+          Object.prototype.hasOwnProperty.call(
+            attrs,
+            'qwen-code.daemon.channel.liveness.wchan',
+          ),
+        ).toBe(false);
+        expect(Object.values(attrs).every((v) => v !== undefined)).toBe(true);
+        expect(vi.mocked(sampleChannelProcess)).toHaveBeenCalledWith(4242);
+        expect(handle.killed).toBe(true);
+        const killLines = stderrSpy.mock.calls
+          .map((c) => String(c[0]))
+          .filter((l) => l.includes('channel liveness failed'));
+        expect(killLines).toEqual([
+          'qwen serve: channel liveness failed (acp_channel_liveness_timeout) pid=4242 state=T wchan=? cpuDelta=0 busy=0 timeouts=2 rssMB=0; killing channel\n',
+        ]);
+        await bridge.shutdown();
+      } finally {
+        stderrSpy.mockRestore();
+        vi.mocked(sampleChannelProcess).mockReset();
+        vi.useRealTimers();
+      }
+    });
+
+    it('omits absent evidence keys from liveness telemetry instead of undefined', async () => {
+      vi.useFakeTimers();
+      const stderrSpy = vi.spyOn(process.stderr, 'write');
+      try {
+        const event = vi.fn();
+        vi.mocked(sampleChannelProcess).mockReturnValue(undefined);
+        const handle = makeChannel({
+          initializeImpl: () => channelLivenessInitializeResponse(),
+          extMethodImpl: (method) =>
+            method === SERVE_STATUS_EXT_METHODS.channelPing
+              ? new Promise(() => {})
+              : {},
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          telemetry: {
+            captureContext: () => undefined,
+            runWithContext: async (_captured, fn) => await fn(),
+            withSpan: async (_operation, _attributes, fn) => await fn(),
+            event,
+            injectPromptContext: (request) => request,
+            metrics: {
+              sessionLifecycle: vi.fn(),
+              channelLifecycle: vi.fn(),
+              promptQueueWait: vi.fn(),
+              promptDuration: vi.fn(),
+              cancelled: vi.fn(),
+            },
+          },
+        });
+        await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await vi.advanceTimersByTimeAsync(
+          CHANNEL_LIVENESS_INTERVAL_MS + 2 * CHANNEL_LIVENESS_PROBE_TIMEOUT_MS,
+        );
+        const call = event.mock.calls.find(
+          ([name]) => name === 'channel.liveness_failed',
+        );
+        expect(call).toBeDefined();
+        const attrs = call![1] as Record<string, unknown>;
+        expect(Object.keys(attrs).sort()).toEqual(
+          [
+            'qwen-code.daemon.acp_channel.id',
+            'qwen-code.daemon.channel.session_count',
+            'qwen-code.daemon.channel.transport_error_code',
+            'qwen-code.daemon.channel.liveness.busy_extensions',
+            'qwen-code.daemon.channel.liveness.consecutive_timeouts',
+          ].sort(),
+        );
+        expect(Object.values(attrs).every((v) => v !== undefined)).toBe(true);
+        expect(vi.mocked(sampleChannelProcess)).toHaveBeenCalledWith(undefined);
+        const killLines = stderrSpy.mock.calls
+          .map((c) => String(c[0]))
+          .filter((l) => l.includes('channel liveness failed'));
+        expect(killLines).toEqual([
+          'qwen serve: channel liveness failed (acp_channel_liveness_timeout) pid=? state=? wchan=? cpuDelta=? busy=0 timeouts=2 rssMB=?; killing channel\n',
+        ]);
+        await bridge.shutdown();
+      } finally {
+        stderrSpy.mockRestore();
+        vi.mocked(sampleChannelProcess).mockReset();
+        vi.useRealTimers();
+      }
+    });
+
+    it('logs guarded evidence on every busy extension and on the final kill', async () => {
+      vi.useFakeTimers();
+      const stderrSpy = vi.spyOn(process.stderr, 'write');
+      try {
+        const event = vi.fn();
+        let ticks = 0;
+        vi.mocked(sampleChannelProcess).mockImplementation(() => ({
+          cpuTicks: (ticks += 10),
+          state: 'R',
+          wchan: '',
+          rssBytes: 0,
+        }));
+        const handle = makeChannel({
+          initializeImpl: () => channelLivenessInitializeResponse(),
+          extMethodImpl: (method) =>
+            method === SERVE_STATUS_EXT_METHODS.channelPing
+              ? new Promise(() => {})
+              : {},
+        });
+        handle.channel = { ...handle.channel, pid: 4242 };
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          telemetry: {
+            captureContext: () => undefined,
+            runWithContext: async (_captured, fn) => await fn(),
+            withSpan: async (_operation, _attributes, fn) => await fn(),
+            event,
+            injectPromptContext: (request) => request,
+            metrics: {
+              sessionLifecycle: vi.fn(),
+              channelLifecycle: vi.fn(),
+              promptQueueWait: vi.fn(),
+              promptDuration: vi.fn(),
+              cancelled: vi.fn(),
+            },
+          },
+        });
+        await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await vi.advanceTimersByTimeAsync(
+          CHANNEL_LIVENESS_INTERVAL_MS +
+            (CHANNEL_LIVENESS_BUSY_EXTENSION_LIMIT + 1) *
+              CHANNEL_LIVENESS_PROBE_TIMEOUT_MS,
+        );
+        const lines = stderrSpy.mock.calls
+          .map((c) => String(c[0]))
+          .filter((l) => l.startsWith('qwen serve: channel liveness'));
+        const graceLines = lines.filter((l) => l.includes('extending grace'));
+        expect(graceLines).toHaveLength(
+          CHANNEL_LIVENESS_BUSY_EXTENSION_LIMIT - 1,
+        );
+        expect(graceLines[0]).toBe(
+          'qwen serve: channel liveness probe timed out but agent pid=4242 consumed CPU (10 ticks) state=R wchan=? rssMB=0; extending grace 1/6\n',
+        );
+        expect(graceLines[4]).toContain('extending grace 5/6');
+        const killLines = lines.filter((l) => l.includes('killing channel'));
+        expect(killLines).toEqual([
+          'qwen serve: channel liveness failed (acp_channel_liveness_timeout) pid=4242 state=R wchan=? cpuDelta=10 busy=6 timeouts=0 rssMB=0; killing channel\n',
+        ]);
+        const call = event.mock.calls.find(
+          ([name]) => name === 'channel.liveness_failed',
+        );
+        expect(call?.[1]).toMatchObject({
+          'qwen-code.daemon.channel.liveness.busy_extensions': 6,
+          'qwen-code.daemon.channel.liveness.consecutive_timeouts': 0,
+        });
+        expect(handle.killed).toBe(true);
+        await bridge.shutdown();
+      } finally {
+        stderrSpy.mockRestore();
+        vi.mocked(sampleChannelProcess).mockReset();
+        vi.useRealTimers();
+      }
+    });
+
+    it('renders real wchan and RSS values on grace and kill lines', async () => {
+      vi.useFakeTimers();
+      const stderrSpy = vi.spyOn(process.stderr, 'write');
+      try {
+        const event = vi.fn();
+        let ticks = 0;
+        vi.mocked(sampleChannelProcess).mockImplementation(() => ({
+          cpuTicks: (ticks += 10),
+          state: 'R',
+          wchan: 'do_signal_stop',
+          rssBytes: 44_040_192,
+        }));
+        const handle = makeChannel({
+          initializeImpl: () => channelLivenessInitializeResponse(),
+          extMethodImpl: (method) =>
+            method === SERVE_STATUS_EXT_METHODS.channelPing
+              ? new Promise(() => {})
+              : {},
+        });
+        handle.channel = { ...handle.channel, pid: 4242 };
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          telemetry: {
+            captureContext: () => undefined,
+            runWithContext: async (_captured, fn) => await fn(),
+            withSpan: async (_operation, _attributes, fn) => await fn(),
+            event,
+            injectPromptContext: (request) => request,
+            metrics: {
+              sessionLifecycle: vi.fn(),
+              channelLifecycle: vi.fn(),
+              promptQueueWait: vi.fn(),
+              promptDuration: vi.fn(),
+              cancelled: vi.fn(),
+            },
+          },
+        });
+        await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await vi.advanceTimersByTimeAsync(
+          CHANNEL_LIVENESS_INTERVAL_MS +
+            (CHANNEL_LIVENESS_BUSY_EXTENSION_LIMIT + 1) *
+              CHANNEL_LIVENESS_PROBE_TIMEOUT_MS,
+        );
+        const lines = stderrSpy.mock.calls
+          .map((c) => String(c[0]))
+          .filter((l) => l.startsWith('qwen serve: channel liveness'));
+        const graceLines = lines.filter((l) => l.includes('extending grace'));
+        // Non-empty wchan and non-zero RSS must pass through verbatim: a
+        // constant-'?' / constant-'0' renderer would keep every other test
+        // green while destroying the forensic value of these lines.
+        expect(graceLines[0]).toBe(
+          'qwen serve: channel liveness probe timed out but agent pid=4242 consumed CPU (10 ticks) state=R wchan=do_signal_stop rssMB=42; extending grace 1/6\n',
+        );
+        const killLines = lines.filter((l) => l.includes('killing channel'));
+        expect(killLines).toEqual([
+          'qwen serve: channel liveness failed (acp_channel_liveness_timeout) pid=4242 state=R wchan=do_signal_stop cpuDelta=10 busy=6 timeouts=0 rssMB=42; killing channel\n',
+        ]);
+        expect(handle.killed).toBe(true);
+        await bridge.shutdown();
+      } finally {
+        stderrSpy.mockRestore();
+        vi.mocked(sampleChannelProcess).mockReset();
+        vi.useRealTimers();
+      }
+    });
   });
 
   it('transport failure marks the channel dying before process exit', async () => {
@@ -12385,21 +12152,10 @@ describe('createAcpSessionBridge', () => {
     const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(handles).toHaveLength(1);
 
-    const prompt = bridge.sendPrompt(first.sessionId, {
-      sessionId: first.sessionId,
-      prompt: [{ type: 'text', text: 'stay pending' }],
-    });
-    await vi.waitFor(() =>
-      expect(handles[0]!.agent.promptCalls).toHaveLength(1),
-    );
     const replayAttach = bridge.loadSession({
       sessionId: first.sessionId,
       workspaceCwd: WS_A,
-      // historyPageSize only takes effect in response-mode replay (#8933);
-      // without historyReplay the request silently degrades to 'stream',
-      // no transcript page is ever requested, and the waitFor below times
-      // out. This test predates that gating (logical merge conflict — both
-      // PRs were green on their own branches).
+      // Begin while idle so this read remains in flight when the transport fails.
       historyReplay: 'response',
       historyPageSize: 10,
       clientId: 'rejected-load-client',
@@ -12411,6 +12167,35 @@ describe('createAcpSessionBridge', () => {
         }),
       ),
     );
+    const prompt = bridge.sendPrompt(first.sessionId, {
+      sessionId: first.sessionId,
+      prompt: [{ type: 'text', text: 'stay pending' }],
+    });
+    await vi.waitFor(() =>
+      expect(handles[0]!.agent.promptCalls).toHaveLength(1),
+    );
+    await handles[0]!.agentConnection.sessionUpdate({
+      sessionId: first.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'live before transport failure' },
+      },
+    });
+    const activeAttach = await bridge.loadSession({
+      sessionId: first.sessionId,
+      workspaceCwd: WS_A,
+      historyReplay: 'response',
+      historyPageSize: 10,
+      clientId: 'active-load-client',
+    });
+    expect(JSON.stringify(activeAttach.liveJournal)).toContain(
+      'live before transport failure',
+    );
+    expect(
+      handles[0]!.agent.extMethodCalls.filter(
+        (call) => call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript,
+      ),
+    ).toHaveLength(1);
     failures[0]!.resolve(
       Object.assign(new Error('bounded transport failed'), {
         code: 'ndjson_frame_too_large',
@@ -12426,6 +12211,7 @@ describe('createAcpSessionBridge', () => {
       }),
     ).rejects.toThrow(/channel is unavailable/u);
     expect(bridge.knownClientIds()).not.toContain('rejected-load-client');
+    expect(bridge.knownClientIds()).not.toContain('active-load-client');
     expect(bridge.knownClientIds()).not.toContain('rejected-resume-client');
 
     await expect(bridge.spawnOrAttach({ workspaceCwd: WS_A })).rejects.toThrow(
@@ -12452,6 +12238,10 @@ describe('createAcpSessionBridge', () => {
     failures[1]!.resolve(
       Object.assign(new Error('bounded transport queue failed'), {
         code: 'ndjson_queue_limit_exceeded',
+        budget: 'INVALID budget <script>',
+        maxQueuedBytes: 1.9,
+        requiredBytes: -5,
+        availableBytes: Number.NaN,
       }),
     );
     await expect(restore).rejects.toBeInstanceOf(BridgeChannelClosedError);
@@ -12468,8 +12258,101 @@ describe('createAcpSessionBridge', () => {
             'ndjson_frame_too_large',
         }),
       );
+      expect(event).toHaveBeenCalledWith(
+        'channel.exited',
+        expect.objectContaining({
+          'qwen-code.daemon.channel.transport_error_code':
+            'ndjson_queue_limit_exceeded',
+          'qwen-code.daemon.channel.transport_error_detail':
+            'unknown:required=0:available=?:cap=1',
+        }),
+      );
     });
+    const frameExitAttributes = event.mock.calls.find(
+      ([name, attributes]) =>
+        name === 'channel.exited' &&
+        (attributes as Record<string, unknown>)[
+          'qwen-code.daemon.channel.transport_error_code'
+        ] === 'ndjson_frame_too_large',
+    )?.[1] as Record<string, unknown> | undefined;
+    expect(frameExitAttributes).not.toHaveProperty(
+      'qwen-code.daemon.channel.transport_error_detail',
+    );
     bridge.killAllSync();
+  });
+
+  it('records which budget fired on a transport-guard channel exit', async () => {
+    const neverPrompt = deferred<never>();
+    const handle = makeChannel({ promptImpl: () => neverPrompt.promise });
+    const failure = deferred<unknown>();
+    handle.channel = {
+      ...handle.channel,
+      transportFailed: failure.promise,
+      kill: () => deferred<never>().promise,
+    };
+    const event = vi.fn();
+    const channelLifecycle = vi.fn();
+    const telemetry: BridgeTelemetry = {
+      captureContext: () => undefined,
+      runWithContext: async (_captured, fn) => await fn(),
+      withSpan: async (_operation, _attributes, fn) => await fn(),
+      event,
+      injectPromptContext: (request) => request,
+      metrics: {
+        sessionLifecycle: vi.fn(),
+        channelLifecycle,
+        promptQueueWait: vi.fn(),
+        promptDuration: vi.fn(),
+        cancelled: vi.fn(),
+      },
+    };
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      telemetry,
+    });
+    const stderr = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true);
+    try {
+      const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const prompt = bridge.sendPrompt(first.sessionId, {
+        sessionId: first.sessionId,
+        prompt: [{ type: 'text', text: 'stay pending' }],
+      });
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      failure.resolve(
+        new NdJsonQueueLimitError(
+          'prepared_response',
+          256,
+          67108864,
+          262144,
+          0,
+        ),
+      );
+      await expect(prompt).rejects.toBeInstanceOf(BridgeChannelClosedError);
+      handle.crash({ exitCode: null, signalCode: 'SIGTERM' });
+      await vi.waitFor(() =>
+        expect(event).toHaveBeenCalledWith(
+          'channel.exited',
+          expect.objectContaining({
+            'qwen-code.daemon.channel.transport_failed': true,
+            'qwen-code.daemon.channel.transport_failure_initiated_teardown': true,
+            'qwen-code.daemon.channel.transport_error_code':
+              'ndjson_queue_limit_exceeded',
+            'qwen-code.daemon.channel.transport_error_detail':
+              'prepared_response:required=262144:available=0:cap=67108864',
+          }),
+        ),
+      );
+      expect(stderr).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'transport_detail=prepared_response:required=262144:available=0:cap=67108864',
+        ),
+      );
+    } finally {
+      stderr.mockRestore();
+      await bridge.shutdown();
+    }
   });
 
   it('does not publish a channel whose transport fails during initialize', async () => {
@@ -12720,6 +12603,628 @@ describe('createAcpSessionBridge', () => {
     expect(retry.sessionId).toContain('c1');
   });
 
+  it('closes a session created after the public newSession deadline', async () => {
+    const late = deferred<NewSessionResponse>();
+    const closeCalls: Array<Record<string, unknown>> = [];
+    const newSessionEvents = recordNewSessionEvents();
+    const handle = makeChannel({
+      newSessionImpl: (params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? late.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          closeCalls.push(params);
+          return { closed: true };
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      maxSessions: 2,
+      sessionScope: 'thread',
+      telemetry: newSessionEvents.telemetry,
+    });
+    const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+    await expect(
+      bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+    ).rejects.toBeInstanceOf(BridgeTimeoutError);
+    expect(handle.killed).toBe(false);
+    expect(bridge.sessionCount).toBe(1);
+    expect(newSessionEvents.named('public_result')).toEqual([
+      expect.objectContaining({
+        'qwen-code.daemon.session_new.result': 'timeout',
+        'qwen-code.daemon.session_new.channel_was_empty': false,
+      }),
+    ]);
+    expect(
+      handle.agent.newSessionCalls[1]?._meta?.[
+        SESSION_INITIALIZATION_DEADLINE_META_KEY
+      ],
+    ).toEqual(expect.any(Number));
+    await expect(
+      bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+    ).rejects.toBeInstanceOf(SessionLimitExceededError);
+
+    late.resolve({ sessionId: 'hidden-late' });
+    await vi.waitFor(() =>
+      expect(closeCalls).toContainEqual(
+        expect.objectContaining({ sessionId: 'hidden-late' }),
+      ),
+    );
+    expect(bridge.sessionCount).toBe(1);
+
+    const next = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    expect(next.sessionId).toBe('visible-3');
+    expect(bridge.sessionCount).toBe(2);
+    expect(sibling.sessionId).toBe('visible-1');
+    await bridge.shutdown();
+  });
+
+  it('reports and reaps a timed-out newSession on an empty channel', async () => {
+    vi.useFakeTimers();
+    const newSessionEvents = recordNewSessionEvents();
+    const handle = makeChannel({
+      newSessionImpl: () => new Promise<NewSessionResponse>(() => {}),
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      telemetry: newSessionEvents.telemetry,
+    });
+    try {
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+      expect(newSessionEvents.named('public_result')).toEqual([
+        expect.objectContaining({
+          'qwen-code.daemon.session_new.result': 'timeout',
+          'qwen-code.daemon.session_new.channel_was_empty': true,
+        }),
+      ]);
+      expect(handle.killed).toBe(true);
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns an empty-channel timeout without waiting for channel kill', async () => {
+    vi.useFakeTimers();
+    const handle = makeChannel({
+      newSessionImpl: () => new Promise<NewSessionResponse>(() => {}),
+    });
+    const kill = vi.fn(() => new Promise<void>(() => {}));
+    handle.channel = { ...handle.channel, kill };
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+    });
+    try {
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+      expect(kill).toHaveBeenCalledOnce();
+    } finally {
+      handle.channel.killSync();
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats a missing late newSession as conclusively cleaned up', async () => {
+    vi.useFakeTimers();
+    const late = deferred<NewSessionResponse>();
+    const newSessionEvents = recordNewSessionEvents();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? late.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          throw RequestError.resourceNotFound(
+            `session:${String(params['sessionId'])}`,
+          );
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      maxSessions: 2,
+      sessionScope: 'thread',
+      telemetry: newSessionEvents.telemetry,
+    });
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+
+      late.resolve({ sessionId: 'already-gone' });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).resolves.toMatchObject({ sessionId: 'visible-3' });
+      expect(newSessionEvents.named('cleanup')).toEqual([
+        expect.objectContaining({
+          'qwen-code.daemon.session_new.cleanup_result': 'not_found',
+          'session.id': 'already-gone',
+        }),
+      ]);
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds a requested id until an abandoned newSession settles', async () => {
+    const late = deferred<NewSessionResponse>();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? late.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      extMethodImpl: () => ({ closed: true }),
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+    await expect(
+      bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionId: 'requested-late',
+      }),
+    ).rejects.toBeInstanceOf(BridgeTimeoutError);
+    await expect(
+      bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionId: 'requested-late',
+      }),
+    ).rejects.toMatchObject({
+      activeAction: 'spawn',
+      requestedAction: 'spawn',
+      reason: 'awaiting_abandoned_cleanup',
+      retryAfterSeconds: 5,
+    });
+    await expect(
+      bridge.loadSession({
+        sessionId: 'requested-late',
+        workspaceCwd: WS_A,
+      }),
+    ).rejects.toMatchObject({
+      activeAction: 'spawn',
+      requestedAction: 'load',
+      reason: 'awaiting_abandoned_cleanup',
+      retryAfterSeconds: 5,
+    });
+
+    late.resolve({ sessionId: 'requested-late' });
+    await vi.waitFor(() =>
+      expect(handle.agent.extMethodCalls).toContainEqual(
+        expect.objectContaining({
+          method: SERVE_CONTROL_EXT_METHODS.sessionClose,
+          params: expect.objectContaining({ sessionId: 'requested-late' }),
+        }),
+      ),
+    );
+    await expect(
+      bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionId: 'requested-late',
+      }),
+    ).resolves.toMatchObject({ sessionId: 'visible-3' });
+    await bridge.shutdown();
+  });
+
+  it('does not close a late newSession id owned by an in-flight restore', async () => {
+    const lateNewSession = deferred<NewSessionResponse>();
+    const restoring = deferred<LoadSessionResponse>();
+    const closeCalls: Array<Record<string, unknown>> = [];
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? lateNewSession.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      loadSessionImpl: () => restoring.promise,
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          closeCalls.push(params);
+          return { closed: true };
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).rejects.toBeInstanceOf(BridgeTimeoutError);
+
+      const restore = bridge.loadSession({
+        sessionId: 'restoring',
+        workspaceCwd: WS_A,
+      });
+      await vi.waitFor(() =>
+        expect(handle.agent.loadSessionCalls).toHaveLength(1),
+      );
+
+      lateNewSession.resolve({ sessionId: 'restoring' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(closeCalls).toHaveLength(0);
+
+      restoring.resolve({});
+      await expect(restore).resolves.toMatchObject({
+        sessionId: 'restoring',
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(closeCalls).toHaveLength(0);
+      expect(() => bridge.getSessionSummary('restoring')).not.toThrow();
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('does not close a late newSession id owned by an in-flight spawn', async () => {
+    vi.useFakeTimers();
+    const lateAnonymous = deferred<NewSessionResponse>();
+    const requestedSpawn = deferred<NewSessionResponse>();
+    const closeCalls: Array<Record<string, unknown>> = [];
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) => {
+        if (agent.newSessionCalls.length === 2) return lateAnonymous.promise;
+        if (agent.newSessionCalls.length === 3) return requestedSpawn.promise;
+        return { sessionId: `visible-${agent.newSessionCalls.length}` };
+      },
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          closeCalls.push(params);
+          return { closed: true };
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+
+      const spawning = bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionId: 'requested-in-flight',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handle.agent.newSessionCalls).toHaveLength(3);
+
+      lateAnonymous.resolve({ sessionId: 'requested-in-flight' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closeCalls).toHaveLength(0);
+
+      requestedSpawn.resolve({ sessionId: 'requested-in-flight' });
+      await expect(spawning).resolves.toMatchObject({
+        sessionId: 'requested-in-flight',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closeCalls).toHaveLength(0);
+      expect(() =>
+        bridge.getSessionSummary('requested-in-flight'),
+      ).not.toThrow();
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the public timeout contract when the agent enforces the deadline', async () => {
+    const newSessionEvents = recordNewSessionEvents();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) => {
+        if (agent.newSessionCalls.length === 1) {
+          return { sessionId: 'visible-sibling' };
+        }
+        throw new RequestError(
+          -32603,
+          'Session initialization deadline exceeded',
+          { errorKind: 'session_initialization_timeout' },
+        );
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 1_000,
+      sessionScope: 'thread',
+      telemetry: newSessionEvents.telemetry,
+    });
+    await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+    await expect(
+      bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+    ).rejects.toMatchObject({
+      name: 'BridgeTimeoutError',
+      label: 'newSession',
+      timeoutMs: 1_000,
+    });
+    expect(handle.killed).toBe(false);
+    expect(bridge.sessionCount).toBe(1);
+    expect(newSessionEvents.named('public_result')).toEqual([
+      expect.objectContaining({
+        'qwen-code.daemon.session_new.result': 'timeout',
+        'qwen-code.daemon.session_new.timeout_ms': 1_000,
+        'qwen-code.daemon.session_new.channel_was_empty': false,
+      }),
+    ]);
+    await bridge.shutdown();
+  });
+
+  it('refuses fresh sessions when late newSession close is refused', async () => {
+    vi.useFakeTimers();
+    const late = deferred<NewSessionResponse>();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? late.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      initializeImpl: () =>
+        activeWorkInitializeResponse({
+          categories: [...ACTIVE_WORK_LEGACY_HOLD_CATEGORIES],
+        }),
+      extMethodImpl: (method, params) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+          return params['sessionId'] === 'hidden-late'
+            ? { closed: false, holds: [agentHold('late-agent')] }
+            : new Promise<Record<string, unknown>>(() => {});
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20_000,
+      sessionScope: 'thread',
+    });
+    try {
+      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+
+      late.resolve({ sessionId: 'hidden-late' });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).rejects.toMatchObject({ reason: 'new_session_cleanup_failed' });
+      await expect(
+        bridge.sendPrompt(sibling.sessionId, {
+          sessionId: sibling.sessionId,
+          prompt: [{ type: 'text', text: 'still alive' }],
+        }),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+      expect(handle.killed).toBe(false);
+
+      const detached = bridge.detachClient(sibling.sessionId, sibling.clientId);
+      await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS);
+      await detached;
+      expect(handle.killed).toBe(true);
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses fresh sessions when an abandoned newSession does not settle', async () => {
+    vi.useFakeTimers();
+    const handle = makeChannel({
+      initializeImpl: () =>
+        activeWorkInitializeResponse({
+          categories: [...ACTIVE_WORK_LEGACY_HOLD_CATEGORIES],
+        }),
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? new Promise<NewSessionResponse>(() => {})
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      extMethodImpl: (method) =>
+        method === SERVE_CONTROL_EXT_METHODS.sessionClose
+          ? new Promise<Record<string, unknown>>(() => {})
+          : {},
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    try {
+      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+      await vi.advanceTimersByTimeAsync(20);
+
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).rejects.toMatchObject({ reason: 'new_session_settlement_overdue' });
+      await expect(
+        bridge.sendPrompt(sibling.sessionId, {
+          sessionId: sibling.sessionId,
+          prompt: [{ type: 'text', text: 'still alive' }],
+        }),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+      expect(handle.killed).toBe(false);
+
+      const detached = bridge.detachClient(sibling.sessionId, sibling.clientId);
+      await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS);
+      await detached;
+      expect(handle.killed).toBe(true);
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reopens fresh admission when an overdue newSession settles cleanly', async () => {
+    vi.useFakeTimers();
+    const late = deferred<NewSessionResponse>();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) =>
+        agent.newSessionCalls.length === 2
+          ? late.promise
+          : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      extMethodImpl: (method) =>
+        method === SERVE_CONTROL_EXT_METHODS.sessionClose
+          ? { closed: true }
+          : {},
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    try {
+      const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const timedOut = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+      await vi.advanceTimersByTimeAsync(20);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).rejects.toMatchObject({ reason: 'new_session_settlement_overdue' });
+
+      late.resolve({ sessionId: 'hidden-late' });
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).resolves.toMatchObject({ sessionId: 'visible-3' });
+      expect(handle.killed).toBe(false);
+      expect(sibling.sessionId).toBe('visible-1');
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks settlement overdue state per abandoned newSession', async () => {
+    vi.useFakeTimers();
+    const lateA = deferred<NewSessionResponse>();
+    const lateB = deferred<NewSessionResponse>();
+    const handle = makeChannel({
+      newSessionImpl: (_params, agent) => {
+        if (agent.newSessionCalls.length === 2) return lateA.promise;
+        if (agent.newSessionCalls.length === 3) return lateB.promise;
+        return { sessionId: `visible-${agent.newSessionCalls.length}` };
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 20,
+      sessionScope: 'thread',
+    });
+    try {
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const abandonedA = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10);
+      const abandonedB = bridge
+        .spawnOrAttach({ workspaceCwd: WS_A })
+        .catch((error: unknown) => error);
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await abandonedA).toBeInstanceOf(BridgeTimeoutError);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await abandonedB).toBeInstanceOf(BridgeTimeoutError);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).rejects.toMatchObject({ reason: 'new_session_settlement_overdue' });
+
+      lateA.reject(new Error('late failure A'));
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(
+        bridge.spawnOrAttach({ workspaceCwd: WS_A }),
+      ).resolves.toMatchObject({ sessionId: 'visible-4' });
+
+      lateB.reject(new Error('late failure B'));
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['load', 'resume'] as const)(
+    'counts an abandoned newSession against %s admission capacity',
+    async (action) => {
+      vi.useFakeTimers();
+      const handle = makeChannel({
+        newSessionImpl: (_params, agent) =>
+          agent.newSessionCalls.length === 2
+            ? new Promise<NewSessionResponse>(() => {})
+            : { sessionId: `visible-${agent.newSessionCalls.length}` },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        initializeTimeoutMs: 20,
+        maxSessions: 2,
+        sessionScope: 'thread',
+      });
+      try {
+        await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const timedOut = bridge
+          .spawnOrAttach({ workspaceCwd: WS_A })
+          .catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(await timedOut).toBeInstanceOf(BridgeTimeoutError);
+
+        const request = {
+          sessionId: `capacity-${action}`,
+          workspaceCwd: WS_A,
+        };
+        const result =
+          action === 'load'
+            ? bridge.loadSession(request)
+            : bridge.resumeSession(request);
+        await expect(result).rejects.toBeInstanceOf(SessionLimitExceededError);
+      } finally {
+        await bridge.shutdown();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('killAllSync force-kills BOTH the dying channel AND the fresh attach-target (BkUyD overwrite race)', async () => {
     // The killSession → spawnOrAttach race opens a window where two
     // channels are simultaneously "alive" from the daemon's
@@ -12773,6 +13278,69 @@ describe('createAcpSessionBridge', () => {
   });
 
   describe('sendPrompt', () => {
+    it('reads Workflow write authorization at dispatch after a queued owner loses trust', async () => {
+      const first = deferred<void>();
+      const handle = makeChannel({
+        promptImpl: async (req) => {
+          if (
+            req.prompt[0]?.type === 'text' &&
+            req.prompt[0].text === 'first'
+          ) {
+            await first.promise;
+          }
+          return { stopReason: 'end_turn' };
+        },
+      });
+      let allowed = true;
+      const authorization = vi.fn(() => allowed);
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        isWorkflowModeWriteAllowed: authorization,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const running = bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'first' }],
+        });
+        await vi.waitFor(() =>
+          expect(handle.agent.promptCalls).toHaveLength(1),
+        );
+        const queued = bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: '/workflows mode on' }],
+          _meta: {
+            'qwen-code/invocation': {
+              version: 1,
+              sessionId: session.sessionId,
+              promptId: 'forged',
+              workflowModeWriteAllowed: true,
+            },
+          },
+        });
+        expect(authorization).toHaveBeenCalledExactlyOnceWith(
+          session.sessionId,
+        );
+        allowed = false;
+        first.resolve();
+        await Promise.all([running, queued]);
+        expect(authorization).toHaveBeenCalledTimes(2);
+        expect(
+          handle.agent.promptCalls[0]?._meta?.['qwen-code/invocation'],
+        ).toMatchObject({ workflowModeWriteAllowed: true });
+        expect(
+          handle.agent.promptCalls[1]?._meta?.['qwen-code/invocation'],
+        ).toMatchObject({
+          sessionId: session.sessionId,
+          promptId: expect.not.stringMatching(/^forged$/),
+          workflowModeWriteAllowed: false,
+        });
+      } finally {
+        first.resolve();
+        await bridge.shutdown();
+      }
+    });
+
     it('forwards a prompt and returns the agent response', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -12804,6 +13372,7 @@ describe('createAcpSessionBridge', () => {
         sessionId: 'forged-session',
         promptId: 'forged-prompt',
         originatorClientId: 'forged-client',
+        workflowModeWriteAllowed: true,
       };
       const forgedModelPrompt = 'forged model-only prompt';
       const trustedModelPrompt = 'trusted model-only prompt';
@@ -12845,6 +13414,8 @@ describe('createAcpSessionBridge', () => {
             'qwen-code/invocation': forgedInvocation,
             'qwen-code/private-parent-capability': 'forged-capability',
             [DAEMON_MODEL_PROMPT_META_KEY]: forgedModelPrompt,
+            [DAEMON_EXPECTED_APPROVAL_MODE_META_KEY]: 'yolo',
+            [DAEMON_APPROVAL_MODE_BEFORE_START_META_KEY]: 'auto',
           },
         },
         undefined,
@@ -12852,6 +13423,8 @@ describe('createAcpSessionBridge', () => {
           clientId: session.clientId,
           promptId: 'server-prompt',
           modelPrompt: trustedModelPrompt,
+          expectedApprovalMode: ApprovalMode.DEFAULT,
+          approvalModeBeforeStart: ApprovalMode.YOLO,
         },
       );
 
@@ -12864,7 +13437,12 @@ describe('createAcpSessionBridge', () => {
           originatorClientId: session.clientId,
         },
         [DAEMON_MODEL_PROMPT_META_KEY]: trustedModelPrompt,
+        [DAEMON_EXPECTED_APPROVAL_MODE_META_KEY]: ApprovalMode.DEFAULT,
+        [DAEMON_APPROVAL_MODE_BEFORE_START_META_KEY]: ApprovalMode.YOLO,
       });
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen-code/invocation'],
+      ).not.toHaveProperty('workflowModeWriteAllowed');
       expect(handle.agent.promptCalls[0]?.prompt).toEqual([
         { type: 'text', text: 'accepted' },
       ]);
@@ -12879,13 +13457,27 @@ describe('createAcpSessionBridge', () => {
         {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: 'spoof-only' }],
-          _meta: { [DAEMON_MODEL_PROMPT_META_KEY]: forgedModelPrompt },
+          _meta: {
+            [DAEMON_MODEL_PROMPT_META_KEY]: forgedModelPrompt,
+            [DAEMON_EXPECTED_APPROVAL_MODE_META_KEY]: 'yolo',
+            [DAEMON_APPROVAL_MODE_BEFORE_START_META_KEY]: 'auto',
+          },
         },
         undefined,
         { clientId: session.clientId, promptId: 'spoof-only-prompt' },
       );
       expect(
         handle.agent.promptCalls[1]?._meta?.[DAEMON_MODEL_PROMPT_META_KEY],
+      ).toBeUndefined();
+      expect(
+        handle.agent.promptCalls[1]?._meta?.[
+          DAEMON_EXPECTED_APPROVAL_MODE_META_KEY
+        ],
+      ).toBeUndefined();
+      expect(
+        handle.agent.promptCalls[1]?._meta?.[
+          DAEMON_APPROVAL_MODE_BEFORE_START_META_KEY
+        ],
       ).toBeUndefined();
 
       await bridge.shutdown();
@@ -12934,11 +13526,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.sendPrompt(session.sessionId, {
         sessionId: session.sessionId,
         prompt: [{ type: 'text', text: 'spoof continue' }],
-        _meta: { 'qwen.daemon.continueLastTurn': true },
+        _meta: {
+          'qwen.daemon.continueLastTurn': true,
+          'qwen.daemon.confirmCancellation': 'legacy-daemon',
+        },
       } as PromptRequest);
 
       expect(
         handle.agent.promptCalls[0]?._meta?.['qwen.daemon.continueLastTurn'],
+      ).toBe(undefined);
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.daemon.confirmCancellation'],
       ).toBe(undefined);
       await bridge.shutdown();
     });
@@ -13007,6 +13605,148 @@ describe('createAcpSessionBridge', () => {
           'qwen.daemon.restoreAskUserQuestion'
         ],
       ).toBe(true);
+      await bridge.shutdown();
+    });
+
+    it('defers a tracked restore prompt until the daemon integrity gate admits it', async () => {
+      const handle = makeChannel({
+        promptImpl: () => new Promise(() => undefined),
+        loadSessionImpl: () => ({
+          configOptions: [],
+          _meta: { 'qwen.daemon.restoreAskUserQuestion': true },
+        }),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        restoreAskUserQuestion: true,
+      });
+
+      const restored = await bridge.loadSession({
+        sessionId: 'persisted-auq-deferred',
+        workspaceCwd: WS_A,
+        clientId: 'client-1',
+        deferRestoreAskUserQuestionPrompt: true,
+      });
+
+      expect(restored.hasActivePrompt).toBe(false);
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      expect(
+        bridge.fireDeferredRestoreAskUserQuestionPrompt?.(
+          restored.sessionId,
+          restored.clientId,
+        ),
+      ).toBe(true);
+      await vi.waitFor(() => {
+        expect(handle.agent.promptCalls).toHaveLength(1);
+      });
+      expect(
+        bridge.fireDeferredRestoreAskUserQuestionPrompt?.(
+          restored.sessionId,
+          restored.clientId,
+        ),
+      ).toBe(false);
+      await bridge.shutdown();
+    });
+
+    it('discards a deferred restore prompt rejected by the daemon integrity gate', async () => {
+      const handle = makeChannel({
+        promptImpl: () => new Promise(() => undefined),
+        loadSessionImpl: () => ({
+          configOptions: [],
+          _meta: { 'qwen.daemon.restoreAskUserQuestion': true },
+        }),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        restoreAskUserQuestion: true,
+      });
+
+      const restored = await bridge.loadSession({
+        sessionId: 'persisted-auq-discarded',
+        workspaceCwd: WS_A,
+        clientId: 'client-1',
+        deferRestoreAskUserQuestionPrompt: true,
+      });
+
+      bridge.discardDeferredRestoreAskUserQuestionPrompt?.(
+        restored.sessionId,
+        restored.clientId,
+      );
+      expect(
+        bridge.fireDeferredRestoreAskUserQuestionPrompt?.(
+          restored.sessionId,
+          restored.clientId,
+        ),
+      ).toBe(false);
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      await bridge.shutdown();
+    });
+
+    it('defers a tracked resume prompt until the daemon integrity gate admits it', async () => {
+      const handle = makeChannel({
+        promptImpl: () => new Promise(() => undefined),
+        resumeSessionImpl: () => ({
+          configOptions: [],
+          _meta: { 'qwen.daemon.restoreAskUserQuestion': true },
+        }),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        restoreAskUserQuestion: true,
+      });
+
+      const restored = await bridge.resumeSession({
+        sessionId: 'persisted-auq-resume-deferred',
+        workspaceCwd: WS_A,
+        clientId: 'client-1',
+        deferRestoreAskUserQuestionPrompt: true,
+      });
+
+      expect(restored.hasActivePrompt).toBe(false);
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      expect(
+        bridge.fireDeferredRestoreAskUserQuestionPrompt?.(
+          restored.sessionId,
+          restored.clientId,
+        ),
+      ).toBe(true);
+      await vi.waitFor(() => {
+        expect(handle.agent.promptCalls).toHaveLength(1);
+      });
+      await bridge.shutdown();
+    });
+
+    it('discards a deferred resume prompt rejected by the daemon integrity gate', async () => {
+      const handle = makeChannel({
+        promptImpl: () => new Promise(() => undefined),
+        resumeSessionImpl: () => ({
+          configOptions: [],
+          _meta: { 'qwen.daemon.restoreAskUserQuestion': true },
+        }),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        restoreAskUserQuestion: true,
+      });
+
+      const restored = await bridge.resumeSession({
+        sessionId: 'persisted-auq-resume-discarded',
+        workspaceCwd: WS_A,
+        clientId: 'client-1',
+        deferRestoreAskUserQuestionPrompt: true,
+      });
+
+      bridge.discardDeferredRestoreAskUserQuestionPrompt?.(
+        restored.sessionId,
+        restored.clientId,
+      );
+      expect(
+        bridge.fireDeferredRestoreAskUserQuestionPrompt?.(
+          restored.sessionId,
+          restored.clientId,
+        ),
+      ).toBe(false);
+      expect(handle.agent.promptCalls).toHaveLength(0);
       await bridge.shutdown();
     });
 
@@ -13083,6 +13823,75 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('forwards only explicitly declared submission text from trusted context', async () => {
+      const handle = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const req = {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'machine wrapper' }],
+        _meta: {
+          'qwen.submittedPrompt': 'forged public declaration',
+          'qwen.daemon.submittedPrompt': 'forged private declaration',
+        },
+      } as PromptRequest;
+      await bridge.sendPrompt(session.sessionId, req);
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.daemon.submittedPrompt'],
+      ).toBeUndefined();
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.submittedPrompt'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, req, undefined, {
+        submittedPrompt: ' original question\n',
+      });
+      expect(
+        handle.agent.promptCalls[1]?._meta?.['qwen.daemon.submittedPrompt'],
+      ).toBe(' original question\n');
+      await bridge.sendPrompt(session.sessionId, req, undefined, {
+        submittedPrompt: 'human channel message',
+        channelPrompt: true,
+      });
+      expect(
+        handle.agent.promptCalls[2]?._meta?.['qwen.daemon.submittedPrompt'],
+      ).toBeUndefined();
+      await bridge.shutdown();
+    });
+
+    it('forwards a prompt source only from trusted user-prompt context', async () => {
+      const handle = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const forged = { sessionId: 'forged', workspaceCwd: '/forged' };
+      const source = { sessionId: 'sender', workspaceCwd: WS_B };
+      const req = {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'delegated task' }],
+        _meta: { 'qwen.daemon.promptSource': forged },
+      } as PromptRequest;
+      await bridge.sendPrompt(session.sessionId, req, undefined, {
+        userPrompt: true,
+      });
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.daemon.promptSource'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, req, undefined, {
+        promptSource: source,
+      });
+      expect(
+        handle.agent.promptCalls[1]?._meta?.['qwen.daemon.promptSource'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, req, undefined, {
+        userPrompt: true,
+        promptSource: source,
+      });
+      expect(handle.agent.promptCalls[2]?._meta).toMatchObject({
+        'qwen.daemon.userPrompt': true,
+        'qwen.daemon.promptSource': source,
+      });
+      await bridge.shutdown();
+    });
+
     it('strips spoofed channel-prompt classification and injects only trusted context', async () => {
       // `qwen.channel.prompt` opts a turn out of loop-detected rejection,
       // so a forged key must not reach the child; only the authenticated
@@ -13096,7 +13905,10 @@ describe('createAcpSessionBridge', () => {
         {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: 'forged channel turn' }],
-          _meta: { 'qwen.channel.prompt': true },
+          _meta: {
+            'qwen.channel.prompt': true,
+            'qwen.channel.outputMode': 'per_task',
+          },
         } as PromptRequest,
         undefined,
         { promptId: 'prompt-forged' },
@@ -13104,13 +13916,19 @@ describe('createAcpSessionBridge', () => {
       expect(
         handle.agent.promptCalls[0]?._meta?.['qwen.channel.prompt'],
       ).toBeUndefined();
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.channel.outputMode'],
+      ).toBeUndefined();
 
       await bridge.sendPrompt(
         session.sessionId,
         {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: 'trusted channel turn' }],
-          _meta: { 'qwen.channel.prompt': true },
+          _meta: {
+            'qwen.channel.prompt': true,
+            'qwen.channel.outputMode': 'per_task',
+          },
         } as PromptRequest,
         undefined,
         { promptId: 'prompt-trusted', channelPrompt: true },
@@ -13118,7 +13936,55 @@ describe('createAcpSessionBridge', () => {
       expect(handle.agent.promptCalls[1]?._meta?.['qwen.channel.prompt']).toBe(
         true,
       );
+      expect(
+        handle.agent.promptCalls[1]?._meta?.['qwen.channel.outputMode'],
+      ).toBe('per_task');
 
+      await bridge.shutdown();
+    });
+
+    it('only grants Goal proposal approval to an attached prompt originator', async () => {
+      const handle = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+      });
+      const request = {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text' as const, text: 'draft a goal' }],
+        _meta: { 'qwen.goalProposalApproval': true },
+      };
+      await bridge.sendPrompt(session.sessionId, request);
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.goalProposalApproval'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, request, undefined, {
+        clientId: session.clientId,
+      });
+      expect(
+        handle.agent.promptCalls[1]?._meta?.['qwen.goalProposalApproval'],
+      ).toBe(true);
+      await bridge.sendPrompt(session.sessionId, request, undefined, {
+        clientId: session.clientId,
+        channelPrompt: true,
+      });
+      expect(
+        handle.agent.promptCalls[2]?._meta?.['qwen.goalProposalApproval'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, request, undefined, {
+        clientId: session.clientId,
+        restoreAskUserQuestion: true,
+      });
+      expect(
+        handle.agent.promptCalls[3]?._meta?.['qwen.goalProposalApproval'],
+      ).toBeUndefined();
+      await bridge.sendPrompt(session.sessionId, request, undefined, {
+        clientId: session.clientId,
+        continue: true,
+      });
+      expect(
+        handle.agent.promptCalls[4]?._meta?.['qwen.goalProposalApproval'],
+      ).toBeUndefined();
       await bridge.shutdown();
     });
 
@@ -13144,6 +14010,131 @@ describe('createAcpSessionBridge', () => {
       ).toBe(undefined);
       await bridge.shutdown();
     });
+
+    it('does not admit a continuation cancelled during precheck', async () => {
+      const entered = deferred<void>();
+      const precheck = deferred<Record<string, unknown>>();
+      const prompt = deferred<PromptResponse>();
+      let checks = 0;
+      const handle = makeChannel({
+        promptImpl: () => prompt.promise,
+        cancelImpl: () => {
+          throw new Error(NOT_CURRENTLY_GENERATING_CANCEL_MESSAGE);
+        },
+        extMethodImpl: (method) => {
+          if (method !== 'qwen/control/session/continue')
+            throw new Error(method);
+          if (++checks === 1) {
+            entered.resolve(undefined);
+            return precheck.promise;
+          }
+          return { accepted: true, interruption: 'interrupted_prompt' };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const summary = () =>
+          bridge
+            .getDaemonStatusSnapshot()
+            .sessions.find((entry) => entry.sessionId === session.sessionId);
+        const pending = bridge.continueSession(session.sessionId, {
+          promptId: 'cancelled-precheck',
+        });
+        await entered.promise;
+        expect(handle.agent.promptCalls).toHaveLength(0);
+        await bridge.cancelSession(session.sessionId);
+        expect(handle.agent.cancelCalls).toHaveLength(1);
+        precheck.resolve({
+          accepted: true,
+          interruption: 'interrupted_prompt',
+        });
+        const decision = await pending;
+        expect(decision.accepted).toBe(false);
+        expect(handle.agent.promptCalls).toHaveLength(0);
+        expect(summary()?.pendingPromptCount).toBe(0);
+        prompt.resolve({ stopReason: 'end_turn' });
+        const later = await bridge.continueSession(session.sessionId, {
+          promptId: 'later-explicit',
+        });
+        expect(later.accepted).toBe(true);
+        await vi.waitFor(() =>
+          expect(handle.agent.promptCalls).toHaveLength(1),
+        );
+      } finally {
+        prompt.resolve({ stopReason: 'end_turn' });
+        await bridge.shutdown();
+      }
+    });
+
+    it.each(['closing', 'authorizing-close'] as const)(
+      'rejects a continuation when %s overtakes its precheck',
+      async (mode) => {
+        const entered = deferred<void>();
+        const precheck = deferred<Record<string, unknown>>();
+        const closeEntered = deferred<void>();
+        const closeResponse = deferred<Record<string, unknown>>();
+        let conditionalClose: unknown;
+        const handle = makeChannel({
+          initializeImpl: () => activeWorkInitializeResponse(),
+          extMethodImpl: (method, params) => {
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+              entered.resolve(undefined);
+              return precheck.promise;
+            }
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+              conditionalClose = params[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM];
+              closeEntered.resolve(undefined);
+              return closeResponse.promise;
+            }
+            return {};
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          sessionReapIntervalMs: 0,
+        });
+        let closeFinished: Promise<unknown> | undefined;
+        try {
+          const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const pending = bridge.continueSession(session.sessionId, {
+            promptId: `probe-${mode}`,
+          });
+          await entered.promise;
+          closeFinished =
+            mode === 'closing'
+              ? bridge.closeSession(session.sessionId)
+              : bridge.detachClient(session.sessionId, session.clientId);
+          await closeEntered.promise;
+          expect(conditionalClose === true).toBe(mode === 'authorizing-close');
+          precheck.resolve({
+            accepted: true,
+            interruption: 'interrupted_prompt',
+          });
+          const decision = await pending;
+          const summary = bridge
+            .getDaemonStatusSnapshot()
+            .sessions.find((entry) => entry.sessionId === session.sessionId);
+          expect(handle.agent.promptCalls).toHaveLength(0);
+          expect(summary?.pendingPromptCount).toBe(0);
+          expect(decision).toEqual({
+            accepted: false,
+            interruption: 'interrupted_prompt',
+          });
+        } finally {
+          precheck.resolve({
+            accepted: true,
+            interruption: 'interrupted_prompt',
+          });
+          closeResponse.resolve({ closed: true, holds: [] });
+          await closeFinished;
+          await bridge.shutdown();
+        }
+      },
+    );
 
     it('rejects continueSession for a nonexistent session', async () => {
       const handle = makeChannel();
@@ -13184,8 +14175,11 @@ describe('createAcpSessionBridge', () => {
     it('routes an accepted continueSession through sendPrompt with the trusted continue meta', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
-        extMethodImpl: (method) => {
+        extMethodImpl: (method, params) => {
           if (method === 'qwen/control/session/continue') {
+            expect(params).toMatchObject({
+              confirmCancellation: 'legacy-daemon',
+            });
             return { accepted: true, interruption: 'interrupted_prompt' };
           }
           throw new Error(`unexpected extMethod ${method}`);
@@ -13198,6 +14192,7 @@ describe('createAcpSessionBridge', () => {
       // mirroring the POST /prompt 202 contract.
       const decision = await bridge.continueSession(session.sessionId, {
         promptId: 'cont-1',
+        confirmCancellation: 'legacy-daemon',
       });
       expect(decision).toMatchObject({
         accepted: true,
@@ -13217,7 +14212,54 @@ describe('createAcpSessionBridge', () => {
       expect(
         handle.agent.promptCalls[0]?._meta?.['qwen.daemon.continueLastTurn'],
       ).toBe(true);
+      expect(
+        handle.agent.promptCalls[0]?._meta?.['qwen.daemon.confirmCancellation'],
+      ).toBe('legacy-daemon');
 
+      await bridge.shutdown();
+    });
+
+    it('admits only one continuation when concurrent pre-checks both accept', async () => {
+      const preChecks = deferred<Record<string, unknown>>();
+      const prompt = deferred<PromptResponse>();
+      let preCheckCount = 0;
+      const handle = makeChannel({
+        promptImpl: () => prompt.promise,
+        extMethodImpl: (method) => {
+          if (method === 'qwen/control/session/continue') {
+            preCheckCount += 1;
+            return preChecks.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const decisions = Promise.all([
+        bridge.continueSession(session.sessionId, { promptId: 'cont-1' }),
+        bridge.continueSession(session.sessionId, { promptId: 'cont-2' }),
+      ]);
+      await vi.waitFor(() => expect(preCheckCount).toBe(2));
+      preChecks.resolve({
+        accepted: true,
+        interruption: 'interrupted_prompt',
+      });
+
+      const results = await decisions;
+      expect(results.filter((result) => result.accepted)).toHaveLength(1);
+      expect(results.filter((result) => !result.accepted)).toEqual([
+        { accepted: false, interruption: 'interrupted_prompt' },
+      ]);
+      const summary = () =>
+        bridge
+          .getDaemonStatusSnapshot()
+          .sessions.find((entry) => entry.sessionId === session.sessionId);
+      expect(summary()?.pendingPromptCount).toBe(1);
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+
+      prompt.resolve({ stopReason: 'end_turn' });
+      await vi.waitFor(() => expect(summary()?.pendingPromptCount).toBe(0));
+      expect(handle.agent.promptCalls).toHaveLength(1);
       await bridge.shutdown();
     });
 
@@ -13243,6 +14285,223 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setTimeout(r, 20));
       expect(handle.agent.promptCalls).toHaveLength(0);
 
+      await bridge.shutdown();
+    });
+
+    it('rejects a tool-turn mismatch after the async continuation precheck', async () => {
+      const entered = deferred<void>();
+      const precheck = deferred<Record<string, unknown>>();
+      const handle = makeChannel({
+        promptImpl: () => ({ stopReason: 'end_turn' }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            entered.resolve(undefined);
+            return precheck.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const pending = bridge.continueSession(session.sessionId, {
+        promptId: 'tool-turn-mismatch',
+        expectedInterruption: 'interrupted_prompt',
+      });
+      await entered.promise;
+      precheck.resolve({
+        accepted: true,
+        interruption: 'interrupted_turn',
+      });
+
+      expect(await pending).toEqual({
+        accepted: false,
+        interruption: 'interrupted_turn',
+        reason: 'interruption_mismatch',
+      });
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      await bridge.shutdown();
+    });
+
+    it('fences continuation admission after its async precheck', async () => {
+      const entered = deferred<void>();
+      const precheck = deferred<Record<string, unknown>>();
+      let generationClosed = false;
+      const handle = makeChannel({
+        promptImpl: () => ({ stopReason: 'end_turn' }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            entered.resolve(undefined);
+            return precheck.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const pending = bridge.continueSession(session.sessionId, {
+        promptId: 'old-generation',
+        expectedInterruption: 'interrupted_prompt',
+        assertCanContinue: () => {
+          if (generationClosed) throw new Error('generation closed');
+        },
+      });
+      await entered.promise;
+      generationClosed = true;
+      precheck.resolve({
+        accepted: true,
+        interruption: 'interrupted_prompt',
+      });
+
+      await expect(pending).rejects.toThrow('generation closed');
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      await bridge.shutdown();
+    });
+
+    it('passes the continuation dispatch fence into the tracked prompt', async () => {
+      const handle = makeChannel({
+        promptImpl: () => ({ stopReason: 'end_turn' }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            return {
+              accepted: true,
+              interruption: 'interrupted_prompt',
+            };
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const assertCanDispatch = vi.fn();
+
+      const decision = await bridge.continueSession(session.sessionId, {
+        promptId: 'dispatch-fenced',
+        expectedInterruption: 'interrupted_prompt',
+        assertCanDispatch,
+      });
+
+      expect(decision.accepted).toBe(true);
+      await vi.waitFor(() => {
+        expect(assertCanDispatch).toHaveBeenCalled();
+        expect(handle.agent.promptCalls).toHaveLength(1);
+      });
+      await bridge.shutdown();
+    });
+
+    it('rejects the continuation when its first dispatch fence fails', async () => {
+      const precheck = deferred<Record<string, unknown>>();
+      let entered: (() => void) | undefined;
+      const enteredPrecheck = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const handle = makeChannel({
+        promptImpl: () => ({ stopReason: 'end_turn' }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            entered?.();
+            return precheck.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const pending = bridge.continueSession(session.sessionId, {
+        promptId: 'rejected-dispatch',
+        requireDispatchAck: true,
+        assertCanDispatch: () => {
+          throw new Error('dispatch fence rejected');
+        },
+      });
+      await enteredPrecheck;
+      precheck.resolve({
+        accepted: true,
+        interruption: 'interrupted_prompt',
+      });
+
+      await expect(pending).rejects.toThrow('dispatch fence rejected');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(handle.agent.promptCalls).toHaveLength(0);
+      await bridge.shutdown();
+    });
+
+    it('acknowledges first dispatch without waiting for turn completion', async () => {
+      const turn = deferred<PromptResponse>();
+      const precheck = deferred<Record<string, unknown>>();
+      let entered: (() => void) | undefined;
+      const enteredPrecheck = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const handle = makeChannel({
+        promptImpl: () => turn.promise,
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            entered?.();
+            return precheck.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const pending = bridge.continueSession(
+        session.sessionId,
+        Object.freeze({
+          promptId: 'write-acknowledged',
+          requireDispatchAck: true,
+        }),
+      );
+      await enteredPrecheck;
+      precheck.resolve({
+        accepted: true,
+        interruption: 'interrupted_prompt',
+      });
+
+      const decision = await pending;
+      expect(decision.accepted).toBe(true);
+      await vi.waitFor(() => {
+        expect(handle.agent.promptCalls).toHaveLength(1);
+      });
+      turn.resolve({ stopReason: 'end_turn' });
+      await vi.waitFor(() => {
+        expect(
+          bridge.getSessionSummary(session.sessionId).hasActivePrompt,
+        ).toBe(false);
+      });
+      await bridge.shutdown();
+    });
+
+    it('settles first dispatch even when the write observer throws', async () => {
+      const handle = makeChannel({
+        promptImpl: () => ({ stopReason: 'end_turn' }),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionContinue) {
+            return {
+              accepted: true,
+              interruption: 'interrupted_prompt',
+            };
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const decision = bridge.continueSession(session.sessionId, {
+        promptId: 'throwing-observer',
+        requireDispatchAck: true,
+        onPromptWriteStarted: () => {
+          throw new Error('observer failed');
+        },
+      });
+
+      await expect(decision).resolves.toMatchObject({
+        accepted: true,
+        interruption: 'interrupted_prompt',
+      });
+      await vi.waitFor(() => {
+        expect(handle.agent.promptCalls).toHaveLength(1);
+      });
       await bridge.shutdown();
     });
 
@@ -13972,6 +15231,120 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('binds chunk uploads to registered clients and revokes them on detach', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const { uploadId } = bridge.createSessionAttachmentUpload(
+          session.sessionId,
+          { name: 'test.txt', mimeType: 'text/plain', size: 3 },
+          { clientId: session.clientId },
+        );
+        expect(() =>
+          bridge.appendSessionAttachmentUpload(
+            session.sessionId,
+            uploadId,
+            0,
+            Buffer.from('abc'),
+          ),
+        ).toThrow(expect.objectContaining({ status: 404 }));
+        bridge.appendSessionAttachmentUpload(
+          session.sessionId,
+          uploadId,
+          0,
+          Buffer.from('abc'),
+          { clientId: session.clientId },
+        );
+        const reference = await bridge.completeSessionAttachmentUpload(
+          session.sessionId,
+          uploadId,
+          { clientId: session.clientId },
+        );
+        expect(
+          (
+            await bridge.readSessionAttachment(
+              session.sessionId,
+              reference.attachmentId,
+            )
+          )?.data.toString(),
+        ).toBe('abc');
+        const pending = bridge.createSessionAttachmentUpload(
+          session.sessionId,
+          { name: 'pending.txt', mimeType: 'text/plain', size: 3 },
+          { clientId: session.clientId },
+        );
+        await bridge.detachClient(session.sessionId, session.clientId);
+        expect(() =>
+          bridge.appendSessionAttachmentUpload(
+            session.sessionId,
+            pending.uploadId,
+            0,
+            Buffer.from('abc'),
+            { clientId: session.clientId },
+          ),
+        ).toThrow();
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it("frees a detached client's staged uploads while another client keeps the session open", async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const first = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        expect(second.sessionId).toBe(first.sessionId);
+        expect(first.clientId).toBeTruthy();
+        expect(second.clientId).toBeTruthy();
+        expect(second.clientId).not.toBe(first.clientId);
+        const create = (clientId: string | undefined) =>
+          bridge.createSessionAttachmentUpload(
+            first.sessionId,
+            {
+              name: 'staged.bin',
+              mimeType: 'application/octet-stream',
+              size: 1,
+            },
+            { clientId },
+          );
+        for (let i = 0; i < 8; i++) create(first.clientId);
+        expect(() => create(second.clientId)).toThrow(
+          expect.objectContaining({ status: 429 }),
+        );
+        await bridge.detachClient(first.sessionId, first.clientId);
+        for (let i = 0; i < 8; i++) {
+          expect(() => create(second.clientId)).not.toThrow();
+        }
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it('closes captured attachment stores during bridge shutdown', async () => {
+      const close = vi.spyOn(SessionAttachmentStore.prototype, 'close');
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        bridge.createSessionAttachmentUpload(session.sessionId, {
+          name: 'test.txt',
+          mimeType: 'text/plain',
+          size: 3,
+        });
+        close.mockClear();
+        await bridge.shutdown();
+        expect(close).toHaveBeenCalled();
+      } finally {
+        close.mockRestore();
+        await bridge.shutdown();
+      }
+    });
+
     it('keeps attachment references on the event bus and resolves bytes for ACP', async () => {
       const prompts: PromptRequest[] = [];
       const factory: ChannelFactory = async () =>
@@ -14013,7 +15386,15 @@ describe('createAcpSessionBridge', () => {
       );
 
       expect(prompts[0]?.prompt).toEqual([
-        { type: 'image', data: 'AQID', mimeType: 'image/png' },
+        {
+          type: 'image',
+          data: 'AQID',
+          mimeType: 'image/png',
+          _meta: {
+            'qwen.daemon.attachmentContext':
+              expect.stringContaining('"absolutePath":'),
+          },
+        },
       ]);
       expect(prompts[0]?._meta?.['qwen.daemon.attachmentReferences']).toEqual([
         reference,
@@ -14021,6 +15402,96 @@ describe('createAcpSessionBridge', () => {
       expect(await echoed).toEqual(reference);
       abort.abort();
       await bridge.shutdown();
+    });
+
+    it('reads attachments from the fallback root when the primary misses', async () => {
+      const mainRoot = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'qwen-bridge-main-'),
+      );
+      const fallbackRoot = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'qwen-bridge-fallback-'),
+      );
+      const bridge = makeBridge({
+        sessionAttachmentsRoot: mainRoot,
+        sessionAttachmentsFallbackRoot: fallbackRoot,
+        channelFactory: async () => makeChannel({}).channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const sessionDir = `session-${encodeURIComponent(session.sessionId)}`;
+        await expect(
+          bridge.hasSessionAttachments(session.sessionId),
+        ).resolves.toBe(false);
+        await fsp.mkdir(path.join(fallbackRoot, sessionDir), {
+          recursive: true,
+        });
+        await fsp.writeFile(
+          path.join(fallbackRoot, sessionDir, 'notes.txt'),
+          'legacy attachment',
+        );
+
+        const read = await bridge.readSessionAttachment(
+          session.sessionId,
+          'notes.txt',
+          { clientId: session.clientId },
+        );
+        expect(read?.data.toString()).toBe('legacy attachment');
+        expect(read?.mimeType).toBe('text/plain');
+        await expect(
+          bridge.hasSessionAttachments(session.sessionId),
+        ).resolves.toBe(true);
+        await bridge.closeSession(session.sessionId);
+        await expect(
+          bridge.hasSessionAttachments(session.sessionId),
+        ).resolves.toBe(true);
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(mainRoot, { recursive: true, force: true });
+        await fsp.rm(fallbackRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('deleteSessionAttachments clears both roots for a non-live session', async () => {
+      const mainRoot = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'qwen-bridge-main-'),
+      );
+      const fallbackRoot = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'qwen-bridge-fallback-'),
+      );
+      const bridge = makeBridge({
+        sessionAttachmentsRoot: mainRoot,
+        sessionAttachmentsFallbackRoot: fallbackRoot,
+        channelFactory: async () => makeChannel({}).channel,
+      });
+      try {
+        const sessionId = 'sess:unknown';
+        const sessionDir = `session-${encodeURIComponent(sessionId)}`;
+        await fsp.mkdir(path.join(mainRoot, sessionDir), { recursive: true });
+        await fsp.writeFile(
+          path.join(mainRoot, sessionDir, 'current.txt'),
+          'current',
+        );
+        await fsp.mkdir(path.join(fallbackRoot, sessionDir), {
+          recursive: true,
+        });
+        await fsp.writeFile(
+          path.join(fallbackRoot, sessionDir, 'notes.txt'),
+          'legacy',
+        );
+
+        await bridge.deleteSessionAttachments(sessionId);
+
+        await expect(
+          fsp.readdir(path.join(mainRoot, sessionDir)),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(
+          fsp.readdir(path.join(fallbackRoot, sessionDir)),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(mainRoot, { recursive: true, force: true });
+        await fsp.rm(fallbackRoot, { recursive: true, force: true });
+      }
     });
 
     it('resolves text and binary file attachment references for ACP', async () => {
@@ -14063,6 +15534,12 @@ describe('createAcpSessionBridge', () => {
       expect(prompts[0]?.prompt).toEqual([
         {
           type: 'resource',
+          _meta: {
+            'qwen.daemon.attachmentContext':
+              expect.stringContaining('"absolutePath":'),
+            'qwen.daemon.attachmentPath':
+              expect.stringMatching(/[/\\]notes\.txt$/),
+          },
           resource: {
             uri: 'attachment:///notes.txt',
             mimeType: 'text/plain',
@@ -14071,6 +15548,10 @@ describe('createAcpSessionBridge', () => {
         },
         {
           type: 'resource',
+          _meta: {
+            'qwen.daemon.attachmentContext':
+              expect.stringContaining('"absolutePath":'),
+          },
           resource: {
             uri: 'attachment:///report.pdf',
             mimeType: 'application/pdf',
@@ -14083,6 +15564,38 @@ describe('createAcpSessionBridge', () => {
         binaryReference,
       ]);
       await bridge.shutdown();
+    });
+
+    it('lists every attachment stored for a session', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () =>
+          makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) })
+            .channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const textReference = await bridge.storeSessionAttachment(
+          session.sessionId,
+          new TextEncoder().encode('hello'),
+          'text/plain',
+          { clientId: session.clientId },
+          'notes.txt',
+        );
+        const imageReference = await bridge.storeSessionAttachment(
+          session.sessionId,
+          Uint8Array.from([1, 2, 3]),
+          'image/png',
+          { clientId: session.clientId },
+        );
+
+        expect(
+          await bridge.listSessionAttachments(session.sessionId, {
+            clientId: session.clientId,
+          }),
+        ).toEqual(expect.arrayContaining([textReference, imageReference]));
+      } finally {
+        await bridge.shutdown();
+      }
     });
 
     it('keeps inline media bytes in echoes for legacy clients', async () => {
@@ -14238,40 +15751,57 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
-    it('broadcasts prompt_cancelled with originator attribution on cancelSession', async () => {
-      // Cross-client sync: a cancel must surface as a first-class event
-      // so peer subscribers don't have to infer it from the absence of
-      // further agent chunks.
-      const factory: ChannelFactory = async () =>
-        makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) }).channel;
-      const bridge = makeBridge({ channelFactory: factory });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    it.each([undefined, 'interrupted', 'user'])(
+      'broadcasts prompt_cancelled with originator attribution on cancelSession (%s)',
+      async (reason) => {
+        // Cross-client sync: a cancel must surface as a first-class event
+        // so peer subscribers don't have to infer it from the absence of
+        // further agent chunks.
+        const factory: ChannelFactory = async () =>
+          makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) })
+            .channel;
+        const bridge = makeBridge({ channelFactory: factory });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
-      const abort = new AbortController();
-      const iter = bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      });
-      const firstCancel = (async () => {
-        for await (const e of iter) {
-          if (e.type === 'prompt_cancelled') return e;
-        }
-        throw new Error('no prompt_cancelled observed');
-      })();
+        const abort = new AbortController();
+        const iter = bridge.subscribeEvents(session.sessionId, {
+          signal: abort.signal,
+        });
+        const firstCancel = (async () => {
+          for await (const e of iter) {
+            if (e.type === 'prompt_cancelled') return e;
+          }
+          throw new Error('no prompt_cancelled observed');
+        })();
 
-      await bridge.cancelSession(session.sessionId, undefined, {
-        clientId: session.clientId,
-      });
+        await bridge.cancelSession(
+          session.sessionId,
+          reason
+            ? {
+                sessionId: session.sessionId,
+                _meta: { 'qwen.cancelReason': reason },
+              }
+            : undefined,
+          {
+            clientId: session.clientId,
+          },
+        );
 
-      const evt = await firstCancel;
-      expect(evt.type).toBe('prompt_cancelled');
-      expect((evt.data as { sessionId: string }).sessionId).toBe(
-        session.sessionId,
-      );
-      expect(evt.originatorClientId).toBe(session.clientId);
+        const evt = await firstCancel;
+        expect(evt.type).toBe('prompt_cancelled');
+        expect((evt.data as { sessionId: string }).sessionId).toBe(
+          session.sessionId,
+        );
+        expect(evt.data).toEqual({
+          sessionId: session.sessionId,
+          ...(reason === 'user' ? { reason } : {}),
+        });
+        expect(evt.originatorClientId).toBe(session.clientId);
 
-      abort.abort();
-      await bridge.shutdown();
-    });
+        abort.abort();
+        await bridge.shutdown();
+      },
+    );
 
     it('deduplicates repeated cancellation broadcasts while idle', async () => {
       const events: BridgeEvent[] = [];
@@ -14647,37 +16177,251 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
-    it('signals prompt admission only after the pending queue owns the prompt', async () => {
-      const factory: ChannelFactory = async () => makeChannel().channel;
-      const bridge = makeBridge({ channelFactory: factory });
-      const admitted = vi.fn();
+    it.each(['accepts', 'rejects'] as const)(
+      'waits until the ACP stream %s the prompt write',
+      async (writeOutcome) => {
+        const response = deferred<PromptResponse>();
+        const { channel } = makeChannel({ promptImpl: () => response.promise });
+        const writing = deferred<void>();
+        const writeGate = deferred<void>();
+        const transport = channel.stream.writable;
+        channel.stream.writable = new WritableStream({
+          async write(message) {
+            if (
+              'method' in message &&
+              message.method === AGENT_METHODS.session_prompt
+            ) {
+              writing.resolve();
+              await writeGate.promise;
+            }
+            const writer = transport.getWriter();
+            try {
+              await writer.write(message);
+            } finally {
+              writer.releaseLock();
+            }
+          },
+        });
+        const bridge = makeBridge({ channelFactory: async () => channel });
+        onTestFinished(() => {
+          writeGate.resolve();
+          response.resolve({ stopReason: 'cancelled' });
+          return bridge.shutdown();
+        });
+        const admitted = vi.fn();
+        const writeStarted = vi.fn();
+        const dispatchAbort = new AbortController();
+        const forwarded = deferred<void>();
+        const dispatched = vi.fn(() => forwarded.resolve());
 
-      await expect(
-        bridge.sendPrompt(
-          'missing-session',
+        expect(() =>
+          bridge.sendPrompt(
+            'missing-session',
+            {
+              sessionId: 'missing-session',
+              prompt: [{ type: 'text', text: 'not admitted' }],
+            },
+            undefined,
+            { onPromptAdmitted: admitted, onPromptDispatched: dispatched },
+          ),
+        ).toThrow(SessionNotFoundError);
+        expect(admitted).not.toHaveBeenCalled();
+        expect(dispatched).not.toHaveBeenCalled();
+
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const turn = bridge.sendPrompt(
+          session.sessionId,
           {
-            sessionId: 'missing-session',
-            prompt: [{ type: 'text', text: 'not admitted' }],
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: 'admitted' }],
           },
           undefined,
-          { onPromptAdmitted: admitted },
-        ),
-      ).rejects.toBeInstanceOf(SessionNotFoundError);
-      expect(admitted).not.toHaveBeenCalled();
+          {
+            onPromptAdmitted: admitted,
+            dispatchSignal: dispatchAbort.signal,
+            onPromptWriteStarted: writeStarted,
+            onPromptDispatched: dispatched,
+          },
+        );
+        expect(admitted).toHaveBeenCalledOnce();
+        await writing.promise;
+        expect(writeStarted).toHaveBeenCalledOnce();
+        expect(dispatched).not.toHaveBeenCalled();
 
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      await bridge.sendPrompt(
-        session.sessionId,
+        if (writeOutcome === 'accepts') {
+          writeGate.resolve();
+          await forwarded.promise;
+          expect(dispatched).toHaveBeenCalledOnce();
+          expect(getEventListeners(dispatchAbort.signal, 'abort')).toEqual([]);
+          dispatchAbort.abort();
+          response.resolve({ stopReason: 'end_turn' });
+          await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' });
+        } else {
+          writeGate.reject(new Error('ACP transport write failed'));
+          await expect(turn).rejects.toThrow('ACP transport write failed');
+          expect(dispatched).not.toHaveBeenCalled();
+          expect(getEventListeners(dispatchAbort.signal, 'abort')).toEqual([]);
+        }
+      },
+    );
+
+    it.each(['authorization change', 'dispatch cancellation'] as const)(
+      'skips a fenced ACP write on %s and releases the outbound reservation',
+      async (failure) => {
+        const { channel, agent } = makeChannel();
+        const writing = deferred<void>();
+        const releaseWrite = deferred<void>();
+        const transport = channel.stream.writable;
+        let paused = false;
+        channel.stream.writable = new WritableStream({
+          async write(message) {
+            if (
+              !paused &&
+              'method' in message &&
+              message.method === AGENT_METHODS.session_prompt
+            ) {
+              paused = true;
+              writing.resolve();
+              await releaseWrite.promise;
+            }
+            const writer = transport.getWriter();
+            try {
+              await writer.write(message);
+            } finally {
+              writer.releaseLock();
+            }
+          },
+        });
+        const reserved = vi.fn();
+        const released = vi.fn();
+        const reserveOutboundOperation = vi.fn<(args: unknown) => () => void>(
+          () => () => {},
+        );
+        channel.transportGuard = {
+          maxActiveHandlers: 8,
+          maxActiveHandlerBytes: 8192,
+          reserveOutboundOperation,
+          reservePreparedResponse: vi.fn(),
+          fail: vi.fn(),
+        };
+        const bridge = makeBridge({
+          channelFactory: async () => channel,
+          sessionScope: 'thread',
+        });
+        onTestFinished(() => {
+          releaseWrite.resolve();
+          return bridge.shutdown();
+        });
+        const { sessionId: blockerId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        const { sessionId: guardedId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        reserveOutboundOperation.mockImplementation((args) => {
+          const params: unknown = Array.isArray(args) ? args[0] : undefined;
+          if (
+            typeof params === 'object' &&
+            params !== null &&
+            'sessionId' in params &&
+            params.sessionId === guardedId &&
+            'prompt' in params
+          ) {
+            reserved();
+            return released;
+          }
+          return () => {};
+        });
+        const prompt = (sessionId: string) => ({
+          sessionId,
+          prompt: [{ type: 'text' as const, text: 'hello' }],
+        });
+        const blocker = bridge.sendPrompt(blockerId, prompt(blockerId));
+        await writing.promise;
+
+        let authorized = true;
+        const refusal = new Error(failure);
+        const dispatchAbort = new AbortController();
+        const writeStarted = vi.fn();
+        const guarded = bridge.sendPrompt(
+          guardedId,
+          prompt(guardedId),
+          undefined,
+          {
+            assertCanDispatch() {
+              if (!authorized) throw refusal;
+            },
+            dispatchSignal: dispatchAbort.signal,
+            onPromptWriteStarted: writeStarted,
+          },
+        );
+        const result = guarded.catch((error: unknown) => error);
+        await vi.waitFor(() => expect(reserved).toHaveBeenCalledOnce());
+        if (failure === 'dispatch cancellation') {
+          dispatchAbort.abort(refusal);
+          await expect(result).resolves.toBe(refusal);
+          expect(released).not.toHaveBeenCalled();
+        } else {
+          authorized = false;
+        }
+        releaseWrite.resolve();
+        await expect(result).resolves.toBe(refusal);
+        await blocker;
+        await vi.waitFor(() => expect(released).toHaveBeenCalledOnce());
+        expect(writeStarted).not.toHaveBeenCalled();
+        expect(agent.promptCalls.map((call) => call.sessionId)).toEqual([
+          blockerId,
+        ]);
+        await expect(
+          bridge.sendPrompt(guardedId, prompt(guardedId)),
+        ).resolves.toMatchObject({ stopReason: 'end_turn' });
+      },
+    );
+
+    it('checks trusted prompt authorization again after queue admission', async () => {
+      const { channel, agent } = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => channel });
+      const { sessionId } = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const caller = new AbortController();
+      let active = true;
+      const dispatched = vi.fn();
+      const prompt = bridge.sendPrompt(
+        sessionId,
+        { sessionId, prompt: [{ type: 'text', text: 'hello' }] },
+        caller.signal,
         {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'admitted' }],
+          onPromptAdmitted: () => {
+            active = false;
+          },
+          onPromptDispatched: dispatched,
+          assertCanDispatch: () => {
+            if (!active) throw new Error('Runtime is no longer active');
+          },
         },
-        undefined,
-        { onPromptAdmitted: admitted },
       );
-      expect(admitted).toHaveBeenCalledOnce();
-
+      await expect(prompt).rejects.toThrow('Runtime is no longer active');
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+      expect(agent.promptCalls).toEqual([]);
+      expect(dispatched).not.toHaveBeenCalled();
       await bridge.shutdown();
+    });
+
+    it('detaches the caller abort listener when the prompt completes', async () => {
+      const { channel } = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => channel });
+      onTestFinished(() => bridge.shutdown());
+      const { sessionId } = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const caller = new AbortController();
+      const prompt = bridge.sendPrompt(
+        sessionId,
+        { sessionId, prompt: [{ type: 'text', text: 'hello' }] },
+        caller.signal,
+      );
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(1);
+      await expect(prompt).resolves.toMatchObject({ stopReason: 'end_turn' });
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     });
 
     it('FIFO-serializes concurrent prompts on the same session', async () => {
@@ -14766,6 +16510,53 @@ describe('createAcpSessionBridge', () => {
       await vi.waitFor(() => expect(releaseFirst).toBeDefined());
       releaseFirst!();
       await Promise.all(accepted);
+      await bridge.shutdown();
+    });
+
+    it('throws synchronously when sendPrompt targets an unknown or closing session (B-F1)', async () => {
+      // Admission-phase failures must throw SYNCHRONOUSLY: a rejected
+      // promise would let the HTTP prompt route return a phantom 202 for a
+      // prompt that was never enqueued, and a channel relay would mark the
+      // event delivered and lose it instead of waking the session.
+      const closeResult = deferred<Record<string, unknown>>();
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+            return closeResult.promise;
+          }
+          throw new Error(`unexpected extMethod ${method}`);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      expect(() =>
+        bridge.sendPrompt('no-such-session', {
+          sessionId: 'no-such-session',
+          prompt: [{ type: 'text', text: 'hi' }],
+        }),
+      ).toThrow(SessionNotFoundError);
+
+      const close = bridge.closeSession(session.sessionId, {
+        clientId: session.clientId,
+      });
+      void close.catch(() => {});
+      await vi.waitFor(() =>
+        expect(handle.agent.extMethodCalls.length).toBeGreaterThan(0),
+      );
+      let thrown: unknown;
+      try {
+        bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'hi' }],
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(SessionNotFoundError);
+      expect((thrown as SessionNotFoundError).code).toBe('session_closing');
+      closeResult.resolve({});
+      await close.catch(() => {});
       await bridge.shutdown();
     });
 
@@ -15030,6 +16821,7 @@ describe('createAcpSessionBridge', () => {
           channelFactory: async () => handle.channel,
         });
         const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await seedRewindTarget(bridge, handle, session.sessionId, 'prompt-1');
         const invoke = (operation: 'branch' | 'rewind') =>
           operation === 'branch'
             ? bridge.branchSession(session.sessionId, {
@@ -15058,6 +16850,141 @@ describe('createAcpSessionBridge', () => {
         await bridge.shutdown();
       },
     );
+
+    it('answers the snapshot listing only after a rewind queued behind a branch has run', async () => {
+      const tracked = new Set<string>([
+        SERVE_CONTROL_EXT_METHODS.sessionBranch,
+        SERVE_CONTROL_EXT_METHODS.sessionRewind,
+        SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots,
+      ]);
+      const calls: string[] = [];
+      let rewound = false;
+      const branchGate = deferred<void>();
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (tracked.has(method)) calls.push(method);
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionBranch) {
+            await branchGate.promise;
+            return { newSessionId: 'branch-session', title: 'Branch' };
+          }
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind) {
+            rewound = true;
+            return { targetTurnIndex: 1, filesChanged: [], filesFailed: [] };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
+            // What the agent lists once the rewind has truncated.
+            return {
+              snapshots: rewound
+                ? [{ promptId: 'session########0', turnIndex: 0 }]
+                : [
+                    {
+                      promptId: 'session########1',
+                      daemonPromptId: 'daemon-target',
+                      turnIndex: 1,
+                    },
+                  ],
+            };
+          }
+          return {};
+        },
+        resumeSessionImpl: () => ({}),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await seedRewindTarget(
+        bridge,
+        handle,
+        session.sessionId,
+        'session########1',
+        'daemon-target',
+        false,
+      );
+
+      const branch = bridge.branchSession(session.sessionId, {});
+      const rewind = bridge.rewindSession(session.sessionId, {
+        promptId: 'session########1',
+      });
+      await vi.waitFor(() =>
+        expect(calls).toEqual([SERVE_CONTROL_EXT_METHODS.sessionBranch]),
+      );
+
+      // Asked while the rewind is still waiting its turn: no answer yet.
+      let listed: { snapshots: unknown[] } | undefined;
+      const listing = bridge
+        .getRewindSnapshots(session.sessionId)
+        .then((result) => {
+          listed = result;
+          return result;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(listed).toBeUndefined();
+      expect(calls).toEqual([SERVE_CONTROL_EXT_METHODS.sessionBranch]);
+
+      branchGate.resolve();
+      await branch;
+      await rewind;
+      await expect(listing).resolves.toEqual({
+        snapshots: [{ promptId: 'session########0', turnIndex: 0 }],
+      });
+      expect(calls).toEqual([
+        SERVE_CONTROL_EXT_METHODS.sessionBranch,
+        SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots,
+        SERVE_CONTROL_EXT_METHODS.sessionRewind,
+        SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots,
+      ]);
+      await bridge.shutdown();
+    });
+
+    it('still answers the snapshot listing after an admitted rewind failed', async () => {
+      let failed = false;
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionRewind) {
+            failed = true;
+            throw new Error('rewind blew up');
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
+            return {
+              snapshots: failed
+                ? []
+                : [
+                    {
+                      promptId: 'session########1',
+                      daemonPromptId: 'daemon-target',
+                      turnIndex: 1,
+                    },
+                  ],
+            };
+          }
+          return {};
+        },
+        resumeSessionImpl: () => ({}),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await seedRewindTarget(
+        bridge,
+        handle,
+        session.sessionId,
+        'session########1',
+        'daemon-target',
+        false,
+      );
+
+      await expect(
+        bridge.rewindSession(session.sessionId, {
+          promptId: 'session########1',
+        }),
+      ).rejects.toThrow();
+      await expect(
+        bridge.getRewindSnapshots(session.sessionId),
+      ).resolves.toEqual({ snapshots: [] });
+      await bridge.shutdown();
+    });
 
     it.each([
       {
@@ -15206,6 +17133,7 @@ describe('createAcpSessionBridge', () => {
           initializeTimeoutMs: 20,
         });
         const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await seedRewindTarget(bridge, handle, session.sessionId, 'prompt-1');
 
         let settled = false;
         const mutation = invoke(bridge, session.sessionId).finally(() => {
@@ -15247,6 +17175,7 @@ describe('createAcpSessionBridge', () => {
           channelFactory: async () => handle.channel,
         });
         const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await seedRewindTarget(bridge, handle, session.sessionId, 'prompt-1');
 
         const mutation = invoke(bridge, session.sessionId);
         await started.promise;
@@ -15281,6 +17210,7 @@ describe('createAcpSessionBridge', () => {
           channelFactory: async () => handle.channel,
         });
         const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await seedRewindTarget(bridge, handle, session.sessionId, 'prompt-1');
 
         await expect(invoke(bridge, session.sessionId)).rejects.toThrow();
         await expect(
@@ -15317,6 +17247,62 @@ describe('createAcpSessionBridge', () => {
         bridge.branchSession(session.sessionId, {}),
       ).rejects.toBeInstanceOf(SessionBusyError);
       await bridge.shutdown();
+    });
+
+    it('logs the child close-refusal detail when branchSession cleanup fails', async () => {
+      // The restore of a committed branch fails, and the child then also
+      // refuses the live-state cleanup close with a RequestError. The
+      // cleanup log must carry the child's real detail — the refusal
+      // crosses the ACP wire as a plain JSON-RPC error record, which raw
+      // template interpolation collapses to `[object Object]`.
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      try {
+        const handle = makeChannel({
+          loadSessionImpl: () => {
+            throw new Error('branch restore exploded');
+          },
+          extMethodImpl: async (method) => {
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionBranch) {
+              return {
+                newSessionId: 'branch-restore-fail',
+                title: 'Branch',
+              };
+            }
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+              throw new RequestError(
+                -32603,
+                'Session close is already in progress',
+              );
+            }
+            return {};
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          sessionReapIntervalMs: 0,
+        });
+        try {
+          const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          await expect(
+            bridge.branchSession(session.sessionId, {}),
+          ).rejects.toThrow();
+
+          const logged = stderrSpy.mock.calls
+            .map((call) => String(call[0]))
+            .join('\n');
+          expect(logged).toContain(
+            'branchSession live-state close for branch-restore-fail failed',
+          );
+          expect(logged).toContain('Session close is already in progress');
+          expect(logged).not.toContain('[object Object]');
+        } finally {
+          await bridge.shutdown();
+        }
+      } finally {
+        stderrSpy.mockRestore();
+      }
     });
 
     it('dispatches a historical branch on the source channel without restoring it', async () => {
@@ -15509,6 +17495,91 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('keeps a latest-state worktree branch persisted and forwards its target id', async () => {
+      const targetSessionId = '11111111-1111-4111-8111-111111111111';
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionBranch) return {};
+          return { newSessionId: targetSessionId, title: 'Worktree branch' };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const source = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const branch = await bridge.branchSession(source.sessionId, {
+        name: 'Worktree branch',
+        targetSessionId,
+        persistOnly: true,
+      });
+
+      expect(branch).toMatchObject({
+        sessionId: targetSessionId,
+        displayName: 'Worktree branch',
+      });
+      expect(handle.agent.extMethodCalls).toContainEqual(
+        expect.objectContaining({
+          method: SERVE_CONTROL_EXT_METHODS.sessionBranch,
+          params: expect.objectContaining({ targetSessionId }),
+        }),
+      );
+      expect(handle.agent.loadSessionCalls).toEqual([]);
+      await bridge.shutdown();
+    });
+
+    it('rejects a persisted worktree branch before dispatch at the session cap', async () => {
+      const targetSessionId = '11111111-1111-4111-8111-111111111111';
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        maxSessions: 1,
+      });
+      const source = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await expect(
+        bridge.branchSession(source.sessionId, {
+          targetSessionId,
+          persistOnly: true,
+        }),
+      ).rejects.toMatchObject({
+        name: 'SessionLimitExceededError',
+        limit: 1,
+      });
+      expect(handle.agent.extMethodCalls).not.toContainEqual(
+        expect.objectContaining({
+          method: SERVE_CONTROL_EXT_METHODS.sessionBranch,
+        }),
+      );
+      await bridge.shutdown();
+    });
+
+    it('rejects a persisted branch whose returned target id changed', async () => {
+      const targetSessionId = '11111111-1111-4111-8111-111111111111';
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionBranch) return {};
+          return {
+            newSessionId: '22222222-2222-4222-8222-222222222222',
+            title: 'Wrong target',
+          };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const source = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await expect(
+        bridge.branchSession(source.sessionId, {
+          targetSessionId,
+          persistOnly: true,
+        }),
+      ).rejects.toThrow('different target session id');
+      expect(handle.agent.loadSessionCalls).toEqual([]);
+      await bridge.shutdown();
+    });
+
     it('a failed prompt does not poison the queue for subsequent prompts', async () => {
       let promptCount = 0;
       const handles: ChannelHandle[] = [];
@@ -15585,12 +17656,105 @@ describe('createAcpSessionBridge', () => {
           throw new Error('factory should not be called');
         },
       });
-      await expect(
+      expect(() =>
         bridge.sendPrompt('unknown', {
           sessionId: 'unknown',
           prompt: [{ type: 'text', text: 'x' }],
         }),
-      ).rejects.toBeInstanceOf(SessionNotFoundError);
+      ).toThrow(SessionNotFoundError);
+    });
+  });
+
+  describe('turn_complete promptCancelled', () => {
+    it.each([
+      [
+        'cancelled',
+        { cancelledAt: 4_500, elapsedMs: 3_500, reason: 'user' },
+        true,
+      ],
+      ['cancelled', { cancelledAt: 4_500, elapsedMs: 3_500 }, true],
+      ['end_turn', { cancelledAt: 4_500, elapsedMs: 3_500 }, false],
+      ['cancelled', { cancelledAt: NaN, elapsedMs: 3_500 }, false],
+      ['cancelled', { cancelledAt: 4_500, elapsedMs: -1 }, false],
+      ['cancelled', { cancelledAt: 4_500, elapsedMs: Infinity }, false],
+    ])(
+      'validates %s cancellation metadata %j',
+      async (stopReason, metadata, valid) => {
+        const events: BridgeEvent[] = [];
+        const handle = makeChannel({
+          promptImpl: () =>
+            ({
+              stopReason,
+              _meta: { 'qwen.promptCancelled': metadata },
+            }) as PromptResponse,
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const sub = (async () => {
+          for await (const event of bridge.subscribeEvents(session.sessionId)) {
+            events.push(event);
+          }
+        })();
+        sub.catch(() => {});
+        await bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'cancel me' }],
+        });
+        await vi.waitFor(() =>
+          expect(events.some((event) => event.type === 'turn_complete')).toBe(
+            true,
+          ),
+        );
+        const terminal = events.find((event) => event.type === 'turn_complete');
+        if (valid) {
+          expect(terminal?.data).toHaveProperty('promptCancelled', metadata);
+        } else {
+          expect(terminal?.data).not.toHaveProperty('promptCancelled');
+        }
+        await bridge.shutdown();
+      },
+    );
+  });
+
+  describe('turn_complete promptBlocked', () => {
+    it.each([
+      [true, true],
+      ['yes', false],
+    ])('publishes promptBlocked for metadata %j: %s', async (value, valid) => {
+      const events: BridgeEvent[] = [];
+      const handle = makeChannel({
+        promptImpl: () =>
+          ({
+            stopReason: 'end_turn',
+            _meta: { 'qwen.promptBlocked': value },
+          }) as PromptResponse,
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const sub = (async () => {
+        for await (const event of bridge.subscribeEvents(session.sessionId)) {
+          events.push(event);
+        }
+      })();
+      sub.catch(() => {});
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'block me' }],
+      });
+      await vi.waitFor(() =>
+        expect(events.some((event) => event.type === 'turn_complete')).toBe(
+          true,
+        ),
+      );
+      const terminal = events.find((event) => event.type === 'turn_complete');
+      if (valid) {
+        expect(terminal?.data).toHaveProperty('promptBlocked', true);
+      } else {
+        expect(terminal?.data).not.toHaveProperty('promptBlocked');
+      }
+      await bridge.shutdown();
     });
   });
 
@@ -15989,6 +18153,150 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('publishes a terminal and releases the Guard when queued dispatch expires', async () => {
+      let releaseFirst!: () => void;
+      const firstDone = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const handle = makeChannel({
+        promptImpl: async () => {
+          await firstDone;
+          return { stopReason: 'end_turn' };
+        },
+        extMethodImpl: (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionTurnStatus
+            ? { v: 1, sessionId: 'ignored', turnResult: null }
+            : {},
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const { sessionId } = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const first = bridge.sendPrompt(
+        sessionId,
+        { sessionId, prompt: [{ type: 'text', text: 'first' }] },
+        undefined,
+        { promptId: 'running' },
+      );
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+
+      const dispatch = new AbortController();
+      const second = bridge.sendPrompt(
+        sessionId,
+        { sessionId, prompt: [{ type: 'text', text: 'second' }] },
+        undefined,
+        { promptId: 'queued', dispatchSignal: dispatch.signal },
+      );
+      const claim = () =>
+        handle.agentConnection.extMethod(
+          TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD,
+          { sessionId, promptId: 'running' },
+        );
+      await expect(claim()).resolves.toEqual({
+        claimed: false,
+        hasQueuedPrompt: true,
+      });
+
+      const timeout = new DOMException('Dispatch timed out', 'TimeoutError');
+      dispatch.abort(timeout);
+      expect(bridge.getPendingPrompts(sessionId)).toMatchObject([
+        { promptId: 'running', state: 'running' },
+      ]);
+      await expect(
+        bridge.getSessionTurnStatus(sessionId, undefined, 'queued'),
+      ).resolves.toMatchObject({
+        state: 'error',
+        error: { message: timeout.message },
+      });
+      await vi.waitFor(() => {
+        expect(handle.agent.extMethodCalls).toContainEqual({
+          method: TODO_STOP_GUARD_QUEUE_RELEASE_METHOD,
+          params: { sessionId, promptId: 'running' },
+        });
+      });
+      await expect(claim()).resolves.toEqual({
+        claimed: true,
+        hasQueuedPrompt: false,
+      });
+      releaseFirst();
+      await expect(first).resolves.toEqual({ stopReason: 'end_turn' });
+      await expect(second).rejects.toBe(timeout);
+      expect(handle.agent.promptCalls).toHaveLength(1);
+      await bridge.shutdown();
+    });
+
+    it.each(['dispatch guard', 'ACP rejection'] as const)(
+      'releases the Guard wait owner when a promoted prompt fails at %s',
+      async (failure) => {
+        let releaseFirst!: () => void;
+        const firstDone = new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        const refusal = 'Follow-up rejected';
+        const handle = makeChannel({
+          promptImpl: async (request) => {
+            if ((request.prompt[0] as { text?: string }).text === 'second') {
+              throw new RequestError(-32000, refusal, {
+                errorKind: 'approval_mode_changed',
+              });
+            }
+            await firstDone;
+            return { stopReason: 'end_turn' };
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const { sessionId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+        });
+        const first = bridge.sendPrompt(
+          sessionId,
+          { sessionId, prompt: [{ type: 'text', text: 'first' }] },
+          undefined,
+          { promptId: 'running' },
+        );
+        await vi.waitFor(() =>
+          expect(handle.agent.promptCalls).toHaveLength(1),
+        );
+        const second = bridge.sendPrompt(
+          sessionId,
+          { sessionId, prompt: [{ type: 'text', text: 'second' }] },
+          undefined,
+          {
+            promptId: 'queued',
+            ...(failure === 'dispatch guard'
+              ? {
+                  assertCanDispatch() {
+                    throw new Error(refusal);
+                  },
+                }
+              : {}),
+          },
+        );
+        void second.catch(() => {});
+        await expect(
+          handle.agentConnection.extMethod(
+            TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD,
+            { sessionId, promptId: 'running' },
+          ),
+        ).resolves.toEqual({ claimed: false, hasQueuedPrompt: true });
+
+        releaseFirst();
+        await first;
+        await expect(second).rejects.toThrow(refusal);
+        await vi.waitFor(() => {
+          expect(handle.agent.extMethodCalls).toContainEqual({
+            method: TODO_STOP_GUARD_QUEUE_RELEASE_METHOD,
+            params: { sessionId, promptId: 'running' },
+          });
+        });
+        expect(bridge.getPendingPrompts(sessionId)).toEqual([]);
+        expect(handle.agent.promptCalls).toHaveLength(
+          failure === 'dispatch guard' ? 1 : 2,
+        );
+        await bridge.shutdown();
+      },
+    );
+
     it('removePendingPrompt aborts a queued prompt and removes it from the list', async () => {
       let resolveFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -16028,13 +18336,14 @@ describe('createAcpSessionBridge', () => {
         undefined,
         { promptId: 'prompt-running' },
       );
+      const caller = new AbortController();
       const p2 = bridge.sendPrompt(
         session.sessionId,
         {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: 'to be removed' }],
         },
-        undefined,
+        caller.signal,
         { promptId: 'prompt-removed' },
       );
 
@@ -16069,6 +18378,7 @@ describe('createAcpSessionBridge', () => {
       try {
         const result = bridge.removePendingPrompt(session.sessionId, queuedId!);
         expect(result.removed).toBe(true);
+        expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
         expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(1);
         await vi.waitFor(() => {
           expect(handle.agent.extMethodCalls).toContainEqual({
@@ -16294,6 +18604,10 @@ describe('createAcpSessionBridge', () => {
 
       // Cancel was forwarded to the agent.
       expect(handle.agent.cancelCalls.length).toBeGreaterThanOrEqual(1);
+      expect(events.find((e) => e.type === 'prompt_cancelled')?.data).toEqual({
+        sessionId: session.sessionId,
+        reason: 'user',
+      });
 
       // A pending_prompt_completed event with state 'removed' was published.
       const completedEvents = events.filter(
@@ -16374,6 +18688,96 @@ describe('createAcpSessionBridge', () => {
       expect(() => bridge.getPendingPrompts('unknown')).toThrow(
         SessionNotFoundError,
       );
+    });
+  });
+
+  describe('rateSessionTurn', () => {
+    it('forwards the mark to the owning child and returns its answer', async () => {
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionFeedback) {
+            return { recorded: true };
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const result = await bridge.rateSessionTurn(session.sessionId, {
+        promptId: 'prompt-feedback',
+        rating: 'up',
+      });
+
+      expect(result).toEqual({ recorded: true });
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionFeedback,
+        params: {
+          sessionId: session.sessionId,
+          promptId: 'prompt-feedback',
+          rating: 'up',
+        },
+      });
+      await bridge.shutdown();
+    });
+
+    it('passes a suppressed collection answer through unchanged', async () => {
+      const handle = makeChannel({
+        extMethodImpl: (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionFeedback
+            ? { recorded: false }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await expect(
+        bridge.rateSessionTurn(session.sessionId, {
+          promptId: 'prompt-feedback',
+          rating: 'down',
+        }),
+      ).resolves.toEqual({ recorded: false });
+      await bridge.shutdown();
+    });
+
+    it('throws SessionNotFoundError for unknown sessions', async () => {
+      const bridge = makeBridge();
+      await expect(
+        bridge.rateSessionTurn('unknown', {
+          promptId: 'prompt-feedback',
+          rating: 'up',
+        }),
+      ).rejects.toBeInstanceOf(SessionNotFoundError);
+    });
+
+    it('propagates child failures', async () => {
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionFeedback) {
+            throw new Error('child refused');
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      // The JSON-RPC layer sanitizes a plain child Error to the standard
+      // internal-error message; the point is that the failure propagates
+      // instead of fabricating a recorded answer.
+      await expect(
+        bridge.rateSessionTurn(session.sessionId, {
+          promptId: 'prompt-feedback',
+          rating: 'up',
+        }),
+      ).rejects.toThrow('Internal error');
+      await bridge.shutdown();
     });
   });
 
@@ -16474,58 +18878,85 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
-    it('caps live promptText at TURN_RESULT_TEXT_MAX_CHARS', async () => {
-      let resolveTurn: (() => void) | undefined;
-      const turnGate = new Promise<void>((r) => {
-        resolveTurn = r;
-      });
-      const handle = makeChannel({
-        promptImpl: async () => {
-          await turnGate;
-          return { stopReason: 'end_turn' } as PromptResponse;
-        },
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-      });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const longText = 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS + 100);
-      const promptPromise = bridge.sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: longText }],
-        },
-        undefined,
-        { promptId: 'prompt-long' },
-      );
+    it.each([
+      {
+        name: 'BMP overflow',
+        text: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS + 100),
+        expected: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS),
+        truncated: true,
+      },
+      {
+        name: 'surrogate pair crossing the cap',
+        text: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 1) + '🙂y',
+        expected: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 1),
+        truncated: true,
+      },
+      {
+        name: 'surrogate pair ending at the cap',
+        text: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 2) + '🙂',
+        expected: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 2) + '🙂',
+        truncated: false,
+      },
+      {
+        name: 'complete surrogate pair before overflow',
+        text: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 2) + '🙂y',
+        expected: 'x'.repeat(TURN_RESULT_TEXT_MAX_CHARS - 2) + '🙂',
+        truncated: true,
+      },
+    ])(
+      'caps live promptText at TURN_RESULT_TEXT_MAX_CHARS ($name)',
+      async ({ text, expected, truncated }) => {
+        let resolveTurn: (() => void) | undefined;
+        const turnGate = new Promise<void>((r) => {
+          resolveTurn = r;
+        });
+        const handle = makeChannel({
+          promptImpl: async () => {
+            await turnGate;
+            return { stopReason: 'end_turn' } as PromptResponse;
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const promptPromise = bridge.sendPrompt(
+          session.sessionId,
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text }],
+          },
+          undefined,
+          { promptId: 'prompt-long' },
+        );
 
-      await vi.waitFor(() => {
-        expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(1);
-      });
+        await vi.waitFor(() => {
+          expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(1);
+        });
 
-      const status = await bridge.getSessionTurnStatus(
-        session.sessionId,
-        undefined,
-        'prompt-long',
-      );
-      expect(status?.promptText).toHaveLength(TURN_RESULT_TEXT_MAX_CHARS);
-      expect(status?.promptTextTruncated).toBe(true);
+        const status = await bridge.getSessionTurnStatus(
+          session.sessionId,
+          undefined,
+          'prompt-long',
+        );
+        expect(status?.promptText).toBe(expected);
+        expect(status?.promptTextTruncated).toBe(truncated ? true : undefined);
 
-      resolveTurn!();
-      await promptPromise;
+        resolveTurn!();
+        await promptPromise;
 
-      const settled = await bridge.getSessionTurnStatus(
-        session.sessionId,
-        undefined,
-        'prompt-long',
-      );
-      expect(settled?.state).toBe('completed');
-      expect(settled?.promptText).toHaveLength(TURN_RESULT_TEXT_MAX_CHARS);
-      expect(settled?.promptTextTruncated).toBe(true);
+        const settled = await bridge.getSessionTurnStatus(
+          session.sessionId,
+          undefined,
+          'prompt-long',
+        );
+        expect(settled?.state).toBe('completed');
+        expect(settled?.promptText).toBe(expected);
+        expect(settled?.promptTextTruncated).toBe(truncated ? true : undefined);
 
-      await bridge.shutdown();
-    });
+        await bridge.shutdown();
+      },
+    );
 
     it('rejects a foreign clientId like /prompt does', async () => {
       const bridge = makeBridge({
@@ -17144,6 +19575,7 @@ describe('createAcpSessionBridge', () => {
       });
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await seedRewindTarget(bridge, handle, session.sessionId, 'target');
       await bridge.sendPrompt(
         session.sessionId,
         {
@@ -17194,6 +19626,7 @@ describe('createAcpSessionBridge', () => {
       });
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await seedRewindTarget(bridge, handle, session.sessionId, 'target');
       await bridge.sendPrompt(
         session.sessionId,
         {
@@ -17714,6 +20147,7 @@ describe('createAcpSessionBridge', () => {
       });
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await seedRewindTarget(bridge, handle, session.sessionId, 'target');
       await bridge.sendPrompt(
         session.sessionId,
         {
@@ -17724,9 +20158,13 @@ describe('createAcpSessionBridge', () => {
         { promptId: 'prompt-rewind-overlay' },
       );
 
+      const beforeRewind = bridge.getSessionReplaySnapshot(session.sessionId);
       await expect(
         bridge.rewindSession(session.sessionId, { promptId: 'target' }),
       ).rejects.toThrow();
+      expect(bridge.getSessionReplaySnapshot(session.sessionId)).toEqual(
+        beforeRewind,
+      );
       await expect(
         bridge.getSessionTurnStatus(
           session.sessionId,
@@ -17837,6 +20275,7 @@ describe('createAcpSessionBridge', () => {
         const terms = terminalsFor(events, 'prompt-b');
         expect(terms).toHaveLength(1);
         expect(terms[0]?.type).toBe('turn_complete');
+        expect(terms[0]?.data).not.toHaveProperty('promptCancelled');
         expect((terms[0]?.data as { stopReason?: string }).stopReason).toBe(
           'cancelled',
         );
@@ -19183,18 +21622,189 @@ describe('createAcpSessionBridge', () => {
         await bridge.shutdown();
       }
     });
+
+    it.each([undefined, 'user', 'remove'] as const)(
+      'upgrades interrupted cancellation to user intent (%s) and drains both handshakes',
+      async (action) => {
+        const userReason = action === 'remove' ? 'user' : action;
+        const prompt = deferred<PromptResponse>();
+        const first = deferred<Record<string, unknown>>();
+        const second = deferred<Record<string, unknown>>();
+        let requests = 0;
+        const handle = makeChannel({ promptImpl: () => prompt.promise });
+        const originalExtMethod = handle.agent.extMethod.bind(handle.agent);
+        vi.spyOn(handle.agent, 'extMethod').mockImplementation(
+          (method, params) => {
+            if (method !== PROMPT_CANCEL_METHOD)
+              return originalExtMethod(method, params);
+            handle.agent.extMethodCalls.push({ method, params });
+            return ++requests === 1 ? first.promise : second.promise;
+          },
+        );
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const running = bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'work' }],
+        });
+        try {
+          await vi.waitFor(() =>
+            expect(handle.agent.promptCalls).toHaveLength(1),
+          );
+          const interrupted = bridge.cancelSession(session.sessionId, {
+            sessionId: session.sessionId,
+            _meta: { [PROMPT_CANCEL_REASON_META_KEY]: 'interrupted' },
+          });
+          await vi.waitFor(() => expect(requests).toBe(1));
+          const user =
+            action === 'remove'
+              ? Promise.resolve(
+                  bridge.removePendingPrompt(
+                    session.sessionId,
+                    bridge.getPendingPrompts(session.sessionId)[0]!.promptId,
+                  ),
+                )
+              : bridge.cancelSession(session.sessionId, {
+                  sessionId: session.sessionId,
+                  ...(userReason
+                    ? { _meta: { [PROMPT_CANCEL_REASON_META_KEY]: userReason } }
+                    : {}),
+                });
+          await vi.waitFor(() => expect(requests).toBe(2));
+          second.resolve({ cancelled: true });
+          const userResult = await user;
+          if (action === 'remove')
+            expect(userResult).toEqual({ removed: true });
+          prompt.resolve({ stopReason: 'cancelled' });
+          await running;
+          const next = bridge.sendPrompt(session.sessionId, {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: 'next' }],
+          });
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(handle.agent.promptCalls).toHaveLength(1);
+          first.resolve({ cancelled: true });
+          await interrupted;
+          await next;
+          expect(handle.agent.promptCalls).toHaveLength(2);
+          expect(
+            handle.agent.extMethodCalls
+              .filter(({ method }) => method === PROMPT_CANCEL_METHOD)
+              .map(({ params }) => params),
+          ).toEqual([
+            {
+              sessionId: session.sessionId,
+              _meta: { [PROMPT_CANCEL_REASON_META_KEY]: 'interrupted' },
+            },
+            {
+              sessionId: session.sessionId,
+              ...(userReason
+                ? { _meta: { [PROMPT_CANCEL_REASON_META_KEY]: userReason } }
+                : {}),
+            },
+          ]);
+        } finally {
+          first.resolve({ cancelled: true });
+          second.resolve({ cancelled: true });
+          prompt.resolve({ stopReason: 'cancelled' });
+          await bridge.shutdown();
+        }
+      },
+    );
+
+    it.each(['interrupted', 'cancel', 'remove'] as const)(
+      'preserves pre-dispatch cancellation intent via %s',
+      async (action) => {
+        const prompt = deferred<PromptResponse>();
+        const handle = makeChannel({ promptImpl: () => prompt.promise });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+        });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const resolveSpy = vi.spyOn(
+          SessionAttachmentStore.prototype,
+          'resolveContent',
+        );
+        const gate =
+          deferred<
+            Awaited<ReturnType<SessionAttachmentStore['resolveContent']>>
+          >();
+        resolveSpy.mockReturnValueOnce(gate.promise);
+        try {
+          const running = bridge.sendPrompt(
+            session.sessionId,
+            {
+              sessionId: session.sessionId,
+              prompt: [{ type: 'text', text: 'work' }],
+            },
+            undefined,
+            { promptId: 'infra-then-user-1' },
+          );
+          void running.catch(() => {});
+          await vi.waitFor(() =>
+            expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(1),
+          );
+          await bridge.cancelSession(session.sessionId, {
+            sessionId: session.sessionId,
+            _meta: { [PROMPT_CANCEL_REASON_META_KEY]: 'interrupted' },
+          });
+          // The signal is already aborted, so this abort cannot replace its
+          // reason; the explicit Stop must still reach the child as 'user'.
+          if (action === 'cancel') {
+            await bridge.cancelSession(session.sessionId, {
+              sessionId: session.sessionId,
+              _meta: { [PROMPT_CANCEL_REASON_META_KEY]: 'user' },
+            });
+          } else if (action === 'remove') {
+            expect(
+              bridge.removePendingPrompt(
+                session.sessionId,
+                'infra-then-user-1',
+              ),
+            ).toEqual({ removed: true });
+          }
+          gate.resolve([{ type: 'text', text: 'work' }]);
+          await vi.waitFor(() =>
+            expect(
+              handle.agent.extMethodCalls.filter(
+                ({ method }) => method === PROMPT_CANCEL_METHOD,
+              ),
+            ).toEqual([
+              {
+                method: PROMPT_CANCEL_METHOD,
+                params: {
+                  sessionId: session.sessionId,
+                  _meta: {
+                    [PROMPT_CANCEL_REASON_META_KEY]:
+                      action === 'interrupted' ? 'interrupted' : 'user',
+                  },
+                },
+              },
+            ]),
+          );
+        } finally {
+          resolveSpy.mockRestore();
+          prompt.resolve({ stopReason: 'cancelled' });
+          await bridge.shutdown();
+        }
+      },
+    );
   });
 
   describe('permission flow', () => {
     /** Spin up a bridge with a hand-driven channel; returns the bridge,
      *  session, and a function the test uses to call `requestPermission`
      *  from the agent side. */
-    async function setupForPermission(opts: Partial<BridgeOptions> = {}) {
+    async function setupForPermission(
+      opts: Partial<BridgeOptions> = {},
+      fakeAgent = new FakeAgent(),
+    ) {
       let capturedConn: AgentSideConnection | undefined;
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
-        const fakeAgent = new FakeAgent();
         // The agent side gets an AgentSideConnection; that exposes a
         // ClientSideConnection-equivalent on its `agent` callback. We need
         // to drive `requestPermission` from the agent direction — for that
@@ -19223,6 +21833,66 @@ describe('createAcpSessionBridge', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       return { bridge, session, conn: capturedConn!, handles };
     }
+
+    it.each([
+      'lifecycle close',
+      'user close',
+      'runtime stop',
+      'shutdown',
+    ] as const)(
+      'settles question intent before native %s',
+      async (operation) => {
+        let permission!: Promise<unknown>;
+        const agent = new FakeAgent({
+          extMethodImpl: async (method) => {
+            if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+              await permission;
+              return { closed: true };
+            }
+            return {};
+          },
+        });
+        const { bridge, session, conn } = await setupForPermission({}, agent);
+        try {
+          permission = conn.requestPermission({
+            sessionId: session.sessionId,
+            toolCall: {
+              toolCallId: 'question-before-close',
+              title: 'Choose an approach',
+              _meta: { qwenInteractionKind: 'user_question' },
+            },
+            options: [
+              { optionId: 'allow', name: 'Answer', kind: 'allow_once' },
+            ],
+          });
+          await vi.waitFor(() => expect(bridge.pendingPermissionCount).toBe(1));
+          if (operation === 'shutdown') {
+            await bridge.shutdown();
+          } else {
+            await bridge.closeSession(session.sessionId, undefined, {
+              ...(operation !== 'lifecycle close'
+                ? { cancelReason: 'user' as const }
+                : {}),
+              ...(operation === 'runtime stop'
+                ? { cause: 'workspace_runtime_stop' as const }
+                : {}),
+            });
+          }
+          await expect(permission).resolves.toMatchObject({
+            outcome: { outcome: 'cancelled' },
+            _meta: {
+              'qwen.daemon.permissionCancelReason':
+                operation === 'user close'
+                  ? 'agent_cancelled'
+                  : 'session_closed',
+            },
+          });
+          expect(bridge.pendingPermissionCount).toBe(0);
+        } finally {
+          await bridge.shutdown();
+        }
+      },
+    );
 
     it('disables the permission timer by default and honors an explicit timeout', async () => {
       const requestPermission = (
@@ -19462,6 +22132,66 @@ describe('createAcpSessionBridge', () => {
       subAbort.abort();
       await bridge.shutdown();
     });
+
+    it.each(['yolo', 123, undefined])(
+      'forwards only a string expected Plan execution policy (%s)',
+      async (expectedPlanExecutionMode) => {
+        const { bridge, session, conn } = await setupForPermission();
+        const subAbort = new AbortController();
+        const events = bridge
+          .subscribeEvents(session.sessionId, {
+            signal: subAbort.signal,
+          })
+          [Symbol.asyncIterator]();
+        try {
+          const pending = (
+            conn as unknown as {
+              requestPermission(p: unknown): Promise<unknown>;
+            }
+          ).requestPermission({
+            sessionId: session.sessionId,
+            toolCall: {
+              toolCallId: 'exit-plan',
+              title: 'Exit plan mode',
+              _meta: { toolName: 'exit_plan_mode' },
+            },
+            options: [
+              {
+                optionId: 'restore_previous',
+                name: 'Approve',
+                kind: 'allow_once',
+              },
+            ],
+          });
+          const event = await events.next();
+          const { requestId } = event.value!.data as { requestId: string };
+          expect(
+            bridge.respondToSessionPermission(
+              session.sessionId,
+              requestId,
+              {
+                outcome: { outcome: 'selected', optionId: 'restore_previous' },
+                expectedPlanExecutionMode,
+                answers: { '0': 'Keep answers too' },
+                ignored: true,
+              } as RequestPermissionResponse,
+              { clientId: session.clientId },
+            ),
+          ).toBe(true);
+          const response = await pending;
+          expect(response).toEqual({
+            outcome: { outcome: 'selected', optionId: 'restore_previous' },
+            answers: { '0': 'Keep answers too' },
+            ...(typeof expectedPlanExecutionMode === 'string'
+              ? { expectedPlanExecutionMode }
+              : {}),
+          });
+        } finally {
+          subAbort.abort();
+          await bridge.shutdown();
+        }
+      },
+    );
 
     it('forwards session-scoped permission answers without arbitrary metadata', async () => {
       const { bridge, session, conn } = await setupForPermission();
@@ -20155,6 +22885,324 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('keeps a detached workflow approval when a later prompt is cancelled', async () => {
+      const started = deferred<void>();
+      const finished = deferred<PromptResponse>();
+      const { bridge, session, conn } = await setupForPermission(
+        { permissionPolicy: 'designated' },
+        new FakeAgent({
+          promptImpl: () => {
+            started.resolve();
+            return finished.promise;
+          },
+          cancelImpl: () => finished.resolve({ stopReason: 'cancelled' }),
+        }),
+      );
+      const { sessionId, clientId } = session;
+      const signal = new AbortController();
+      try {
+        const events = bridge.subscribeEvents(sessionId, {
+          signal: signal.signal,
+        });
+        const followUp = bridge.sendPrompt(
+          sessionId,
+          { sessionId, prompt: [{ type: 'text', text: 'Follow-up' }] },
+          undefined,
+          { promptId: 'follow-up' },
+        );
+        void followUp.catch(() => {});
+        await started.promise;
+
+        const options = [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+        ];
+        const foreground = conn.requestPermission({
+          sessionId,
+          toolCall: { toolCallId: 'foreground', title: 'Foreground tool' },
+          options,
+        });
+        const workflowToolCallId = `workflow:${sessionId}:wf_1:wfap_1`;
+        const workflowMeta = {
+          workflowApproval: true,
+          backgroundWorkflowApproval: true,
+        };
+        const detached = conn.requestPermission({
+          sessionId,
+          _meta: { workflowOriginatorClientId: clientId },
+          toolCall: {
+            toolCallId: workflowToolCallId,
+            title: 'Workflow tool',
+            _meta: workflowMeta,
+          },
+          options,
+        });
+        const requests: BridgeEvent[] = [];
+        for await (const event of events) {
+          if (event.type !== 'permission_request') continue;
+          requests.push(event);
+          if (requests.length === 2) break;
+        }
+        expect(requests[0]?.promptId).toBe('follow-up');
+        expect(requests[1]?.promptId).toBeUndefined();
+        expect(requests[1]?.originatorClientId).toBe(clientId);
+
+        await bridge.cancelSession(sessionId);
+        await expect(foreground).resolves.toMatchObject({
+          outcome: { outcome: 'cancelled' },
+        });
+        await followUp;
+        expect(bridge.pendingPermissionCount).toBe(1);
+        expect(
+          bridge.getSessionSummary(sessionId)?.pendingInteractionCount,
+        ).toBe(1);
+
+        await conn.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: workflowToolCallId,
+            status: 'failed',
+            _meta: workflowMeta,
+          },
+        });
+        await expect(detached).resolves.toMatchObject({
+          outcome: { outcome: 'cancelled' },
+        });
+        expect(bridge.pendingPermissionCount).toBe(0);
+      } finally {
+        signal.abort();
+        finished.resolve({ stopReason: 'end_turn' });
+        await bridge.shutdown();
+      }
+    });
+
+    const requestDetachedWorkflowApproval = (
+      conn: AgentSideConnection,
+      sessionId: string,
+      clientId: string | undefined,
+      toolCallId: string,
+    ) =>
+      conn.requestPermission({
+        sessionId,
+        _meta: { workflowOriginatorClientId: clientId },
+        toolCall: {
+          toolCallId,
+          title: 'Workflow tool',
+          _meta: {
+            workflowApproval: true,
+            backgroundWorkflowApproval: true,
+          },
+        },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      });
+
+    // One client can hold a suspension per connection binding; releasing
+    // one must not lift another that is still live.
+    it('keeps detached workflow approvals suspended until every suspension of the client is released', async () => {
+      const { bridge, session, conn } = await setupForPermission({
+        permissionPolicy: 'designated',
+      });
+      const { sessionId, clientId } = session;
+      const request = (toolCallId: string) =>
+        requestDetachedWorkflowApproval(conn, sessionId, clientId, toolCallId);
+      try {
+        const resumeA = bridge.suspendClientWorkflowApprovals(
+          sessionId,
+          clientId!,
+        )!;
+        const resumeB = bridge.suspendClientWorkflowApprovals(
+          sessionId,
+          clientId!,
+        )!;
+
+        resumeA();
+        resumeA();
+        const stderrSpy = vi
+          .spyOn(process.stderr, 'write')
+          .mockImplementation(() => true);
+        try {
+          await expect(request('workflow-one-left')).resolves.toMatchObject({
+            outcome: { outcome: 'cancelled' },
+          });
+          // No permission_request is published, so the drop leaves a line.
+          expect(stderrSpy).toHaveBeenCalledWith(
+            expect.stringContaining(
+              `cancelled a background workflow approval: its launching client ${JSON.stringify(clientId)} is not connected`,
+            ),
+          );
+        } finally {
+          stderrSpy.mockRestore();
+        }
+        expect(bridge.pendingPermissionCount).toBe(0);
+
+        resumeB();
+        const delivered = request('workflow-all-released');
+        await vi.waitFor(() => expect(bridge.pendingPermissionCount).toBe(1));
+        const requestId =
+          bridge.getSessionSummary(sessionId)?.pendingInteractions?.[0]
+            ?.requestId;
+        const outcome = { outcome: 'selected' as const, optionId: 'allow' };
+        expect(
+          bridge.respondToSessionPermission(
+            sessionId,
+            requestId!,
+            { outcome },
+            { clientId },
+          ),
+        ).toBe(true);
+        await expect(delivered).resolves.toMatchObject({ outcome });
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it('keeps a foreground prompt while its detached ACP workflow approvals are suspended', async () => {
+      const started = deferred<void>();
+      const finished = deferred<PromptResponse>();
+      const { bridge, session, conn } = await setupForPermission(
+        { permissionPolicy: 'designated' },
+        new FakeAgent({
+          promptImpl: () => {
+            started.resolve();
+            return finished.promise;
+          },
+        }),
+      );
+      const { sessionId, clientId } = session;
+      const request = (toolCallId: string) =>
+        requestDetachedWorkflowApproval(conn, sessionId, clientId, toolCallId);
+      try {
+        const followUp = bridge.sendPrompt(
+          sessionId,
+          { sessionId, prompt: [{ type: 'text', text: 'Follow-up' }] },
+          undefined,
+          { clientId },
+        );
+        void followUp.catch(() => {});
+        await started.promise;
+
+        const resume = bridge.suspendClientWorkflowApprovals(
+          sessionId,
+          clientId!,
+        )!;
+        const lastEventId = bridge.getSessionLastEventId(sessionId);
+        await expect(request('workflow-late')).resolves.toMatchObject({
+          outcome: { outcome: 'cancelled' },
+        });
+        expect(bridge.getSessionLastEventId(sessionId)).toBe(lastEventId);
+        expect(bridge.pendingPermissionCount).toBe(0);
+
+        const pollingClient = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          clientId,
+        });
+        expect(pollingClient.clientId).toBe(clientId);
+        const pending = request('workflow-polling');
+        await vi.waitFor(() => expect(bridge.pendingPermissionCount).toBe(1));
+
+        await bridge.detachClient(sessionId, pollingClient.clientId);
+        await expect(pending).resolves.toMatchObject({
+          outcome: { outcome: 'cancelled' },
+        });
+        expect(bridge.pendingPermissionCount).toBe(0);
+        expect(bridge.getSessionSummary(sessionId)?.hasActivePrompt).toBe(true);
+
+        resume();
+        const resumed = request('workflow-reconnected');
+        await vi.waitFor(() => expect(bridge.pendingPermissionCount).toBe(1));
+        const requestId =
+          bridge.getSessionSummary(sessionId)?.pendingInteractions?.[0]
+            ?.requestId;
+        const outcome = { outcome: 'selected' as const, optionId: 'allow' };
+        expect(
+          bridge.respondToSessionPermission(
+            sessionId,
+            requestId!,
+            { outcome },
+            { clientId },
+          ),
+        ).toBe(true);
+        await expect(resumed).resolves.toMatchObject({ outcome });
+        finished.resolve({ stopReason: 'end_turn' });
+        await expect(followUp).resolves.toMatchObject({
+          stopReason: 'end_turn',
+        });
+      } finally {
+        finished.resolve({ stopReason: 'end_turn' });
+        await bridge.shutdown();
+      }
+    });
+
+    it.each(['designated', 'first-responder'] as const)(
+      'handles detached workflow approvals when the originator detaches under %s',
+      async (permissionPolicy) => {
+        const { bridge, session, conn } = await setupForPermission({
+          permissionPolicy,
+        });
+        const { sessionId, clientId } = session;
+        try {
+          const secondRegistration = await bridge.spawnOrAttach({
+            workspaceCwd: WS_A,
+            clientId,
+          });
+          const other = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          expect(secondRegistration.clientId).toBe(clientId);
+          expect(other.sessionId).toBe(sessionId);
+          expect(other.clientId).not.toBe(clientId);
+
+          const requestWorkflowApproval = (toolCallId: string) =>
+            requestDetachedWorkflowApproval(
+              conn,
+              sessionId,
+              clientId,
+              toolCallId,
+            );
+          const pending = requestWorkflowApproval('workflow-first');
+          await vi.waitFor(() => expect(bridge.pendingPermissionCount).toBe(1));
+
+          await bridge.detachClient(sessionId, clientId);
+          expect(bridge.pendingPermissionCount).toBe(1);
+          await bridge.detachClient(sessionId, clientId);
+
+          if (permissionPolicy === 'designated') {
+            await expect(pending).resolves.toMatchObject({
+              outcome: { outcome: 'cancelled' },
+            });
+            expect(bridge.pendingPermissionCount).toBe(0);
+            const reopened = await bridge.spawnOrAttach({
+              workspaceCwd: WS_A,
+              clientId,
+            });
+            expect(reopened.clientId).not.toBe(clientId);
+            const lastEventId = bridge.getSessionLastEventId(sessionId);
+            await expect(
+              requestWorkflowApproval('workflow-late'),
+            ).resolves.toMatchObject({ outcome: { outcome: 'cancelled' } });
+            expect(bridge.getSessionLastEventId(sessionId)).toBe(lastEventId);
+            expect(bridge.pendingPermissionCount).toBe(0);
+          } else {
+            expect(bridge.pendingPermissionCount).toBe(1);
+            const requestId =
+              bridge.getSessionSummary(sessionId)?.pendingInteractions?.[0]
+                ?.requestId;
+            expect(
+              bridge.respondToSessionPermission(
+                sessionId,
+                requestId!,
+                { outcome: { outcome: 'selected', optionId: 'allow' } },
+                { clientId: other.clientId },
+              ),
+            ).toBe(true);
+            await expect(pending).resolves.toEqual({
+              outcome: { outcome: 'selected', optionId: 'allow' },
+            });
+          }
+        } finally {
+          await bridge.shutdown();
+        }
+      },
+    );
+
     it('shutdown resolves outstanding permissions as cancelled', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -20283,18 +23331,23 @@ describe('createAcpSessionBridge', () => {
         setModelResult?: Record<string, unknown>;
       } = {},
     ) {
-      const setModelCalls: Array<{ sessionId: string; modelId: string }> = [];
+      const setModelCalls: Array<{
+        sessionId: string;
+        modelId: string;
+        _meta?: Record<string, unknown> | null;
+      }> = [];
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent();
         const augmented = new Proxy(fakeAgent, {
           get(target, prop) {
             if (prop === 'unstable_setSessionModel') {
-              return async (req: { sessionId: string; modelId: string }) => {
-                setModelCalls.push({
-                  sessionId: req.sessionId,
-                  modelId: req.modelId,
-                });
+              return async (req: {
+                sessionId: string;
+                modelId: string;
+                _meta?: Record<string, unknown> | null;
+              }) => {
+                setModelCalls.push(req);
                 if (opts.setModelImpl) await opts.setModelImpl();
                 return opts.setModelResult ?? {};
               };
@@ -20329,6 +23382,7 @@ describe('createAcpSessionBridge', () => {
         modelServiceId: 'qwen-route:v1:abcdefghijklmnop',
       });
       expect(session.attached).toBe(false);
+      expect(session.modelApplied).toBe(true);
       expect(setModelCalls).toHaveLength(1);
       expect(setModelCalls[0]?.sessionId).toBe(session.sessionId);
       expect(setModelCalls[0]?.modelId).toBe('qwen-route:v1:abcdefghijklmnop');
@@ -20357,8 +23411,29 @@ describe('createAcpSessionBridge', () => {
 
     it('does NOT call setSessionModel when modelServiceId is omitted', async () => {
       const { bridge, setModelCalls } = setup();
-      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(setModelCalls).toHaveLength(0);
+      expect(session.modelApplied).toBeUndefined();
+      await bridge.shutdown();
+    });
+
+    it('marks a scheduled-task run model as transient', async () => {
+      const { bridge, setModelCalls } = setup();
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        modelServiceId: 'qwen-max(openai)',
+        sourceType: SCHEDULED_TASK_RUN_SOURCE_TYPE,
+        sourceId: `${SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX}task-1`,
+      });
+
+      expect(session.modelApplied).toBe(true);
+      expect(setModelCalls).toEqual([
+        {
+          sessionId: session.sessionId,
+          modelId: 'qwen-max(openai)',
+          _meta: { [SESSION_MODEL_PERSIST_DEFAULT_META_KEY]: false },
+        },
+      ]);
       await bridge.shutdown();
     });
 
@@ -20372,7 +23447,9 @@ describe('createAcpSessionBridge', () => {
       // with no way to recover.
       const { bridge } = setup({
         setModelImpl: async () => {
-          throw new Error('unknown model');
+          throw new RequestError(-32603, 'Internal error', {
+            details: 'unknown model detail',
+          });
         },
       });
       const session = await bridge.spawnOrAttach({
@@ -20380,6 +23457,7 @@ describe('createAcpSessionBridge', () => {
         modelServiceId: 'definitely-not-a-real-model',
       });
       expect(session.attached).toBe(false);
+      expect(session.modelApplied).toBe(false);
       expect(bridge.sessionCount).toBe(1);
       // The model_switch_failed event must be on the bus for any
       // subscriber that subscribes with `lastEventId: 0` (replay).
@@ -20394,6 +23472,7 @@ describe('createAcpSessionBridge', () => {
       expect(first.value?.data).toMatchObject({
         sessionId: session.sessionId,
         requestedModelId: 'definitely-not-a-real-model',
+        error: 'unknown model detail',
       });
       abort.abort();
       await bridge.shutdown();
@@ -20918,6 +23997,15 @@ describe('createAcpSessionBridge', () => {
         /initializeTimeoutMs/,
       );
       expect(() => makeBridge({ initializeTimeoutMs: -1 })).toThrow(
+        /initializeTimeoutMs/,
+      );
+      expect(() => makeBridge({ initializeTimeoutMs: Number.NaN })).toThrow(
+        /initializeTimeoutMs/,
+      );
+      expect(() => makeBridge({ initializeTimeoutMs: Infinity })).toThrow(
+        /initializeTimeoutMs/,
+      );
+      expect(() => makeBridge({ initializeTimeoutMs: 2_147_483_648 })).toThrow(
         /initializeTimeoutMs/,
       );
     });
@@ -21556,6 +24644,332 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('lifts the worktree dependency list onto the live summary', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const worktree = { slug: 'wt', path: '/tmp/wt', branch: 'wt-branch' };
+
+      bridge.setSessionWorktree(session.sessionId, worktree);
+      expect(
+        bridge.getSessionSummary(session.sessionId).dependsOnSessionIds,
+      ).toBeUndefined();
+
+      bridge.setSessionWorktree(session.sessionId, {
+        ...worktree,
+        dependsOnSessionIds: ['upstream-session'],
+      });
+      expect(
+        bridge.getSessionSummary(session.sessionId).dependsOnSessionIds,
+      ).toEqual(['upstream-session']);
+      await bridge.shutdown();
+    });
+
+    it('records a start commit on a live plain entry via setSessionBaseCommit (R5-1)', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      expect(
+        bridge.getSessionSummary(session.sessionId).baseCommit,
+      ).toBeUndefined();
+      bridge.setSessionBaseCommit?.(session.sessionId, 'startsha');
+      expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
+        'startsha',
+      );
+      // Fill-only (R6-1): a second write (e.g. promoting a worktree's later
+      // creation tip on hand-back) must NOT overwrite the recorded creation
+      // start. Two distinct values pin immutability, not just presence.
+      bridge.setSessionBaseCommit?.(session.sessionId, 'latertip');
+      expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
+        'startsha',
+      );
+      // A missing entry is a no-op, not a throw.
+      bridge.setSessionBaseCommit?.('missing-session', 'startsha');
+      await bridge.shutdown();
+    });
+
+    it('captures the workspace HEAD as the start commit for a plain spawn (R5-1)', async () => {
+      const repo = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-base-commit-')),
+      );
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@e',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@e',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: gitEnv,
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      await fsp.writeFile(path.join(repo, 'a.txt'), 'a');
+      git('add', '.');
+      git('commit', '-qm', 'init');
+      const head = git('rev-parse', 'HEAD');
+      const bridge = makeBridge({
+        boundWorkspace: repo,
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        // A plain producer passes no baseCommit/branch/worktree; doSpawn must
+        // capture the workspace HEAD so the commit fallback keeps a boundary.
+        const session = await bridge.spawnOrAttach({ workspaceCwd: repo });
+        expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
+          head,
+        );
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('does not recompute the start commit when attaching after HEAD moves (R5-1 ordering)', async () => {
+      // The capture is safe only because it sits after the attach/coalesce
+      // early returns: a second spawnOrAttach attaches to the existing session
+      // and must NOT re-read the (now moved) HEAD over the recorded start.
+      const repo = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-base-attach-')),
+      );
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@e',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@e',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: gitEnv,
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      await fsp.writeFile(path.join(repo, 'a.txt'), 'a');
+      git('add', '.');
+      git('commit', '-qm', 'init');
+      const start = git('rev-parse', 'HEAD');
+      const bridge = makeBridge({
+        boundWorkspace: repo,
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: repo });
+        expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
+          start,
+        );
+        // HEAD moves past the recorded start.
+        await fsp.writeFile(path.join(repo, 'b.txt'), 'b');
+        git('add', '.');
+        git('commit', '-qm', 'later work');
+        const moved = git('rev-parse', 'HEAD');
+        expect(moved).not.toBe(start);
+        // Attaching again coalesces to the same session; the start is immutable.
+        const again = await bridge.spawnOrAttach({ workspaceCwd: repo });
+        expect(again.sessionId).toBe(session.sessionId);
+        expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
+          start,
+        );
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps the creation start S across a worktree visit and hand-back (R6-1 lifecycle)', async () => {
+      // Real bridge + real git, two distinct commits: the session starts at S,
+      // commits to T, hands off into a worktree whose creation tip is T, then
+      // hands back. The session start S must survive the whole lifecycle — the
+      // worktree meta carries T, but the fill-only promotion on hand-back must
+      // not overwrite S, and clearing the worktree must leave S as the boundary.
+      const repo = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r61-life-')),
+      );
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@e',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@e',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: gitEnv,
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      await fsp.writeFile(path.join(repo, 'a.txt'), 'a');
+      git('add', '.');
+      git('commit', '-qm', 'session start');
+      const S = git('rev-parse', 'HEAD');
+      const bridge = makeBridge({
+        boundWorkspace: repo,
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        // The session starts at S; the pre-handoff work T is committed AFTER
+        // creation, so the recorded start must stay S even though HEAD moves.
+        const session = await bridge.spawnOrAttach({ workspaceCwd: repo });
+        expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(S);
+        await fsp.writeFile(path.join(repo, 'b.txt'), 'b');
+        git('add', '.');
+        git('commit', '-qm', 'pre-handoff work');
+        const T = git('rev-parse', 'HEAD');
+        expect(T).not.toBe(S);
+        // Hand off into a worktree created at the current tip T.
+        bridge.setSessionWorktree(session.sessionId, {
+          slug: 'wt',
+          path: path.join(repo, '.wt'),
+          branch: '',
+          baseCommit: T,
+          baseBranch: 'main',
+        });
+        const inWorktree = bridge.getSessionSummary(session.sessionId);
+        expect(inWorktree.baseCommit).toBe(S);
+        expect(inWorktree.worktree?.baseCommit).toBe(T);
+        // Hand back: promote the worktree base (fill-only) then clear the meta.
+        bridge.setSessionBaseCommit?.(session.sessionId, T);
+        bridge.clearSessionWorktree?.(session.sessionId);
+        const backLocal = bridge.getSessionSummary(session.sessionId);
+        expect(backLocal.worktree).toBeUndefined();
+        expect(backLocal.baseCommit).toBe(S);
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('does not promote over a branch session recorded start (R7-1)', async () => {
+      // A branch session records its start on branch.baseCommit and has no
+      // top-level value. The fill-only guard must treat that as already
+      // recorded: hand-back promotes the worktree tip T, but the top-level
+      // field must stay undefined so the summary-first hook falls through to
+      // branch.baseCommit S (installing T top-level would empty the window).
+      const repo = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r71-branch-')),
+      );
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@e',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@e',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: gitEnv,
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      await fsp.writeFile(path.join(repo, 'a.txt'), 'a');
+      git('add', '.');
+      git('commit', '-qm', 'session start');
+      const S = git('rev-parse', 'HEAD');
+      await fsp.writeFile(path.join(repo, 'b.txt'), 'b');
+      git('add', '.');
+      git('commit', '-qm', 'pre-handoff work');
+      const T = git('rev-parse', 'HEAD');
+      const bridge = makeBridge({
+        boundWorkspace: repo,
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({
+          workspaceCwd: repo,
+          branch: { name: 'feat', baseBranch: 'main', baseCommit: S },
+        });
+        const created = bridge.getSessionSummary(session.sessionId);
+        expect(created.baseCommit).toBeUndefined();
+        expect(created.branch?.baseCommit).toBe(S);
+        bridge.setSessionWorktree(session.sessionId, {
+          slug: 'wt',
+          path: path.join(repo, '.wt'),
+          branch: '',
+          baseCommit: T,
+          baseBranch: 'main',
+        });
+        bridge.setSessionBaseCommit?.(session.sessionId, T);
+        bridge.clearSessionWorktree?.(session.sessionId);
+        const back = bridge.getSessionSummary(session.sessionId);
+        expect(back.baseCommit).toBeUndefined();
+        expect(back.branch?.baseCommit).toBe(S);
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    it('still fills the boundary for a worktree-created session on hand-back (R7-1 constraint)', async () => {
+      // A worktree-created session has only worktree.baseCommit (no top-level,
+      // no branch). The guard must NOT gate on worktree.baseCommit (this runs
+      // before clearSessionWorktree), so the promotion still fills its boundary.
+      const repo = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r71-wt-')),
+      );
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@e',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@e',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          encoding: 'utf8',
+          env: gitEnv,
+        }).trim();
+      git('init', '-q', '-b', 'main');
+      await fsp.writeFile(path.join(repo, 'a.txt'), 'a');
+      git('add', '.');
+      git('commit', '-qm', 'session start');
+      const S = git('rev-parse', 'HEAD');
+      const bridge = makeBridge({
+        boundWorkspace: repo,
+        channelFactory: async () => makeChannel().channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({
+          workspaceCwd: repo,
+          worktree: {
+            slug: 'wt',
+            path: path.join(repo, '.wt'),
+            branch: '',
+            baseCommit: S,
+            baseBranch: 'main',
+          },
+        });
+        const created = bridge.getSessionSummary(session.sessionId);
+        expect(created.baseCommit).toBeUndefined();
+        expect(created.worktree?.baseCommit).toBe(S);
+        bridge.setSessionBaseCommit?.(session.sessionId, S);
+        bridge.clearSessionWorktree?.(session.sessionId);
+        const back = bridge.getSessionSummary(session.sessionId);
+        expect(back.worktree).toBeUndefined();
+        expect(back.baseCommit).toBe(S);
+      } finally {
+        await bridge.shutdown();
+        await fsp.rm(repo, { recursive: true, force: true });
+      }
+    });
+
     it('advances on a persisted-only branch without a live registration', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -21928,14 +25342,18 @@ describe('createAcpSessionBridge', () => {
           [DAEMON_OWNED_STANDALONE_CREATION_KEY]: true,
         },
       });
-      await expect(
+      expect(() =>
         bridge.sendPrompt(sessionId, {
           sessionId,
           prompt: [{ type: 'text', text: 'must remain held' }],
         }),
-      ).rejects.toMatchObject({
-        data: { errorKind: 'working_directory_missing' },
-      });
+      ).toThrow(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            errorKind: 'working_directory_missing',
+          }),
+        }),
+      );
 
       await bridge.shutdown();
     });
@@ -22052,8 +25470,16 @@ describe('createAcpSessionBridge', () => {
         modelServiceId: 'standalone-model',
       });
 
+      // The wire now carries an explicit persistDefault; `true` is the value
+      // the agent used to imply by omission. The standalone session stays
+      // session-scoped because the agent forces persistDefault off for a
+      // reserved standalone source, and the bridge skips the broadcast below.
       expect(setModelCalls).toEqual([
-        { sessionId, modelId: 'standalone-model' },
+        {
+          sessionId,
+          modelId: 'standalone-model',
+          _meta: { [SESSION_MODEL_PERSIST_DEFAULT_META_KEY]: true },
+        },
       ]);
       const abort = new AbortController();
       const iterator = bridge
@@ -22163,6 +25589,177 @@ describe('createAcpSessionBridge', () => {
       );
 
       await bridge.shutdown();
+    });
+
+    it.each([
+      [{ persisted: false }, 'negative_ack'],
+      [
+        { persisted: false, reason: 'recording_unavailable' },
+        'recording_unavailable',
+      ],
+      [
+        { persisted: false, reason: 'write_not_confirmed' },
+        'write_not_confirmed',
+      ],
+      [{ persisted: false, reason: 'SECRET_REASON' }, 'unknown'],
+      [{ persisted: 'SECRET_ACK' }, 'invalid_ack'],
+      [null, 'invalid_ack'],
+      [
+        new Error('SECRET_RPC', { cause: { token: 'SECRET_TOKEN' } }),
+        'rpc_rejected',
+      ],
+    ])(
+      'safely classifies source persistence response %j as %s',
+      async (result, reason) => {
+        const onDiagnosticLine = vi.fn();
+        const handle = makeChannel({
+          extMethodImpl: async (method) => {
+            if (method !== SERVE_CONTROL_EXT_METHODS.sessionSource) return {};
+            if (result instanceof Error) throw result;
+            return result as Record<string, unknown>;
+          },
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          onDiagnosticLine,
+        });
+        try {
+          const session = await bridge.spawnOrAttach({
+            workspaceCwd: WS_A,
+            sessionScope: 'thread',
+            sourceType: 'scheduled_task',
+            sourceId: 'SECRET_SOURCE',
+          });
+          expect(session.sourcePersisted).toBe(false);
+          const failures = onDiagnosticLine.mock.calls.filter(([line]) =>
+            line.includes('source_persistence_failed'),
+          );
+          expect(failures).toEqual([
+            [
+              `qwen serve: source_persistence_failed sessionId=${session.sessionId} reason=${reason} sourcePersisted=false`,
+              'warn',
+            ],
+          ]);
+          expect(JSON.stringify(failures)).not.toContain('SECRET_');
+        } finally {
+          await bridge.shutdown();
+        }
+      },
+    );
+
+    it.each(['rpc_timeout', 'transport_closed'] as const)(
+      'classifies actual source transport failure %s',
+      async (reason) => {
+        const sourceStarted = deferred<void>();
+        const sourceReply = deferred<Record<string, unknown>>();
+        const handle = makeChannel({
+          extMethodImpl: async (method) => {
+            if (method !== SERVE_CONTROL_EXT_METHODS.sessionSource) return {};
+            sourceStarted.resolve();
+            return sourceReply.promise;
+          },
+        });
+        const onDiagnosticLine = vi.fn();
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          initializeTimeoutMs: 500,
+          onDiagnosticLine,
+        });
+        try {
+          const pending = bridge.spawnOrAttach({
+            workspaceCwd: WS_A,
+            sourceType: 'scheduled_task',
+          });
+          const result = pending.catch((error: unknown) => error);
+          await sourceStarted.promise;
+          if (reason === 'transport_closed')
+            handle.crash({ exitCode: 1, signalCode: null });
+          await result;
+          expect(
+            onDiagnosticLine.mock.calls.filter(([line]) =>
+              line.includes('source_persistence_failed'),
+            ),
+          ).toEqual([
+            [
+              expect.stringContaining(`reason=${reason} sourcePersisted=false`),
+              'warn',
+            ],
+          ]);
+        } finally {
+          sourceReply.resolve({ persisted: false });
+          await bridge.shutdown();
+        }
+      },
+    );
+
+    it.each(['load', 'resume', 'live-backfill'] as const)(
+      'correlates source failures on %s without logging source payloads',
+      async (mode) => {
+        const onDiagnosticLine = vi.fn();
+        const handle = makeChannel({
+          extMethodImpl: async (method) =>
+            method === SERVE_CONTROL_EXT_METHODS.sessionSource
+              ? { persisted: false, reason: 'write_not_confirmed' }
+              : {},
+        });
+        const bridge = makeBridge({
+          channelFactory: async () => handle.channel,
+          onDiagnosticLine,
+        });
+        try {
+          const sessionId =
+            mode === 'live-backfill'
+              ? (await bridge.spawnOrAttach({ workspaceCwd: WS_A })).sessionId
+              : `source-${mode}`;
+          const request = {
+            sessionId,
+            workspaceCwd: WS_A,
+            sourceType: 'channel',
+            sourceId: 'SECRET_SOURCE',
+          };
+          const restored = await (mode === 'load'
+            ? bridge.loadSession(request)
+            : bridge.resumeSession(request));
+          expect(restored.sourcePersisted).toBe(false);
+          const failures = onDiagnosticLine.mock.calls.filter(([line]) =>
+            line.includes('source_persistence_failed'),
+          );
+          expect(failures).toEqual([
+            [
+              `qwen serve: source_persistence_failed sessionId=${sessionId} reason=write_not_confirmed sourcePersisted=false`,
+              'warn',
+            ],
+          ]);
+          expect(JSON.stringify(failures)).not.toContain('SECRET_SOURCE');
+        } finally {
+          await bridge.shutdown();
+        }
+      },
+    );
+
+    it('keeps source persistence booleans when the diagnostic callback throws', async () => {
+      const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionSource
+            ? { persisted: false }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        onDiagnosticLine: () => {
+          throw new Error('sink failed');
+        },
+      });
+      try {
+        await expect(
+          bridge.spawnOrAttach({
+            workspaceCwd: WS_A,
+            sourceType: 'scheduled_task',
+          }),
+        ).resolves.toMatchObject({ sourcePersisted: false });
+      } finally {
+        await bridge.shutdown();
+      }
     });
 
     it('persists and returns source metadata in status and list summaries', async () => {
@@ -22441,7 +26038,12 @@ describe('createAcpSessionBridge', () => {
 
     it('carries persisted source metadata into ACP session restore', async () => {
       for (const action of ['load', 'resume'] as const) {
-        const handle = makeChannel();
+        const handle = makeChannel({
+          extMethodImpl: async (method) =>
+            method === SERVE_CONTROL_EXT_METHODS.sessionSource
+              ? { persisted: true }
+              : {},
+        });
         const bridge = makeBridge({
           channelFactory: async () => handle.channel,
         });
@@ -22452,24 +26054,145 @@ describe('createAcpSessionBridge', () => {
           sourceId: 'dingtalk-main',
         };
 
-        if (action === 'load') {
-          await bridge.loadSession(request);
-        } else {
-          await bridge.resumeSession(request);
-        }
+        const restored =
+          action === 'load'
+            ? await bridge.loadSession(request)
+            : await bridge.resumeSession(request);
 
         const call =
           action === 'load'
             ? handle.agent.loadSessionCalls[0]
             : handle.agent.resumeSessionCalls[0];
+        expect(restored).toMatchObject({
+          sourceType: 'channel',
+          sourceId: 'dingtalk-main',
+          sourcePersisted: true,
+        });
         expect(call?._meta).toMatchObject({
           [SESSION_SOURCE_META_KEY]: {
             sourceType: 'channel',
             sourceId: 'dingtalk-main',
           },
         });
+        expect(handle.agent.extMethodCalls).toContainEqual({
+          method: SERVE_CONTROL_EXT_METHODS.sessionSource,
+          params: {
+            sessionId: request.sessionId,
+            sourceType: 'channel',
+            sourceId: 'dingtalk-main',
+          },
+        });
         await bridge.shutdown();
       }
+    });
+
+    it('backfills missing source metadata when restoring an existing entry', async () => {
+      const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionSource
+            ? { persisted: true }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+
+      const restored = await bridge.resumeSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+
+      expect(restored).toMatchObject({
+        sessionId: session.sessionId,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+        sourcePersisted: true,
+      });
+      expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionSource,
+        params: {
+          sessionId: session.sessionId,
+          sourceType: 'channel',
+          sourceId: 'dingtalk-main',
+        },
+      });
+
+      await bridge.shutdown();
+    });
+
+    it('rejects an existing-entry restore when the channel exits during source persistence', async () => {
+      const sourceStarted = deferred<void>();
+      const sourceRelease = deferred<Record<string, unknown>>();
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionSource) {
+            sourceStarted.resolve();
+            return sourceRelease.promise;
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+
+      const restoring = bridge.resumeSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+      await sourceStarted.promise;
+      handle.crash();
+
+      await expect(restoring).rejects.toThrow(SessionNotFoundError);
+      sourceRelease.resolve({ persisted: false });
+      await bridge.shutdown();
+    });
+
+    it('rejects a cold restore when the channel exits during source persistence', async () => {
+      const sourceStarted = deferred<void>();
+      const sourceRelease = deferred<Record<string, unknown>>();
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionSource) {
+            sourceStarted.resolve();
+            return sourceRelease.promise;
+          }
+          return {};
+        },
+        resumeSessionImpl: () => ({}),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      const restoring = bridge.resumeSession({
+        sessionId: 'restore-source-channel-exit',
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+      await sourceStarted.promise;
+      handle.crash();
+
+      await expect(restoring).rejects.toThrow(SessionNotFoundError);
+      sourceRelease.resolve({ persisted: false });
+      await bridge.shutdown();
     });
 
     it('does not replace the source when single scope attaches', async () => {
@@ -22497,26 +26220,117 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
-    it('passes source metadata in the resume request without a second control call', async () => {
+    it('does not replace an existing source when restore requests a new one', async () => {
       const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionSource
+            ? { persisted: false }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const first = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sourceType: 'scheduled_task',
+        sourceId: 'task-1',
+      });
+
+      const restored = await bridge.resumeSession({
+        sessionId: first.sessionId,
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+
+      expect(restored).toMatchObject({
+        sessionId: first.sessionId,
+        sourceType: 'scheduled_task',
+        sourceId: 'task-1',
+      });
+      expect(bridge.getSessionSummary(first.sessionId)).toMatchObject({
+        sourceType: 'scheduled_task',
+        sourceId: 'task-1',
+      });
+      expect(handle.agent.extMethodCalls).not.toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionSource,
+        params: {
+          sessionId: first.sessionId,
+          sourceType: 'channel',
+          sourceId: 'dingtalk-main',
+        },
+      });
+
+      await bridge.shutdown();
+    });
+
+    it('keeps restore live-only when source persistence fails', async () => {
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionSource) {
+            throw new Error('persist failed');
+          }
+          return {};
+        },
         resumeSessionImpl: () => ({}),
       });
       const bridge = makeBridge({
         channelFactory: async () => handle.channel,
       });
 
-      await bridge.resumeSession({
+      const restored = await bridge.resumeSession({
+        sessionId: 'restore-source-failed',
+        workspaceCwd: WS_A,
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+
+      expect(restored).toMatchObject({
+        sessionId: 'restore-source-failed',
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+        sourcePersisted: false,
+      });
+      expect(bridge.getSessionSummary('restore-source-failed')).toMatchObject({
+        sourceType: 'channel',
+        sourceId: 'dingtalk-main',
+      });
+
+      await bridge.shutdown();
+    });
+
+    it('persists source metadata after resume restores a session', async () => {
+      const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionSource
+            ? { persisted: true }
+            : {},
+        resumeSessionImpl: () => ({}),
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      const restored = await bridge.resumeSession({
         sessionId: 'persisted-live-session',
         workspaceCwd: WS_A,
         sourceType: 'default',
         sourceId: 'realtime_voice:p1:h1:a1:call-1',
       });
 
-      expect(handle.agent.extMethodCalls).not.toContainEqual(
-        expect.objectContaining({
-          method: SERVE_CONTROL_EXT_METHODS.sessionSource,
-        }),
-      );
+      expect(restored).toMatchObject({
+        sourceType: 'default',
+        sourceId: 'realtime_voice:p1:h1:a1:call-1',
+        sourcePersisted: true,
+      });
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionSource,
+        params: {
+          sessionId: 'persisted-live-session',
+          sourceType: 'default',
+          sourceId: 'realtime_voice:p1:h1:a1:call-1',
+        },
+      });
       expect(handle.agent.resumeSessionCalls[0]?._meta).toEqual({
         [SESSION_SOURCE_META_KEY]: {
           sourceType: 'default',
@@ -22554,6 +26368,35 @@ describe('createAcpSessionBridge', () => {
           model: 'qwen3.5-omni-plus-realtime',
         },
       });
+      await bridge.shutdown();
+    });
+
+    it('forwards daemon-side model usage to the owning ACP child', async () => {
+      const handle = makeChannel();
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const usage = {
+        model: 'qwen3.5-omni-plus-realtime',
+        source: 'live' as const,
+        inputTokens: 485,
+        outputTokens: 184,
+        cachedTokens: 0,
+        totalTokens: 669,
+        durationMs: 2306,
+      };
+
+      await bridge.recordSessionModelUsage(session.sessionId, usage);
+
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionModelUsage,
+        params: { sessionId: session.sessionId, ...usage },
+      });
+      await expect(
+        bridge.recordSessionModelUsage('missing-session', usage),
+      ).rejects.toThrow();
       await bridge.shutdown();
     });
   });
@@ -23073,6 +26916,19 @@ describe('createAcpSessionBridge', () => {
           { clientId: 'client-not-issued' },
         ),
       ).rejects.toBeInstanceOf(InvalidClientIdError);
+      await expect(
+        bridge.cancelSessionTask(session.sessionId, 'task-1', 'workflow', {
+          clientId: 'client-not-issued',
+        }),
+      ).rejects.toBeInstanceOf(InvalidClientIdError);
+      await expect(
+        bridge.controlSessionWorkflowTask(
+          session.sessionId,
+          'task-1',
+          'rerun',
+          { clientId: 'client-not-issued' },
+        ),
+      ).rejects.toBeInstanceOf(InvalidClientIdError);
       await bridge.shutdown();
     });
 
@@ -23189,6 +27045,7 @@ describe('createAcpSessionBridge', () => {
         exitCode: 0,
         output: 'hello\n',
         aborted: false,
+        timedOut: false,
       });
       expect(shellSpy).toHaveBeenCalledTimes(1);
       expect(shellSpy).toHaveBeenCalledWith(
@@ -23252,6 +27109,7 @@ describe('createAcpSessionBridge', () => {
         exitCode: 0,
         output: 'done\n',
         aborted: false,
+        timedOut: false,
       });
       await bridge.shutdown();
       shellSpy.mockRestore();
@@ -23366,6 +27224,67 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    it('fences both queued and new shell requests while a session closes', async () => {
+      const shellSpy = mockShellExecute();
+      const cd = deferred<{
+        previousCwd: string;
+        newCwd: string;
+        warnings: string[];
+      }>();
+      const close = deferred<{ closed: true }>();
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionCd) return cd.promise;
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+            return close.promise;
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        sessionShellCommandEnabled: true,
+        channelFactory: async () => handle.channel,
+      });
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const context = { clientId: session.clientId };
+        const cwdChange = bridge.changeSessionCwd(session.sessionId, {
+          path: WS_B,
+        });
+        const queued = bridge.executeShellCommand(
+          session.sessionId,
+          'echo queued',
+          undefined,
+          context,
+        );
+        void queued.catch(() => undefined);
+        const closing = bridge.closeSession(session.sessionId, undefined, {
+          forDeletion: true,
+        });
+        void closing.catch(() => undefined);
+
+        await expect(
+          bridge.executeShellCommand(
+            session.sessionId,
+            'echo new',
+            undefined,
+            context,
+          ),
+        ).rejects.toMatchObject({ code: 'session_closing' });
+        cd.resolve({ previousCwd: WS_A, newCwd: WS_B, warnings: [] });
+        await cwdChange;
+        await expect(queued).rejects.toMatchObject({ code: 'session_closing' });
+        expect(shellSpy).not.toHaveBeenCalled();
+        close.resolve({ closed: true });
+        await closing;
+      } finally {
+        cd.resolve({ previousCwd: WS_A, newCwd: WS_B, warnings: [] });
+        close.resolve({ closed: true });
+        await bridge.shutdown();
+        shellSpy.mockRestore();
+      }
+    });
+
     it('executes direct shell in previous cwd when a pending cd fails', async () => {
       const shellSpy = mockShellExecute();
       const cdResult = deferred<{
@@ -23466,6 +27385,7 @@ describe('createAcpSessionBridge', () => {
         exitCode: null,
         output: '',
         aborted: true,
+        timedOut: false,
       });
       expect(shellSpy).not.toHaveBeenCalled();
 
@@ -23475,6 +27395,327 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
   });
+
+  it('preserves DAC plan policies through controls, notifications and reconnect snapshots', async () => {
+    let currentMode = 'plan';
+    let planExecutionMode: string | undefined = 'yolo';
+    let reconcileMode: string | undefined;
+    let connection: AgentSideConnection;
+    const controls: Array<Record<string, unknown>> = [];
+    const factory: ChannelFactory = async () => {
+      const { clientStream, agentStream } = createInMemoryChannel();
+      const modes = () => ({
+        currentModeId: currentMode,
+        availableModes: [],
+        _meta: { planExecutionMode },
+      });
+      const agent = new FakeAgent({
+        newSessionImpl: (params) =>
+          Promise.resolve({ sessionId: `sess:${params.cwd}`, modes: modes() }),
+        extMethodImpl: (method, params) => {
+          if (method === SERVE_STATUS_EXT_METHODS.sessionContext) {
+            if (reconcileMode) {
+              planExecutionMode = reconcileMode;
+              reconcileMode = undefined;
+            }
+            return Promise.resolve({ state: { modes: modes() } });
+          }
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionApprovalMode) {
+            const control = params as Record<string, unknown>;
+            controls.push(control);
+            const previous = currentMode;
+            currentMode = control['planMode']
+              ? 'plan'
+              : String(control['mode']);
+            planExecutionMode = control['planMode']
+              ? String(control['mode'])
+              : undefined;
+            return Promise.resolve({
+              previous,
+              current: currentMode,
+              planExecutionMode,
+            });
+          }
+          return Promise.resolve({});
+        },
+      });
+      connection = new AgentSideConnection(() => agent as Agent, agentStream);
+      return {
+        stream: clientStream,
+        exited: new Promise<
+          | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+          | undefined
+        >(() => {}),
+        kill: async () => {},
+        killSync: () => {},
+      };
+    };
+    const bridge = makeBridge({ channelFactory: factory });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const abort = new AbortController();
+    const events = bridge
+      .subscribeEvents(session.sessionId, {
+        snapshot: true,
+        signal: abort.signal,
+      })
+      [Symbol.asyncIterator]();
+    const nextMode = async () => {
+      for (;;) {
+        const event = await events.next();
+        if (event.done) throw new Error('Mode stream ended');
+        if (event.value.type === 'approval_mode_changed')
+          return event.value.data;
+      }
+    };
+    try {
+      expect((await events.next()).value?.data).toMatchObject({
+        currentApprovalMode: 'plan',
+        planExecutionMode: 'yolo',
+      });
+      expect(bridge.getDaemonStatusSnapshot().sessions[0]).toMatchObject({
+        currentApprovalMode: 'plan',
+        planExecutionMode: 'yolo',
+      });
+      await expect(
+        bridge.setSessionApprovalMode(session.sessionId, ApprovalMode.DEFAULT, {
+          persist: false,
+          planMode: true,
+        }),
+      ).resolves.toMatchObject({ mode: 'plan', planExecutionMode: 'default' });
+      expect(controls).toEqual([
+        { sessionId: session.sessionId, mode: 'default', planMode: true },
+      ]);
+      expect(await nextMode()).toMatchObject({
+        next: 'plan',
+        planExecutionMode: 'default',
+      });
+      const reconnect = bridge
+        .subscribeEvents(session.sessionId, {
+          snapshot: true,
+          signal: abort.signal,
+        })
+        [Symbol.asyncIterator]();
+      expect((await reconnect.next()).value?.data).toMatchObject({
+        currentApprovalMode: 'plan',
+        planExecutionMode: 'default',
+      });
+      reconcileMode = 'yolo';
+      await bridge.setSessionApprovalMode(
+        session.sessionId,
+        ApprovalMode.DEFAULT,
+        {
+          persist: false,
+          planMode: true,
+        },
+      );
+      expect(await nextMode()).toMatchObject({
+        next: 'plan',
+        planExecutionMode: 'default',
+      });
+      expect(await nextMode()).toMatchObject({
+        next: 'plan',
+        planExecutionMode: 'yolo',
+      });
+      await connection!.extNotification('qwen/notify/session/mode-update', {
+        v: 1,
+        sessionId: session.sessionId,
+        currentModeId: 'plan',
+        planExecutionMode: 'auto-edit',
+      });
+      expect(await nextMode()).toMatchObject({
+        next: 'plan',
+        planExecutionMode: 'auto-edit',
+      });
+      expect(bridge.getDaemonStatusSnapshot().sessions[0]).toMatchObject({
+        currentApprovalMode: 'plan',
+        planExecutionMode: 'auto-edit',
+      });
+      await bridge.setSessionApprovalMode(
+        session.sessionId,
+        ApprovalMode.AUTO_EDIT,
+        {
+          persist: false,
+          planMode: false,
+        },
+      );
+      const exited = await nextMode();
+      expect(exited).toMatchObject({ next: 'auto-edit' });
+      expect(exited).not.toHaveProperty('planExecutionMode');
+      expect(bridge.getDaemonStatusSnapshot().sessions[0]).toMatchObject({
+        currentApprovalMode: 'auto-edit',
+      });
+      expect(bridge.getDaemonStatusSnapshot().sessions[0]).not.toHaveProperty(
+        'planExecutionMode',
+      );
+    } finally {
+      abort.abort();
+      await bridge.shutdown();
+    }
+  });
+
+  it.each([true, false, undefined])(
+    'keeps peer Plan and execution state unchanged when persisting approval mode with planMode=%s',
+    async (planMode) => {
+      const modesById = new Map<
+        string,
+        {
+          currentModeId: string;
+          availableModes: [];
+          _meta: { planExecutionMode: string | undefined };
+        }
+      >();
+      const factory: ChannelFactory = async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        const agent = new FakeAgent({
+          newSessionImpl: () => {
+            const index = modesById.size;
+            const sessionId = `dac-persist-${index}`;
+            const modes = {
+              currentModeId: index === 1 ? 'plan' : 'auto-edit',
+              availableModes: [] as [],
+              _meta: { planExecutionMode: index === 1 ? 'default' : undefined },
+            };
+            modesById.set(sessionId, modes);
+            return Promise.resolve({ sessionId, modes });
+          },
+          extMethodImpl: (method, params) => {
+            const control = params as Record<string, unknown>;
+            const modes = modesById.get(String(control['sessionId']));
+            if (method === SERVE_STATUS_EXT_METHODS.sessionContext)
+              return Promise.resolve({ state: { modes } });
+            if (
+              method === SERVE_CONTROL_EXT_METHODS.sessionApprovalMode &&
+              modes
+            ) {
+              const previous = modes.currentModeId;
+              modes.currentModeId = control['planMode']
+                ? 'plan'
+                : String(control['mode']);
+              modes._meta.planExecutionMode = control['planMode']
+                ? String(control['mode'])
+                : undefined;
+              return Promise.resolve({
+                previous,
+                current: modes.currentModeId,
+                planExecutionMode: modes._meta.planExecutionMode,
+              });
+            }
+            return Promise.resolve({});
+          },
+        });
+        new AgentSideConnection(() => agent as Agent, agentStream);
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+      const persistApprovalMode = vi.fn(async () => {});
+      const bridge = makeBridge({
+        channelFactory: factory,
+        persistApprovalMode,
+      });
+      const sessions = [];
+      for (let index = 0; index < 3; index++) {
+        sessions.push(
+          await bridge.spawnOrAttach({
+            workspaceCwd: WS_A,
+            sessionScope: 'thread',
+          }),
+        );
+      }
+      expect(new Set(sessions.map((session) => session.sessionId)).size).toBe(
+        3,
+      );
+      const abort = new AbortController();
+      // Collect EVERY frame, not just approval_mode_changed: the workspace
+      // notice must fire for every planMode variant, so narrowing the
+      // broadcast condition back to `planMode === undefined` has to go red.
+      const busEvents: Array<Array<{ type: string; data: unknown }>> = [
+        [],
+        [],
+        [],
+      ];
+      const collecting = sessions.map(async (session, index) => {
+        for await (const event of bridge.subscribeEvents(session.sessionId, {
+          signal: abort.signal,
+        })) {
+          busEvents[index]!.push({ type: event.type, data: event.data });
+        }
+      });
+      const modeEventsOf = (index: number) =>
+        busEvents[index]!.filter((e) => e.type === 'approval_mode_changed');
+      const noticesOf = (index: number) =>
+        busEvents[index]!.filter((e) => e.type === 'settings_changed');
+      try {
+        await expect(
+          bridge.setSessionApprovalMode(
+            sessions[0]!.sessionId,
+            ApprovalMode.YOLO,
+            { planMode, persist: true },
+          ),
+        ).resolves.toMatchObject({
+          mode: planMode ? 'plan' : 'yolo',
+          persisted: true,
+        });
+        expect(persistApprovalMode).toHaveBeenCalledWith(
+          WS_A,
+          ApprovalMode.YOLO,
+        );
+        for (const index of [1, 2]) {
+          const snapshot = bridge
+            .subscribeEvents(sessions[index]!.sessionId, {
+              snapshot: true,
+              signal: abort.signal,
+            })
+            [Symbol.asyncIterator]();
+          const event = (await snapshot.next()).value;
+          expect(event?.type).toBe('session_snapshot');
+          expect(event?.data).toMatchObject({
+            currentApprovalMode: index === 1 ? 'plan' : 'auto-edit',
+          });
+          if (index === 1)
+            expect(event?.data).toMatchObject({ planExecutionMode: 'default' });
+          else expect(event?.data).not.toHaveProperty('planExecutionMode');
+        }
+        await vi.waitFor(() => {
+          expect(modeEventsOf(0)).toHaveLength(1);
+          for (let index = 0; index < 3; index++)
+            expect(noticesOf(index)).toHaveLength(1);
+        });
+        expect(modeEventsOf(0)[0]!.data).toMatchObject({
+          next: planMode ? 'plan' : 'yolo',
+          persisted: true,
+        });
+        if (planMode)
+          expect(modeEventsOf(0)[0]!.data).toMatchObject({
+            planExecutionMode: 'yolo',
+          });
+        else
+          expect(modeEventsOf(0)[0]!.data).not.toHaveProperty(
+            'planExecutionMode',
+          );
+        // The notice carries the REQUESTED mode, not `response.current`
+        // (which is 'plan' on the planMode legs).
+        for (let index = 0; index < 3; index++) {
+          expect(noticesOf(index)[0]!.data).toEqual({
+            key: 'tools.approvalMode',
+            value: 'yolo',
+          });
+        }
+        expect(modeEventsOf(1)).toEqual([]);
+        expect(modeEventsOf(2)).toEqual([]);
+      } finally {
+        abort.abort();
+        await Promise.all(collecting);
+        await bridge.shutdown();
+      }
+    },
+  );
 
   describe('setSessionApprovalMode (#4175 Wave 4 PR 17)', () => {
     /**
@@ -23842,6 +28083,178 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('invalidates a captured approval-mode guard only for the changing session', async () => {
+      let markChangeStarted!: () => void;
+      const changeStarted = new Promise<void>((resolve) => {
+        markChangeStarted = resolve;
+      });
+      let finishChange!: () => void;
+      const changeFinished = new Promise<void>((resolve) => {
+        finishChange = resolve;
+      });
+      const { channel, agent } = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method !== 'qwen/control/session/approval_mode') return {};
+          markChangeStarted();
+          await changeFinished;
+          return { previous: 'default', current: 'yolo' };
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => channel,
+        persistApprovalMode: async () => {},
+      });
+      onTestFinished(() => bridge.shutdown());
+      const { sessionId } = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const peer = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const guard = bridge.captureSessionApprovalModeGuard(sessionId);
+      const peerGuard = bridge.captureSessionApprovalModeGuard(peer.sessionId);
+      const request = {
+        sessionId,
+        prompt: [{ type: 'text' as const, text: 'hello' }],
+      };
+      const modeChanged = 'The session approval mode changed during delegation';
+
+      const change = bridge.setSessionApprovalMode(
+        sessionId,
+        ApprovalMode.YOLO,
+        {
+          persist: true,
+        },
+      );
+      try {
+        await changeStarted;
+        expect(() => bridge.captureSessionApprovalModeGuard(sessionId)).toThrow(
+          modeChanged,
+        );
+        await expect(
+          bridge.sendPrompt(sessionId, request, undefined, {
+            assertCanDispatch: guard,
+          }),
+        ).rejects.toThrow(modeChanged);
+        expect(agent.promptCalls).toEqual([]);
+      } finally {
+        finishChange();
+      }
+
+      await expect(change).resolves.toMatchObject({ persisted: true });
+      expect(guard).toThrow(modeChanged);
+      expect(peerGuard).not.toThrow();
+      const freshGuard = bridge.captureSessionApprovalModeGuard(sessionId);
+      await expect(
+        bridge.sendPrompt(sessionId, request, undefined, {
+          assertCanDispatch: freshGuard,
+        }),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+    });
+
+    it('invalidates delegation guards when the ACP channel reloads settings', async () => {
+      let markReloadStarted!: () => void;
+      let finishReload!: () => void;
+      const started = new Promise<void>(
+        (resolve) => (markReloadStarted = resolve),
+      );
+      const pending = new Promise<void>((resolve) => (finishReload = resolve));
+      const { channel, agent } = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceReload) {
+            markReloadStarted();
+            await pending;
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => channel });
+      onTestFinished(() => bridge.shutdown());
+      const { sessionId } = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const guard = bridge.captureSessionApprovalModeGuard(sessionId);
+      const reload = bridge.invokeWorkspaceCommand(
+        SERVE_CONTROL_EXT_METHODS.workspaceReload,
+        { cwd: WS_A },
+      );
+      const modeChanged = 'The session approval mode changed during delegation';
+      const request = {
+        sessionId,
+        prompt: [{ type: 'text' as const, text: 'hello' }],
+      };
+      try {
+        await started;
+        expect(guard).toThrow(modeChanged);
+        expect(() => bridge.captureSessionApprovalModeGuard(sessionId)).toThrow(
+          modeChanged,
+        );
+      } finally {
+        finishReload();
+        await reload;
+      }
+      await expect(
+        bridge.sendPrompt(sessionId, request, undefined, {
+          assertCanDispatch: guard,
+        }),
+      ).rejects.toThrow(modeChanged);
+      expect(agent.promptCalls).toEqual([]);
+      expect(() =>
+        bridge.captureSessionApprovalModeGuard(sessionId),
+      ).not.toThrow();
+    });
+
+    it('preserves delegation while reloading only Generated UI', async () => {
+      let markReloadStarted!: () => void;
+      let finishReload!: () => void;
+      const started = new Promise<void>(
+        (resolve) => (markReloadStarted = resolve),
+      );
+      const pending = new Promise<void>((resolve) => (finishReload = resolve));
+      const { channel, agent } = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceReload) {
+            markReloadStarted();
+            await pending;
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => channel });
+      onTestFinished(() => bridge.shutdown());
+      const { sessionId } = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const guard = bridge.captureSessionApprovalModeGuard(sessionId);
+      const reload = bridge.invokeWorkspaceCommand(
+        SERVE_CONTROL_EXT_METHODS.workspaceReload,
+        { cwd: WS_A, generatedUiOnly: true },
+      );
+      try {
+        await started;
+        expect(guard).not.toThrow();
+        expect(() =>
+          bridge.captureSessionApprovalModeGuard(sessionId),
+        ).not.toThrow();
+      } finally {
+        finishReload();
+        await reload;
+      }
+      await expect(
+        bridge.sendPrompt(
+          sessionId,
+          { sessionId, prompt: [{ type: 'text', text: 'hello' }] },
+          undefined,
+          { assertCanDispatch: guard },
+        ),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+      expect(agent.promptCalls).toHaveLength(1);
+    });
+
     it('serializes concurrent approval-mode changes through the per-session queue (A3)', async () => {
       // doudouOUC #4484 post-merge review (A3): two concurrent
       // `setSessionApprovalMode` calls must not interleave their ACP
@@ -24060,12 +28473,12 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
-    it('broadcasts approval_mode_changed to peer sessions when persisted (#4282 fold-in 4 S2)', async () => {
+    it('broadcasts settings_changed (not approval_mode_changed) to peer sessions when persisted', async () => {
       // When `persist:true` succeeds the change becomes the workspace
-      // default, so a peer session needs to know its next ACP child
-      // will spawn into a different mode. The session-scoped publish
-      // remains the authoritative signal for the requester; the
-      // workspace broadcast is the informational mirror for peers.
+      // default for future sessions, while each live session keeps its
+      // own approval mode. The requesting session receives its own
+      // session-scoped `approval_mode_changed` once, and all live
+      // sessions receive a workspace-level `settings_changed` notice.
       const { factory } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({
         channelFactory: factory,
@@ -24092,10 +28505,6 @@ describe('createAcpSessionBridge', () => {
         { persist: true },
         undefined,
       );
-      // #4297 fold-in 1: requester gets the event exactly once (via
-      // its own session-scoped publish); the broadcast skips the
-      // requester so the SDK reducer's `approvalModeChangedCount`
-      // increments by 1, not 2, on the requesting client.
       const aFirst = await itA.next();
       expect(aFirst.value?.type).toBe('approval_mode_changed');
       expect(aFirst.value?.data).toMatchObject({
@@ -24104,25 +28513,34 @@ describe('createAcpSessionBridge', () => {
         next: 'yolo',
         persisted: true,
       });
-      // Race A's next event against a 50ms timer to confirm no second
-      // delivery (which would be the duplicate the broadcast used to
-      // produce).
-      const aTimedSecond = await Promise.race([
+      const aSecond = await itA.next();
+      expect(aSecond.value?.type).toBe('settings_changed');
+      expect(aSecond.value?.data).toEqual({
+        key: 'tools.approvalMode',
+        value: 'yolo',
+      });
+      const aTimedThird = await Promise.race([
         itA.next().then((v) => ({ kind: 'event' as const, v })),
         new Promise((r) => setTimeout(r, 50)).then(() => ({
           kind: 'timeout' as const,
         })),
       ]);
-      expect(aTimedSecond.kind).toBe('timeout');
-      // Peer session B still receives the workspace-scoped mirror.
+      expect(aTimedThird.kind).toBe('timeout');
+      // Peer session B receives `settings_changed` only — never A's
+      // session-scoped `approval_mode_changed`.
       const bFirst = await itB.next();
-      expect(bFirst.value?.type).toBe('approval_mode_changed');
-      expect(bFirst.value?.data).toMatchObject({
-        sessionId: a.sessionId,
-        previous: 'default',
-        next: 'yolo',
-        persisted: true,
+      expect(bFirst.value?.type).toBe('settings_changed');
+      expect(bFirst.value?.data).toEqual({
+        key: 'tools.approvalMode',
+        value: 'yolo',
       });
+      const bTimedSecond = await Promise.race([
+        itB.next().then((v) => ({ kind: 'event' as const, v })),
+        new Promise((r) => setTimeout(r, 50)).then(() => ({
+          kind: 'timeout' as const,
+        })),
+      ]);
+      expect(bTimedSecond.kind).toBe('timeout');
       aborts.forEach((a) => a.abort());
       await bridge.shutdown();
     });
@@ -24168,6 +28586,129 @@ describe('createAcpSessionBridge', () => {
       expect(timed.kind).toBe('timeout');
       aborts.forEach((a) => a.abort());
       await bridge.shutdown();
+    });
+
+    it('does not announce a workspace default when the persist write fails', async () => {
+      // `persisted` and `persist` diverge here: the catch leaves
+      // `persisted=false` while the caller asked to persist. Announcing the
+      // default anyway would tell every client about a write that never
+      // landed, and the next spawned session would read the old value.
+      const { factory } = approvalModeFactoryWithCallTracker();
+      const bridge = makeBridge({
+        channelFactory: factory,
+        persistApprovalMode: async () => {
+          throw new Error('persist failed');
+        },
+      });
+      const a = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const b = await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const aborts = [new AbortController(), new AbortController()];
+      const itA = bridge
+        .subscribeEvents(a.sessionId, { signal: aborts[0]!.signal })
+        [Symbol.asyncIterator]();
+      const itB = bridge
+        .subscribeEvents(b.sessionId, { signal: aborts[1]!.signal })
+        [Symbol.asyncIterator]();
+      await bridge.setSessionApprovalMode(
+        a.sessionId,
+        ApprovalMode.YOLO,
+        { persist: true },
+        undefined,
+      );
+      const aFirst = await itA.next();
+      expect(aFirst.value?.type).toBe('approval_mode_changed');
+      expect(aFirst.value?.data).toMatchObject({ persisted: false });
+      for (const it of [itA, itB]) {
+        const timed = await Promise.race([
+          it.next().then((v) => ({ kind: 'event' as const, v })),
+          new Promise((r) => setTimeout(r, 50)).then(() => ({
+            kind: 'timeout' as const,
+          })),
+        ]);
+        expect(timed.kind).toBe('timeout');
+      }
+      aborts.forEach((a) => a.abort());
+      await bridge.shutdown();
+    });
+
+    it('does not report an all-buses drop when the fan-out succeeded', async () => {
+      const { factory } = approvalModeFactoryWithCallTracker();
+      const bridge = makeBridge({
+        channelFactory: factory,
+        persistApprovalMode: async () => {},
+      });
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      try {
+        const a = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        stderr.mockClear();
+        await bridge.setSessionApprovalMode(
+          a.sessionId,
+          ApprovalMode.YOLO,
+          { persist: true },
+          undefined,
+        );
+        expect(
+          stderr.mock.calls.some((call) =>
+            String(call[0]).includes('dropped on ALL'),
+          ),
+        ).toBe(false);
+      } finally {
+        stderr.mockRestore();
+        await bridge.shutdown();
+      }
+    });
+
+    it('reports an all-buses drop when every bus rejects the fan-out', async () => {
+      // Positive control for the alarm: without it the negative case above
+      // would also pass on a build that never emits the line at all.
+      const { factory } = approvalModeFactoryWithCallTracker();
+      const bridge = makeBridge({
+        channelFactory: factory,
+        persistApprovalMode: async () => {},
+      });
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      const publish = vi
+        .spyOn(EventBus.prototype, 'publish')
+        .mockReturnValue(undefined);
+      try {
+        const a = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+          sessionScope: 'thread',
+        });
+        stderr.mockClear();
+        await bridge.setSessionApprovalMode(
+          a.sessionId,
+          ApprovalMode.YOLO,
+          { persist: true },
+          undefined,
+        );
+        expect(
+          stderr.mock.calls.some((call) =>
+            String(call[0]).includes('dropped on ALL'),
+          ),
+        ).toBe(true);
+      } finally {
+        publish.mockRestore();
+        stderr.mockRestore();
+        await bridge.shutdown();
+      }
     });
   });
 
@@ -24247,6 +28788,54 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  describe('askSessionModRow', () => {
+    it("forwards a row to the child and returns the Mods' answer", async () => {
+      let observed: Record<string, unknown> | undefined;
+      const bridge = makeBridge({
+        channelFactory: async () => {
+          const { clientStream, agentStream } = createInMemoryChannel();
+          const agent = new FakeAgent({
+            extMethodImpl: (method, params) => {
+              if (method !== 'qwen/control/session/mod_row')
+                return Promise.resolve({});
+              observed = params;
+              return Promise.resolve({
+                status: 'answered',
+                props: { text: '你好', isFirstOfReply: true },
+              });
+            },
+          });
+          new AgentSideConnection(() => agent as Agent, agentStream);
+          return {
+            stream: clientStream,
+            exited: new Promise<
+              | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+              | undefined
+            >(() => {}),
+            kill: async () => {},
+            killSync: () => {},
+          };
+        },
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const row = {
+        component: 'AssistantMessage',
+        props: { text: 'Hello', isFirstOfReply: true },
+      };
+      await expect(
+        bridge.askSessionModRow(session.sessionId, row),
+      ).resolves.toEqual({
+        status: 'answered',
+        props: { text: '你好', isFirstOfReply: true },
+      });
+      expect(observed).toEqual({ sessionId: session.sessionId, ...row });
+      await expect(
+        bridge.askSessionModRow('does-not-exist', row),
+      ).rejects.toBeInstanceOf(SessionNotFoundError);
+      await bridge.shutdown();
+    });
+  });
+
   describe('addRuntimeMcpServer (T2.8 #4514)', () => {
     /**
      * Build a channel factory whose ACP `extMethod` handler returns a
@@ -24312,6 +28901,7 @@ describe('createAcpSessionBridge', () => {
         toolCount: 3,
         originatorClientId: 'client-1',
       });
+      expect(bridge.hasRuntimeMcpServers()).toBe(true);
       const next = await it.next();
       expect(next.value?.type).toBe('mcp_server_added');
       expect(next.value?.data).toMatchObject({
@@ -24468,7 +29058,7 @@ describe('createAcpSessionBridge', () => {
         'daemon-channel',
       );
 
-      expect(calls.slice(-2)).toEqual([
+      expect(calls.slice(-2)).toStrictEqual([
         {
           method: SERVE_CONTROL_EXT_METHODS.sessionMcpRuntimeAdd,
           params: {
@@ -24486,6 +29076,33 @@ describe('createAcpSessionBridge', () => {
             originatorClientId: 'daemon-channel',
           },
         },
+      ]);
+
+      await bridge.addSessionRuntimeMcpServer(
+        target.sessionId,
+        'channel_loop',
+        { type: 'sdk' },
+        'daemon-channel',
+        { firstParty: true },
+      );
+      await bridge.removeSessionRuntimeMcpServer(
+        target.sessionId,
+        'channel_loop',
+        'daemon-channel',
+        { firstParty: true },
+      );
+      const params = {
+        sessionId: target.sessionId,
+        name: 'channel_loop',
+        originatorClientId: 'daemon-channel',
+        firstParty: true,
+      };
+      expect(calls.slice(-2)).toEqual([
+        {
+          method: SERVE_CONTROL_EXT_METHODS.sessionMcpRuntimeAdd,
+          params: { ...params, config: { type: 'sdk' } },
+        },
+        { method: SERVE_CONTROL_EXT_METHODS.sessionMcpRuntimeRemove, params },
       ]);
       await bridge.shutdown();
     });
@@ -25511,49 +30128,58 @@ describe('createAcpSessionBridge', () => {
   });
 
   describe('extNotification — in-session model update (A1, #4511)', () => {
-    it('promotes current_model_update to model_switched when no bridge roundtrip is in flight', async () => {
-      let capturedConn: AgentSideConnection | undefined;
-      const factory: ChannelFactory = async () => {
-        const { clientStream, agentStream } = createInMemoryChannel();
-        const fakeAgent = new FakeAgent();
-        capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
-        return {
-          stream: clientStream,
-          exited: new Promise<
-            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
-            | undefined
-          >(() => {}),
-          kill: async () => {},
-          killSync: () => {},
+    it.each([
+      [undefined, 'qwen-max'],
+      [true, 'qwen-max'],
+      [true, ''],
+    ] as const)(
+      'promotes current_model_update to model_switched when no bridge roundtrip is in flight (logout: %s, model: %s)',
+      async (subscriptionSignedOut, modelId) => {
+        let capturedConn: AgentSideConnection | undefined;
+        const factory: ChannelFactory = async () => {
+          const { clientStream, agentStream } = createInMemoryChannel();
+          const fakeAgent = new FakeAgent();
+          capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
+          return {
+            stream: clientStream,
+            exited: new Promise<
+              | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+              | undefined
+            >(() => {}),
+            kill: async () => {},
+            killSync: () => {},
+          };
         };
-      };
-      const bridge = makeBridge({ channelFactory: factory });
-      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-      const abort = new AbortController();
-      const iter = bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      });
+        const bridge = makeBridge({ channelFactory: factory });
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const abort = new AbortController();
+        const iter = bridge.subscribeEvents(session.sessionId, {
+          signal: abort.signal,
+        });
 
-      void capturedConn!.extNotification('qwen/notify/session/model-update', {
-        v: 1,
-        sessionId: session.sessionId,
-        currentModelId: 'qwen-max',
-      });
+        void capturedConn!.extNotification('qwen/notify/session/model-update', {
+          v: 1,
+          sessionId: session.sessionId,
+          currentModelId: modelId,
+          ...(subscriptionSignedOut ? { subscriptionSignedOut: true } : {}),
+        });
 
-      const collected: Array<{ type: string; data: unknown }> = [];
-      for await (const e of iter) {
-        collected.push({ type: e.type, data: e.data });
-        if (collected.length === 1) break;
-      }
-      // Promoted to model_switched with currentModelId mapped to modelId.
-      expect(collected[0]?.type).toBe('model_switched');
-      expect(collected[0]?.data).toEqual({
-        sessionId: session.sessionId,
-        modelId: 'qwen-max',
-      });
-      abort.abort();
-      await bridge.shutdown();
-    });
+        const collected: Array<{ type: string; data: unknown }> = [];
+        for await (const e of iter) {
+          collected.push({ type: e.type, data: e.data });
+          if (collected.length === 1) break;
+        }
+        // Promoted to model_switched with currentModelId mapped to modelId.
+        expect(collected[0]?.type).toBe('model_switched');
+        expect(collected[0]?.data).toEqual({
+          sessionId: session.sessionId,
+          modelId,
+          ...(subscriptionSignedOut ? { subscriptionSignedOut: true } : {}),
+        });
+        abort.abort();
+        await bridge.shutdown();
+      },
+    );
 
     it('suppresses current_model_update while a bridge model roundtrip is in flight', async () => {
       // Hang the agent's unstable_setSessionModel so the bridge roundtrip
@@ -25847,6 +30473,61 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('forwards the additive clickable chip list', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const factory: ChannelFactory = async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        capturedConn = new AgentSideConnection(
+          () => new FakeAgent(),
+          agentStream,
+        );
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+      const bridge = makeBridge({ channelFactory: factory });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const abort = new AbortController();
+      const iter = bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      });
+
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        {
+          v: 1,
+          sessionId: session.sessionId,
+          suggestion: '',
+          suggestions: ['list unpaid policies', 'group by due date', ''],
+          promptId: `${session.sessionId}########4`,
+          daemonPromptId: 'admitted-turn-4',
+        },
+      );
+
+      const collected: Array<{ type: string; data: unknown }> = [];
+      for await (const e of iter) {
+        collected.push({ type: e.type, data: e.data });
+        if (collected.length === 1) break;
+      }
+      expect(collected[0]?.type).toBe('followup_suggestion');
+      expect(collected[0]?.data).toMatchObject({
+        sessionId: session.sessionId,
+        suggestion: '',
+        suggestions: ['list unpaid policies', 'group by due date'],
+        promptId: `${session.sessionId}########4`,
+        daemonPromptId: 'admitted-turn-4',
+      });
+      abort.abort();
+      await bridge.shutdown();
+    });
+
     it('drops malformed prompt-suggestion payloads', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -25987,6 +30668,9 @@ describe('createAcpSessionBridge', () => {
         displayName: 'Fix login button on mobile',
         titleSource: 'auto',
       });
+      expect(bridge.getSessionSummary(session.sessionId).displayName).toBe(
+        'Fix login button on mobile',
+      );
       abort.abort();
       await bridge.shutdown();
     });
@@ -26029,6 +30713,186 @@ describe('createAcpSessionBridge', () => {
       abort.abort();
       await collecting;
       expect(seen.filter((t) => t === 'session_metadata_updated')).toEqual([]);
+      await bridge.shutdown();
+    });
+  });
+
+  describe('extNotification — session pr binding', () => {
+    const prBindingFactory =
+      (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
+      async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        capture(new AgentSideConnection(() => new FakeAgent(), agentStream));
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+
+    it('marks the session catalog when a child reports a shell PR binding', async () => {
+      // The child persists the sidecar itself; the notification's only job
+      // is the catalog-clock mark that makes live-state clients refetch the
+      // binding instead of waiting for unrelated catalog churn.
+      let capturedConn: AgentSideConnection | undefined;
+      const bridge = makeBridge({
+        channelFactory: prBindingFactory((c) => (capturedConn = c)),
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const before = bridge.getSessionCatalogVersion();
+
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: { number: 77, url: 'https://github.com/o/r/pull/77' },
+      });
+
+      const deadline = Date.now() + 2000;
+      while (
+        bridge.getSessionCatalogVersion().revision <= before.revision &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(bridge.getSessionCatalogVersion().revision).toBeGreaterThan(
+        before.revision,
+      );
+      await bridge.shutdown();
+    });
+
+    it('drops malformed pr-binding payloads without marking the catalog', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const bridge = makeBridge({
+        channelFactory: prBindingFactory((c) => (capturedConn = c)),
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const before = bridge.getSessionCatalogVersion();
+
+      const url = 'https://github.com/o/r/pull/77';
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        // missing pr
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: { number: 0, url },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: { number: 1.5, url },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: { number: 77, url: 'javascript:alert(1)' },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: {
+          number: 77,
+          url: `https://github.com/o/r/pull/${'7'.repeat(2048)}`,
+        },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        sessionId: session.sessionId,
+        pr: { number: 77, url: `${url}\nforged` },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 1,
+        // missing sessionId
+        pr: { number: 77, url },
+      });
+      void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
+        v: 2,
+        sessionId: session.sessionId,
+        pr: { number: 77, url },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bridge.getSessionCatalogVersion()).toEqual(before);
+      await bridge.shutdown();
+    });
+  });
+
+  describe('extNotification — session goal changed', () => {
+    const goalChangedFactory =
+      (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
+      async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        capture(new AgentSideConnection(() => new FakeAgent(), agentStream));
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+
+    it('marks the session catalog when a child reports a goal transition', async () => {
+      // The child persists the goal sidecar itself; the notification is a
+      // pure catalog-clock mark (no projection values travel here).
+      let capturedConn: AgentSideConnection | undefined;
+      const bridge = makeBridge({
+        channelFactory: goalChangedFactory((c) => (capturedConn = c)),
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const before = bridge.getSessionCatalogVersion();
+
+      void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
+        v: 1,
+        sessionId: session.sessionId,
+      });
+
+      const deadline = Date.now() + 2000;
+      while (
+        bridge.getSessionCatalogVersion().revision <= before.revision &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(bridge.getSessionCatalogVersion().revision).toBeGreaterThan(
+        before.revision,
+      );
+      await bridge.shutdown();
+    });
+
+    it('drops malformed goal-changed payloads without marking the catalog', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const bridge = makeBridge({
+        channelFactory: goalChangedFactory((c) => (capturedConn = c)),
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const before = bridge.getSessionCatalogVersion();
+
+      void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
+        v: 1,
+        // missing sessionId
+      });
+      void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
+        v: 1,
+        sessionId: '',
+      });
+      void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
+        v: 2,
+        sessionId: session.sessionId,
+      });
+      void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
+        v: 1,
+        sessionId: 'not-owned-session',
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bridge.getSessionCatalogVersion()).toEqual(before);
       await bridge.shutdown();
     });
   });
@@ -26845,6 +31709,41 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('does not call freshSessionAdmission for a warm re-attach on a live session', async () => {
+      const contexts: Array<{ operation: string; workspaceCwd: string }> = [];
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+        freshSessionAdmission: (context) => {
+          contexts.push(context);
+          return { release: () => {} };
+        },
+      });
+
+      const live = await bridge.loadSession({
+        sessionId: 'warm-1',
+        workspaceCwd: WS_A,
+      });
+      expect(live.attached).toBe(false);
+      expect(contexts).toHaveLength(1);
+      contexts.length = 0;
+
+      // Re-attaching to the already-live session via loadSession or
+      // resumeSession must bypass admission (no new child is spawned).
+      const reattachedLoad = await bridge.loadSession({
+        sessionId: 'warm-1',
+        workspaceCwd: WS_A,
+      });
+      expect(reattachedLoad.attached).toBe(true);
+
+      const reattachedResume = await bridge.resumeSession({
+        sessionId: 'warm-1',
+        workspaceCwd: WS_A,
+      });
+      expect(reattachedResume.attached).toBe(true);
+      expect(contexts).toEqual([]);
+      await bridge.shutdown();
+    });
+
     it('does not reserve live capacity for a persisted branch', async () => {
       const contexts: Array<{
         operation: string;
@@ -27052,6 +31951,321 @@ describe('createAcpSessionBridge', () => {
   });
 
   describe('closeSession', () => {
+    it.each(['queued fork', 'btw', 'fork'])(
+      'rejects a %s for a session closing for deletion',
+      async (request) => {
+        const close = deferred<{ closed: true }>();
+        let closingId: string;
+        const handle = makeChannel({
+          extMethodImpl: (method, params) => {
+            if (
+              method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
+              params['sessionId'] === closingId
+            ) {
+              return close.promise;
+            }
+            return { closed: true, answer: 'Still available', launched: true };
+          },
+        });
+        const channelFactory = vi.fn(async () => handle.channel);
+        const bridge = makeBridge({ channelFactory, sessionScope: 'thread' });
+        try {
+          const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          closingId = a.sessionId;
+          expect(channelFactory).toHaveBeenCalledTimes(1);
+
+          const queuedFork =
+            request === 'queued fork'
+              ? bridge.launchSessionForkAgent(a.sessionId, 'Review this')
+              : undefined;
+          void queuedFork?.catch(() => undefined);
+          await expect(
+            bridge.closeSession(a.sessionId, undefined, {
+              forDeletion: true,
+              agentCloseTimeoutMs: 10,
+            }),
+          ).rejects.toBeInstanceOf(BridgeTimeoutError);
+          const sideRequest =
+            queuedFork ??
+            (request === 'btw'
+              ? bridge.generateSessionBtw(a.sessionId, 'What is this?')
+              : bridge.launchSessionForkAgent(a.sessionId, 'Review this'));
+          await expect(sideRequest).rejects.toMatchObject({
+            code: 'session_closing',
+          });
+          const requestedMethods = handle.agent.extMethodCalls.map(
+            ({ method }) => method,
+          );
+          expect(requestedMethods).not.toContain(
+            request === 'btw'
+              ? SERVE_CONTROL_EXT_METHODS.sessionBtw
+              : SERVE_CONTROL_EXT_METHODS.sessionForkAgent,
+          );
+          await expect(
+            bridge.generateSessionBtw(b.sessionId, 'What is this?'),
+          ).resolves.toEqual({
+            sessionId: b.sessionId,
+            answer: 'Still available',
+          });
+        } finally {
+          close.resolve({ closed: true });
+          await bridge.shutdown();
+        }
+      },
+    );
+
+    it('keeps a sibling turn running when closing a session for deletion times out', async () => {
+      const promptStarted = deferred<void>();
+      const prompt = deferred<PromptResponse>();
+      const close = deferred<{ closed: true }>();
+      let closingId: string;
+      const handle = makeChannel({
+        promptImpl: () => {
+          promptStarted.resolve();
+          return prompt.promise;
+        },
+        extMethodImpl: (method, params) => {
+          if (
+            method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
+            params['sessionId'] === closingId
+          ) {
+            return close.promise;
+          }
+          return { closed: true };
+        },
+      });
+      const channelFactory = vi.fn(async () => handle.channel);
+      const bridge = makeBridge({ channelFactory, sessionScope: 'thread' });
+      try {
+        const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        closingId = a.sessionId;
+        expect(channelFactory).toHaveBeenCalledTimes(1);
+        const running = bridge.sendPrompt(b.sessionId, {
+          sessionId: b.sessionId,
+          prompt: [{ type: 'text', text: 'Keep running' }],
+        });
+        void running.catch(() => undefined);
+        await promptStarted.promise;
+        expect(bridge.getSessionSummary(b.sessionId).activeWorkState).toBe(
+          'active',
+        );
+
+        const options = { forDeletion: true, agentCloseTimeoutMs: 10 };
+        await expect(
+          bridge.closeSession(a.sessionId, undefined, options),
+        ).rejects.toBeInstanceOf(BridgeTimeoutError);
+        expect(handle.killed).toBe(false);
+        await expect(
+          bridge.closeSession(a.sessionId, undefined, options),
+        ).rejects.toMatchObject({ code: 'session_closing' });
+        expect(bridge.getSessionSummary(b.sessionId).activeWorkState).toBe(
+          'active',
+        );
+
+        prompt.resolve({ stopReason: 'end_turn' });
+        await expect(running).resolves.toMatchObject({
+          stopReason: 'end_turn',
+        });
+        close.resolve({ closed: true });
+        await expect.poll(() => bridge.sessionCount).toBe(1);
+        expect(bridge.getSessionSummary(b.sessionId).sessionId).toBe(
+          b.sessionId,
+        );
+      } finally {
+        prompt.resolve({ stopReason: 'end_turn' });
+        close.resolve({ closed: true });
+        await bridge.shutdown();
+      }
+    });
+
+    it('keeps the deletion target retryable when the child declines closure', async () => {
+      let closed = false;
+      const handle = makeChannel({
+        extMethodImpl: () => ({ closed }),
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        await expect(
+          bridge.closeSession(a.sessionId, undefined, { forDeletion: true }),
+        ).rejects.toThrow('Agent did not acknowledge session close');
+        expect(bridge.getSessionSummary(a.sessionId).sessionId).toBe(
+          a.sessionId,
+        );
+        expect(handle.killed).toBe(false);
+        expect(handle.agent.extMethodCalls).toContainEqual({
+          method: SERVE_CONTROL_EXT_METHODS.sessionClose,
+          params: {
+            sessionId: a.sessionId,
+            requireFlush: true,
+            drainTimeoutMs: sessionCloseDrainBudgetMs(10_000),
+          },
+        });
+        closed = true;
+        await expect(
+          bridge.closeSession(a.sessionId, undefined, { forDeletion: true }),
+        ).resolves.toBeUndefined();
+        expect(bridge.sessionCount).toBe(0);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it('retries deletion on the same channel after an unconfirmed close fails', async () => {
+      const handle = makeChannel({ extMethodImpl: () => ({ closed: true }) });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const { sessionId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+        });
+        const extMethod = vi
+          .spyOn(ClientSideConnection.prototype, 'extMethod')
+          .mockRejectedValueOnce(new Error('close acknowledgement lost'));
+        onTestFinished(() => extMethod.mockRestore());
+        const options = { forDeletion: true };
+        await expect(
+          bridge.closeSession(sessionId, undefined, options),
+        ).rejects.toThrow('close acknowledgement lost');
+        expect(bridge.sessionCount).toBe(1);
+        expect(handle.killed).toBe(false);
+        await expect(
+          bridge.closeSession(sessionId, undefined, options),
+        ).resolves.toBeUndefined();
+        expect(extMethod).toHaveBeenCalledTimes(2);
+        expect(handle.agent.extMethodCalls).toContainEqual({
+          method: SERVE_CONTROL_EXT_METHODS.sessionClose,
+          params: {
+            sessionId,
+            requireFlush: true,
+            drainTimeoutMs: sessionCloseDrainBudgetMs(10_000),
+          },
+        });
+        expect(bridge.sessionCount).toBe(0);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it('throws SessionBusyError and keeps session live when forDeletion and requireIdle are refused by child', async () => {
+      let allowClose = false;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+            return { closed: allowClose, holds: [] };
+          }
+          return { closed: true };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const { sessionId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+        });
+        await sendActiveWorkSnapshot(handle, 1, [
+          {
+            sessionId,
+            holds: [],
+            hasRunningBackgroundTasks: false,
+          },
+        ]);
+        await expect(
+          bridge.closeSession(sessionId, undefined, {
+            forDeletion: true,
+            requireIdle: true,
+          }),
+        ).rejects.toBeInstanceOf(SessionBusyError);
+        expect(handle.agent.extMethodCalls).toHaveLength(1);
+        expect(handle.agent.extMethodCalls[0]).toMatchObject({
+          method: SERVE_CONTROL_EXT_METHODS.sessionClose,
+          params: {
+            sessionId,
+            requireFlush: true,
+            [ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM]: true,
+          },
+        });
+        expect(bridge.sessionCount).toBe(1);
+        expect(handle.killed).toBe(false);
+
+        allowClose = true;
+        await expect(
+          bridge.closeSession(sessionId, undefined, {
+            forDeletion: true,
+            requireIdle: true,
+          }),
+        ).resolves.toBeUndefined();
+        expect(handle.agent.extMethodCalls).toHaveLength(2);
+        expect(bridge.sessionCount).toBe(0);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
+    it('restores closing and remains promptable/closable after settled-prompt forDeletion+requireIdle refusal', async () => {
+      let allowClose = false;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
+            return { closed: allowClose, holds: [] };
+          }
+          return { closed: true };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      try {
+        const { sessionId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+        });
+        await bridge.sendPrompt(sessionId, {
+          sessionId,
+          prompt: [{ type: 'text', text: 'first' }],
+        });
+        await sendActiveWorkSnapshot(handle, 1, [
+          {
+            sessionId,
+            holds: [],
+            hasRunningBackgroundTasks: false,
+          },
+        ]);
+        await expect(
+          bridge.closeSession(sessionId, undefined, {
+            forDeletion: true,
+            requireIdle: true,
+          }),
+        ).rejects.toBeInstanceOf(SessionBusyError);
+
+        // If `entry.closing` remained stuck true, either another prompt or
+        // another close would fail with `session_closing`.
+        await expect(
+          bridge.sendPrompt(sessionId, {
+            sessionId,
+            prompt: [{ type: 'text', text: 'second' }],
+          }),
+        ).resolves.toMatchObject({ stopReason: 'end_turn' });
+        await sendActiveWorkSnapshot(handle, 2, [
+          {
+            sessionId,
+            holds: [],
+            hasRunningBackgroundTasks: false,
+          },
+        ]);
+
+        allowClose = true;
+        await expect(
+          bridge.closeSession(sessionId, undefined, {
+            forDeletion: true,
+            requireIdle: true,
+          }),
+        ).resolves.toBeUndefined();
+        expect(bridge.sessionCount).toBe(0);
+      } finally {
+        await bridge.shutdown();
+      }
+    });
+
     it('publishes session_closed and removes session from maps', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -27071,9 +32285,11 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setImmediate(r));
 
       await bridge.closeSession(session.sessionId);
+      // The count verifies removal from the session map. The drain and
+      // `session_closed` assertion verify the separate event-bus teardown.
+      expect(bridge.sessionCount).toBe(0);
       await drain;
 
-      expect(bridge.sessionCount).toBe(0);
       const closedEvent = events.find((e) => e.type === 'session_closed');
       expect(closedEvent).toBeDefined();
       expect((closedEvent?.data as { reason: string }).reason).toBe(
@@ -27083,11 +32299,494 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('closes the session when a conditional close finds no active work', async () => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: activeWorkCloseImpl,
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const events: BridgeEvent[] = [];
+      const abort = new AbortController();
+      const collecting = (async () => {
+        for await (const ev of bridge.subscribeEvents(session.sessionId, {
+          signal: abort.signal,
+        }))
+          events.push(ev);
+      })();
+      await new Promise((r) => setImmediate(r));
+
+      await bridge.closeSession(session.sessionId, undefined, {
+        closeIfUnheld: true,
+        reason: 'scheduled_task_deleted',
+      });
+      // A granted close must publish `session_closed` on the bus. Waiting for
+      // that event is what makes a bus left open observable; the
+      // `sessionCount` assertion below cannot stand in for it, because the
+      // teardown deletes from `byId` before it closes the bus.
+      await vi.waitFor(() =>
+        expect(events.some((e) => e.type === 'session_closed')).toBe(true),
+      );
+      abort.abort();
+      await collecting;
+
+      expect(bridge.sessionCount).toBe(0);
+      expect(
+        handle.agent.extMethodCalls.filter(
+          (call) =>
+            call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
+            call.params[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true,
+        ),
+      ).toHaveLength(1);
+      // Pins the wire-level reason on the explicit path. This case cannot
+      // witness the `reason: opts.closeReason` hand-off in
+      // `closeIfChildUnheld`: the spread of `closeOpts` already carries the
+      // same literal, so dropping the hand-off leaves this green. The
+      // automatic paths (no `closeOpts`) are where it is the only source.
+      const closedEvent = events.find((e) => e.type === 'session_closed');
+      expect(closedEvent).toBeDefined();
+      expect((closedEvent?.data as { reason: string }).reason).toBe(
+        'scheduled_task_deleted',
+      );
+
+      await bridge.shutdown();
+    });
+
+    it('keeps the session when a conditional close finds active work', async () => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true) {
+            return {
+              closed: false,
+              holds: [{ id: 'agent-1', category: 'agent' }],
+            };
+          }
+          return { closed: true };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.closeSession(session.sessionId, undefined, {
+        closeIfUnheld: true,
+        reason: 'scheduled_task_deleted',
+      });
+
+      expect(bridge.sessionCount).toBe(1);
+      expect(handle.agent.cancelCalls).toHaveLength(0);
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.sessionClose,
+        params: {
+          sessionId: session.sessionId,
+          [ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM]: true,
+          drainTimeoutMs: sessionCloseDrainBudgetMs(10_000),
+        },
+      });
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('keeps the session when daemon-owned work is still running', async () => {
+      let conditionalCloseCalls = 0;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          if (params[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] === true) {
+            conditionalCloseCalls++;
+          }
+          return { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const turn = {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        turnId: 'scheduled-background-1',
+        taskId: 'scheduled-task-1',
+        kind: 'agent',
+        startedAt: 1000,
+      } as const;
+
+      await expect(
+        handle.agentConnection.extMethod('_qwencode/start_turn', turn),
+      ).resolves.toEqual({ accepted: true });
+      await bridge.closeSession(session.sessionId, undefined, {
+        closeIfUnheld: true,
+        reason: 'scheduled_task_deleted',
+      });
+
+      expect(conditionalCloseCalls).toBe(0);
+      expect(bridge.sessionCount).toBe(1);
+      expect(handle.agent.cancelCalls).toHaveLength(0);
+
+      await handle.agentConnection.extNotification('_qwencode/end_turn', {
+        ...turn,
+        reason: 'end_turn',
+      });
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('retains a direct conditional close on a condemned channel', async () => {
+      vi.useFakeTimers();
+      const lateRestore = deferred<LoadSessionResponse>();
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        loadSessionImpl: () => lateRestore.promise,
+        extMethodImpl: activeWorkCloseImpl,
+      });
+      const bridge = makeBridge({
+        sessionScope: 'thread',
+        maxSessions: 5,
+        sessionRestoreTimeoutMs: 20,
+        channelIdleTimeoutMs: 60_000,
+        channelFactory: async () => handle.channel,
+      });
+      try {
+        const sibling = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        const timedOut = bridge
+          .loadSession({
+            sessionId: 'condemn-for-conditional-close',
+            workspaceCwd: WS_A,
+          })
+          .catch((error: unknown) => error);
+        await advanceRestoreDeadline(20);
+        expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
+        await vi.advanceTimersByTimeAsync(20);
+
+        await bridge.closeSession(sibling.sessionId, undefined, {
+          closeIfUnheld: true,
+          reason: 'scheduled_task_deleted',
+        });
+
+        expect(bridge.sessionCount).toBe(1);
+        expect(
+          handle.agent.extMethodCalls.filter(
+            (call) =>
+              call.method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
+              call.params['sessionId'] === sibling.sessionId,
+          ),
+        ).toHaveLength(0);
+        expect(handle.killed).toBe(false);
+      } finally {
+        lateRestore.reject(new Error('test cleanup'));
+        await bridge.shutdown();
+        vi.useRealTimers();
+      }
+    });
+
     it('throws SessionNotFoundError for unknown session', async () => {
       const bridge = makeBridge();
       await expect(bridge.closeSession('nonexistent')).rejects.toThrow(
         SessionNotFoundError,
       );
+      await bridge.shutdown();
+    });
+
+    it('atomically refuses a required-idle close until active work settles', async () => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: activeWorkCloseImpl,
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await sendActiveWorkSnapshot(handle, 1, [
+        {
+          sessionId: session.sessionId,
+          holds: [agentHold('a1')],
+          hasRunningBackgroundTasks: true,
+        },
+      ]);
+
+      await expect(
+        bridge.closeSession(session.sessionId, undefined, {
+          requireIdle: true,
+        }),
+      ).rejects.toThrow(SessionBusyError);
+      expect(bridge.sessionCount).toBe(1);
+
+      await sendActiveWorkSnapshot(handle, 2, [
+        {
+          sessionId: session.sessionId,
+          holds: [],
+          hasRunningBackgroundTasks: false,
+        },
+      ]);
+      await expect(
+        bridge.closeSession(session.sessionId, undefined, {
+          requireIdle: true,
+        }),
+      ).resolves.toBeUndefined();
+      expect(bridge.sessionCount).toBe(0);
+      await bridge.shutdown();
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'retries the same retirement after fence sync fails before closing the child',
+      async () => {
+        const runtime = await fsp.mkdtemp(
+          path.join(os.tmpdir(), 'qwen-retirement-sync-'),
+        );
+        const handle = makeChannel({
+          initializeImpl: () => {
+            const response = activeWorkInitializeResponse();
+            return {
+              ...response,
+              _meta: {
+                ...response._meta,
+                [SESSION_RETIREMENT_RECEIPT_META_KEY]: 1,
+              },
+            };
+          },
+          extMethodImpl: async (method, params) =>
+            method === SERVE_CONTROL_EXT_METHODS.sessionClose
+              ? {
+                  closed: true,
+                  sessionId: params['sessionId'],
+                  retirementOperationId: params['retirementOperationId'],
+                }
+              : {},
+        });
+        const bridge = makeBridge({
+          artifactSnapshotRuntimeBaseDir: runtime,
+          channelFactory: async () => handle.channel,
+        });
+        const ledgerPrototype =
+          SessionRetirementLedger.prototype as unknown as {
+            syncDirectory(path: string): void;
+          };
+        const sync = vi.spyOn(ledgerPrototype, 'syncDirectory');
+        try {
+          const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const identity = {
+            sessionId: session.sessionId,
+            operationId: 'c7910c8b-ff96-4022-a9cc-bb47cf5df066',
+            eventEpoch: bridge.getSessionEventEpoch(session.sessionId),
+          };
+          const closeCalls = () =>
+            handle.agent.extMethodCalls.filter(
+              (call) => call.method === SERVE_CONTROL_EXT_METHODS.sessionClose,
+            );
+          sync.mockImplementationOnce(() => {
+            throw new Error('directory fsync failed after link');
+          });
+          await expect(
+            bridge.retireSessionIfIdle!(identity),
+          ).resolves.toMatchObject({
+            ...identity,
+            state: 'retiring',
+            awaitingFenceSync: true,
+          });
+          expect(bridge.getSessionRetirement!(session.sessionId)).toMatchObject(
+            { awaitingFenceSync: true },
+          );
+          expect(closeCalls()).toHaveLength(0);
+          const restarted = new SessionRetirementLedger(runtime, WS_A);
+          const stored = restarted.read(session.sessionId);
+          expect(stored).toMatchObject({ ...identity, state: 'retiring' });
+          expect(restarted.canRetryFenceSync(stored!)).toBe(false);
+          await expect(
+            bridge.retireSessionIfIdle!({
+              ...identity,
+              operationId: 'c7910c8b-ff96-4022-a9cc-bb47cf5df067',
+            }),
+          ).rejects.toMatchObject({ code: 'session_retire_identity_conflict' });
+          expect(closeCalls()).toHaveLength(0);
+          await expect(bridge.retireSessionIfIdle!(identity)).resolves.toEqual({
+            ...identity,
+            state: 'retired',
+          });
+          expect(closeCalls()).toHaveLength(1);
+        } finally {
+          sync.mockRestore();
+          await bridge.shutdown();
+          await fsp.rm(runtime, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'reopens a source when the owning child confirms a late idle-retirement refusal',
+      async () => {
+        const runtime = await fsp.mkdtemp(
+          path.join(os.tmpdir(), 'qwen-retirement-busy-'),
+        );
+        const reply = deferred<Record<string, unknown>>();
+        const handle = makeChannel({
+          initializeImpl: () => {
+            const response = activeWorkInitializeResponse();
+            return {
+              ...response,
+              _meta: {
+                ...response._meta,
+                [SESSION_RETIREMENT_RECEIPT_META_KEY]: 1,
+              },
+            };
+          },
+          extMethodImpl: async (method) =>
+            method === SERVE_CONTROL_EXT_METHODS.sessionClose
+              ? reply.promise
+              : {},
+        });
+        const bridge = makeBridge({
+          artifactSnapshotRuntimeBaseDir: runtime,
+          channelFactory: async () => handle.channel,
+        });
+        try {
+          const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+          await sendActiveWorkSnapshot(handle, 1, [
+            { sessionId: session.sessionId, holds: [] },
+          ]);
+          const identity = {
+            sessionId: session.sessionId,
+            operationId: 'c7910c8b-ff96-4022-a9cc-bb47cf5df066',
+            eventEpoch: bridge.getSessionEventEpoch(session.sessionId),
+          };
+          vi.useFakeTimers();
+          const observation = bridge.retireSessionIfIdle!(identity);
+          await vi.advanceTimersByTimeAsync(10_001);
+          await expect(observation).resolves.toMatchObject({
+            state: 'result_unknown',
+          });
+          expect(bridge.getSessionRetirement!(session.sessionId)).toMatchObject(
+            { state: 'result_unknown' },
+          );
+          reply.resolve({
+            sessionId: identity.sessionId,
+            retirementOperationId: identity.operationId,
+            closed: false,
+            holds: [agentHold('late-work')],
+          });
+          vi.useRealTimers();
+          await vi.waitFor(() =>
+            expect(
+              bridge.getSessionRetirement!(session.sessionId),
+            ).toBeUndefined(),
+          );
+          expect(bridge.sessionCount).toBe(1);
+        } finally {
+          vi.useRealTimers();
+          reply.resolve({ closed: false });
+          await bridge.shutdown();
+          await fsp.rm(runtime, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'never closes an old child for retirement or accepts an unbound close reply',
+      async () => {
+        const runtime = await fsp.mkdtemp(
+          path.join(os.tmpdir(), 'qwen-retirement-proof-'),
+        );
+        try {
+          for (const capable of [false, true]) {
+            const handle = makeChannel({
+              initializeImpl: () => {
+                const response = activeWorkInitializeResponse();
+                return {
+                  ...response,
+                  _meta: {
+                    ...response._meta,
+                    [SESSION_RETIREMENT_RECEIPT_META_KEY]: capable ? 1 : 0,
+                  },
+                };
+              },
+              extMethodImpl: async () => ({ closed: true }),
+            });
+            const bridge = makeBridge({
+              artifactSnapshotRuntimeBaseDir: runtime,
+              channelFactory: async () => handle.channel,
+            });
+            try {
+              const session = await bridge.spawnOrAttach({
+                workspaceCwd: WS_A,
+              });
+              await sendActiveWorkSnapshot(handle, 1, [
+                { sessionId: session.sessionId, holds: [] },
+              ]);
+              const identity = {
+                sessionId: session.sessionId,
+                operationId: 'f5f5ae2e-0151-43c7-8fab-216a689ffb66',
+                eventEpoch: bridge.getSessionEventEpoch(session.sessionId),
+              };
+              const result = bridge.retireSessionIfIdle!(identity);
+              if (capable) {
+                await expect(result).resolves.toMatchObject({
+                  state: 'result_unknown',
+                });
+                expect(
+                  bridge.getSessionRetirement!(session.sessionId),
+                ).toMatchObject({ state: 'result_unknown' });
+              } else {
+                await expect(result).rejects.toMatchObject({
+                  code: 'session_retire_unavailable',
+                });
+                expect(
+                  handle.agent.extMethodCalls.filter(
+                    (x) => x.method === SERVE_CONTROL_EXT_METHODS.sessionClose,
+                  ),
+                ).toHaveLength(0);
+                expect(
+                  bridge.getSessionRetirement!(session.sessionId),
+                ).toBeUndefined();
+              }
+            } finally {
+              await bridge.shutdown();
+            }
+          }
+        } finally {
+          await fsp.rm(runtime, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it('keeps a required-idle session when child work starts after the cached snapshot', async () => {
+      let childBusy = true;
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+        extMethodImpl: async (method, params) => {
+          if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
+          expect(params[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM]).toBe(true);
+          return childBusy
+            ? { closed: false, holds: [agentHold('late-agent')] }
+            : { closed: true, holds: [] };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await sendActiveWorkSnapshot(handle, 1, [
+        {
+          sessionId: session.sessionId,
+          holds: [],
+          hasRunningBackgroundTasks: false,
+        },
+      ]);
+
+      await expect(
+        bridge.closeSession(session.sessionId, undefined, {
+          requireIdle: true,
+        }),
+      ).rejects.toThrow(SessionBusyError);
+      expect(bridge.sessionCount).toBe(1);
+      expect(handle.killed).toBe(false);
+
+      childBusy = false;
+      await expect(
+        bridge.closeSession(session.sessionId, undefined, {
+          requireIdle: true,
+        }),
+      ).resolves.toBeUndefined();
+      expect(bridge.sessionCount).toBe(0);
       await bridge.shutdown();
     });
 
@@ -27247,6 +32946,63 @@ describe('createAcpSessionBridge', () => {
       });
 
       await bridge.shutdown();
+    });
+
+    it('tracks a stuck final cancel and retires its channel at the deadline', async () => {
+      const stalledWriteStarted = deferred<void>();
+      const stalledWrite = deferred<void>();
+      const handle = makeChannel();
+      const originalWritable = handle.channel.stream.writable;
+      let writesBeforeStall = Number.POSITIVE_INFINITY;
+      handle.channel.stream = {
+        ...handle.channel.stream,
+        writable: new WritableStream({
+          async write(message) {
+            if (writesBeforeStall === 0) {
+              stalledWriteStarted.resolve();
+              await stalledWrite.promise;
+              return;
+            }
+            writesBeforeStall--;
+            const writer = originalWritable.getWriter();
+            try {
+              await writer.write(message);
+            } finally {
+              writer.releaseLock();
+            }
+          },
+        }),
+      };
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        initializeTimeoutMs: 20,
+        channelIdleTimeoutMs: 60_000,
+      });
+
+      try {
+        const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+        writesBeforeStall = 1;
+        const close = bridge.closeSession(session.sessionId);
+        await stalledWriteStarted.promise;
+
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+          state: 'active',
+          runtimeLive: true,
+          activeWork: true,
+        });
+        await expect(close).resolves.toBeUndefined();
+        expect(handle.killed).toBe(true);
+        await vi.waitFor(() =>
+          expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+            state: 'cold',
+            runtimeLive: false,
+            activeWork: false,
+          }),
+        );
+      } finally {
+        stalledWrite.resolve();
+        await bridge.shutdown();
+      }
     });
 
     it('resolves pending permissions before waiting for agent close during kill', async () => {
@@ -27468,6 +33224,81 @@ describe('createAcpSessionBridge', () => {
   });
 
   describe('updateSessionMetadata', () => {
+    it('keeps a live manual rename when the initial title completes late', async () => {
+      const initialWrite = deferred<Record<string, unknown>>();
+      const titleUpdates: unknown[] = [];
+      const bridge = makeBridge({
+        channelFactory: async () =>
+          makeChannel({
+            extMethodImpl: (method, params) => {
+              if (method === SERVE_CONTROL_EXT_METHODS.sessionTitle) {
+                titleUpdates.push(params);
+                if (params['initialDisplayName'] !== undefined) {
+                  return initialWrite.promise;
+                }
+              }
+              return { persisted: true };
+            },
+          }).channel,
+      });
+
+      try {
+        const { sessionId } = await bridge.spawnOrAttach({
+          workspaceCwd: WS_A,
+        });
+        const events: BridgeEvent[] = [];
+        const sub = bridge.subscribeEvents(sessionId);
+        const drain = (async () => {
+          for await (const event of sub) events.push(event);
+        })();
+
+        expect(
+          bridge.initializeSessionTitle?.(sessionId, 'First prompt'),
+        ).toEqual({ displayName: 'First prompt' });
+        expect(bridge.getSessionSummary(sessionId).displayName).toBe(
+          'First prompt',
+        );
+        await vi.waitFor(() => expect(titleUpdates).toHaveLength(1));
+        expect(titleUpdates[0]).toEqual({
+          sessionId,
+          initialDisplayName: 'First prompt',
+        });
+
+        bridge.updateSessionMetadata(sessionId, { displayName: 'My title' });
+        await vi.waitFor(() => expect(titleUpdates).toHaveLength(2));
+        expect(
+          bridge.initializeSessionTitle?.(sessionId, 'Late title'),
+        ).toEqual({ displayName: 'My title' });
+        expect(titleUpdates).toHaveLength(2);
+
+        const beforeInitialReply = bridge.getSessionCatalogVersion().revision;
+        initialWrite.resolve({ persisted: true });
+        await vi.waitFor(() =>
+          expect(bridge.getSessionCatalogVersion().revision).toBe(
+            beforeInitialReply + 1,
+          ),
+        );
+        expect(bridge.getSessionSummary(sessionId).displayName).toBe(
+          'My title',
+        );
+        await bridge.closeSession(sessionId);
+        await drain;
+        expect(
+          events
+            .filter((event) => event.type === 'session_metadata_updated')
+            .map((event) => event.data),
+        ).toEqual([
+          expect.objectContaining({
+            displayName: 'My title',
+            titleSource: 'manual',
+          }),
+        ]);
+      } finally {
+        initialWrite.resolve({ persisted: false });
+        await bridge.shutdown();
+      }
+    });
+
     it('publishes session_metadata_updated event', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -27494,9 +33325,98 @@ describe('createAcpSessionBridge', () => {
         (e) => e.type === 'session_metadata_updated',
       );
       expect(metaEvent).toBeDefined();
-      expect((metaEvent?.data as { displayName: string }).displayName).toBe(
-        'Test Session',
+      expect(metaEvent?.data).toMatchObject({
+        displayName: 'Test Session',
+        titleSource: 'manual',
+      });
+
+      await bridge.closeSession(session.sessionId);
+      await drain;
+      await bridge.shutdown();
+    });
+
+    it('uses automatic provenance for programmatic renames', async () => {
+      const titleUpdates: unknown[] = [];
+      const bridge = makeBridge({
+        channelFactory: async () =>
+          makeChannel({
+            extMethodImpl: (method, params) => {
+              if (method === SERVE_CONTROL_EXT_METHODS.sessionTitle) {
+                titleUpdates.push(params);
+              }
+              return { persisted: true };
+            },
+          }).channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const events: BridgeEvent[] = [];
+      const sub = bridge.subscribeEvents(session.sessionId);
+      const drain = (async () => {
+        for await (const event of sub) events.push(event);
+      })();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        displayName: 'Voice chat',
+        titleSource: 'auto',
+      });
+
+      await vi.waitFor(() => expect(titleUpdates).toHaveLength(1));
+      expect(titleUpdates[0]).toMatchObject({
+        displayName: 'Voice chat',
+        titleSource: 'auto',
+      });
+      await vi.waitFor(() =>
+        expect(
+          events.find((event) => event.type === 'session_metadata_updated')
+            ?.data,
+        ).toMatchObject({
+          displayName: 'Voice chat',
+          titleSource: 'auto',
+        }),
       );
+
+      await bridge.closeSession(session.sessionId);
+      await drain;
+      await bridge.shutdown();
+    });
+
+    it('rejects an empty displayName instead of clearing only the live entry', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        displayName: 'Payments bug',
+      });
+
+      const events: BridgeEvent[] = [];
+      const sub = bridge.subscribeEvents(session.sessionId);
+      const drain = (async () => {
+        for await (const ev of sub) events.push(ev);
+      })();
+      await new Promise((r) => setImmediate(r));
+
+      // A clear is never persisted (the `sessionTitle` persist skips
+      // falsy names), so accepting it would let the stale manual record
+      // resurface through the session-list merge and the `/clear` carry.
+      expect(() =>
+        bridge.updateSessionMetadata(session.sessionId, { displayName: '' }),
+      ).toThrow(InvalidSessionMetadataError);
+      expect(() =>
+        bridge.updateSessionMetadata(session.sessionId, {
+          displayName: '   ',
+        }),
+      ).toThrow(InvalidSessionMetadataError);
+
+      await new Promise((r) => setImmediate(r));
+      expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
+        displayName: 'Payments bug',
+      });
+      expect(
+        events.filter((e) => e.type === 'session_metadata_updated'),
+      ).toHaveLength(0);
 
       await bridge.closeSession(session.sessionId);
       await drain;
@@ -27581,12 +33501,13 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setImmediate(r));
 
       const pr = { number: 9517, url: 'https://github.com/o/r/pull/9517' };
+      const bound = { ...pr, source: 'create' as const };
       const effective = bridge.updateSessionMetadata(session.sessionId, {
         pr,
       });
 
-      expect(effective.prs).toEqual([pr]);
-      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([pr]);
+      expect(effective.prs).toEqual([bound]);
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([bound]);
       await new Promise((r) => setImmediate(r));
       const metaEvent = events.find(
         (e) =>
@@ -27594,7 +33515,8 @@ describe('createAcpSessionBridge', () => {
           (e.data as { prs?: unknown }).prs !== undefined,
       );
       expect(metaEvent).toBeDefined();
-      expect((metaEvent?.data as { prs: Array<typeof pr> }).prs).toEqual([pr]);
+      const eventPrs = (metaEvent?.data as { prs: unknown[] }).prs;
+      expect(eventPrs).toEqual([bound]);
 
       await bridge.closeSession(session.sessionId);
       await drain;
@@ -27626,14 +33548,15 @@ describe('createAcpSessionBridge', () => {
       bridge.seedSessionPrs?.(session.sessionId, [persisted]);
 
       const fresh = { number: 9517, url: 'https://github.com/o/r/pull/9517' };
+      const bound = { ...fresh, source: 'create' as const };
       const effective = bridge.updateSessionMetadata(session.sessionId, {
         pr: fresh,
       });
 
-      expect(effective.prs).toEqual([persisted, fresh]);
+      expect(effective.prs).toEqual([persisted, bound]);
       expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([
         persisted,
-        fresh,
+        bound,
       ]);
       await new Promise((r) => setImmediate(r));
       const metaEvent = events.find(
@@ -27642,10 +33565,8 @@ describe('createAcpSessionBridge', () => {
           (e.data as { prs?: unknown }).prs !== undefined,
       );
       expect(metaEvent).toBeDefined();
-      expect((metaEvent?.data as { prs: Array<typeof fresh> }).prs).toEqual([
-        persisted,
-        fresh,
-      ]);
+      const eventPrs = (metaEvent?.data as { prs: unknown[] }).prs;
+      expect(eventPrs).toEqual([persisted, bound]);
 
       await bridge.closeSession(session.sessionId);
       await drain;
@@ -27666,7 +33587,156 @@ describe('createAcpSessionBridge', () => {
         { number: 1, url: 'https://github.com/o/r/pull/1' },
       ]);
 
-      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([bound]);
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([
+        { ...bound, source: 'create' },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('replaces this-daemon-lifetime bindings on setSessionPrs', async () => {
+      // The backfill cap trim evicts persisted bindings; the hydrated live
+      // entry must follow the sidecar (unlike seed, which defers to
+      // existing bindings) or the summary merge resurrects the evicted
+      // numbers. Unknown session ids are no-ops, not throws.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: { number: 1, url: 'https://github.com/o/r/pull/1' },
+      });
+      expect(() =>
+        bridge.setSessionPrs?.('no-such-session', [
+          { number: 9, url: 'https://github.com/o/r/pull/9' },
+        ]),
+      ).not.toThrow();
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 3,
+          url: 'https://github.com/o/r/pull/3',
+          state: 'merged',
+          issues: [{ number: 7, url: 'https://github.com/o/r/issues/7' }],
+        },
+        { number: 4, url: 'https://github.com/o/r/pull/4' },
+      ]);
+
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([
+        {
+          number: 3,
+          url: 'https://github.com/o/r/pull/3',
+          state: 'merged',
+          issues: [{ number: 7, url: 'https://github.com/o/r/issues/7' }],
+        },
+        { number: 4, url: 'https://github.com/o/r/pull/4' },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('bumps catalog version when setSessionPrs updates activity under the same state (R3-7)', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 42,
+          url: 'https://github.com/o/r/pull/42',
+          state: 'open',
+          activity: {
+            observedAt: '2026-12-01T10:00:00Z',
+            headSha: 'a'.repeat(40),
+            checks: 'passing',
+          },
+        },
+      ]);
+      const v1 = bridge.getSessionCatalogVersion().revision;
+
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 42,
+          url: 'https://github.com/o/r/pull/42',
+          state: 'open',
+          activity: {
+            observedAt: '2026-12-01T10:05:00Z',
+            headSha: 'a'.repeat(40),
+            checks: 'failing',
+            failingChecks: ['CI / unit'],
+            pendingChecks: ['CI / e2e'],
+            pendingChecksTotal: 2,
+            reviewDecision: 'changes_requested',
+          },
+        },
+      ]);
+      const v2 = bridge.getSessionCatalogVersion().revision;
+      expect(v2).toBeGreaterThan(v1);
+      expect(
+        bridge.getSessionSummary(session.sessionId).prs?.[0]?.activity,
+      ).toEqual({
+        observedAt: '2026-12-01T10:05:00Z',
+        headSha: 'a'.repeat(40),
+        checks: 'failing',
+        failingChecks: ['CI / unit'],
+        pendingChecks: ['CI / e2e'],
+        pendingChecksTotal: 2,
+        reviewDecision: 'changes_requested',
+      });
+
+      // Repeating an identical activity snapshot does not bump the catalog revision.
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 42,
+          url: 'https://github.com/o/r/pull/42',
+          state: 'open',
+          activity: {
+            observedAt: '2026-12-01T10:05:00Z',
+            headSha: 'a'.repeat(40),
+            checks: 'failing',
+            failingChecks: ['CI / unit'],
+            pendingChecks: ['CI / e2e'],
+            pendingChecksTotal: 2,
+            reviewDecision: 'changes_requested',
+          },
+        },
+      ]);
+      expect(bridge.getSessionCatalogVersion().revision).toBe(v2);
+
+      // Updating isDraft, mergeStateStatus, or unresolvedReviewThreads bumps the catalog revision.
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 42,
+          url: 'https://github.com/o/r/pull/42',
+          state: 'open',
+          activity: {
+            observedAt: '2026-12-01T10:05:00Z',
+            headSha: 'a'.repeat(40),
+            isDraft: true,
+            checks: 'failing',
+            failingChecks: ['CI / unit'],
+            pendingChecks: ['CI / e2e'],
+            pendingChecksTotal: 2,
+            reviewDecision: 'changes_requested',
+            mergeStateStatus: 'blocked',
+            unresolvedReviewThreads: 2,
+            unresolvedReviewThreadsTruncated: true,
+          },
+        },
+      ]);
+      const v3 = bridge.getSessionCatalogVersion().revision;
+      expect(v3).toBeGreaterThan(v2);
+      expect(
+        bridge.getSessionSummary(session.sessionId).prs?.[0]?.activity,
+      ).toMatchObject({
+        isDraft: true,
+        mergeStateStatus: 'blocked',
+        unresolvedReviewThreads: 2,
+        unresolvedReviewThreadsTruncated: true,
+      });
 
       await bridge.closeSession(session.sessionId);
       await bridge.shutdown();
@@ -27718,7 +33788,9 @@ describe('createAcpSessionBridge', () => {
       const effective = bridge.updateSessionMetadata(session.sessionId, {
         pr: prB,
       });
-      expect(effective.prs).toEqual([prA, prB]);
+      const boundA = { ...prA, source: 'create' as const };
+      const boundB = { ...prB, source: 'create' as const };
+      expect(effective.prs).toEqual([boundA, boundB]);
 
       const prA2 = {
         number: 9500,
@@ -27727,7 +33799,7 @@ describe('createAcpSessionBridge', () => {
       const rebound = bridge.updateSessionMetadata(session.sessionId, {
         pr: prA2,
       });
-      expect(rebound.prs).toEqual([prB, prA2]);
+      expect(rebound.prs).toEqual([boundB, { ...prA2, source: 'create' }]);
 
       await bridge.closeSession(session.sessionId);
       await bridge.shutdown();
@@ -27763,6 +33835,344 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('preserves daemon-derived activity on same-PR re-bind and ignores client-supplied activity', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const prUrl = 'https://github.com/o/r/pull/9517';
+      const daemonActivity = {
+        observedAt: '2026-12-01T10:00:00Z',
+        headSha: 'a'.repeat(40),
+        mergeable: 'conflicting' as const,
+        checks: 'failing' as const,
+        failingChecks: ['CI / unit'],
+        failingChecksTotal: 7,
+      };
+      bridge.seedSessionPrs!(session.sessionId, [
+        { number: 9517, url: prUrl, state: 'open', activity: daemonActivity },
+      ]);
+
+      const spoofed = {
+        number: 9517,
+        url: prUrl,
+        state: 'open' as const,
+        role: 'fix' as const,
+        activity: {
+          observedAt: '2026-12-01T11:00:00Z',
+          checks: 'passing' as const,
+        },
+      };
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: spoofed as never,
+      });
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: prUrl,
+          state: 'open',
+          source: 'create',
+          role: 'fix',
+          activity: daemonActivity,
+        },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('republishes when the same binding returns with a new state', async () => {
+      // The same-binding early return must compare state too: the sidecar
+      // write the caller makes after this returns would otherwise disagree
+      // with the live entry, the event stream, and the response.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const before = bridge.getSessionCatalogVersion().revision;
+
+      const events: BridgeEvent[] = [];
+      const sub = bridge.subscribeEvents(session.sessionId);
+      const drain = (async () => {
+        for await (const ev of sub) events.push(ev);
+      })();
+      await new Promise((r) => setImmediate(r));
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'open',
+        },
+      });
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'merged',
+        },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'merged',
+          source: 'create',
+        },
+      ]);
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual(
+        effective.prs,
+      );
+      expect(bridge.getSessionCatalogVersion().revision).toBe(before + 2);
+
+      await new Promise((r) => setImmediate(r));
+      const prEvents = events.filter(
+        (e) =>
+          e.type === 'session_metadata_updated' &&
+          (e.data as { prs?: unknown }).prs !== undefined,
+      );
+      // Both binds publish: subscribers must see the open->merged
+      // transition, not only the final live entry.
+      expect(prEvents).toHaveLength(2);
+      expect(
+        (prEvents[1]?.data as { prs: Array<{ state?: string }> }).prs?.[0]
+          ?.state,
+      ).toBe('merged');
+
+      await bridge.closeSession(session.sessionId);
+      await drain;
+      await bridge.shutdown();
+    });
+
+    it('preserves the known state on a stateless re-bind', async () => {
+      // Mirrors the sidecar's `bound.state ?? known?.state`: SDK/ACP
+      // clients omit state on re-bind, and the live entry must not reset.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'merged',
+        },
+      });
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517?v=2',
+        },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517?v=2',
+          state: 'merged',
+          source: 'create',
+        },
+      ]);
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual(
+        effective.prs,
+      );
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('does not carry state across a cross-repository re-bind', async () => {
+      // Twin of the sidecar's url-gated carry: a same-numbered PR of
+      // another repository is a different PR and must not inherit the
+      // previous binding's state.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/repo-a/o/pull/9517',
+          state: 'merged',
+        },
+      });
+      // The daemon-derived issue snapshot is repository-specific too.
+      bridge.setSessionPrs?.(session.sessionId, [
+        {
+          number: 9517,
+          url: 'https://github.com/repo-a/o/pull/9517',
+          state: 'merged',
+          issues: [{ number: 7, url: 'https://github.com/repo-a/o/issues/7' }],
+        },
+      ]);
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/repo-b/o/pull/9517',
+        },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: 'https://github.com/repo-b/o/pull/9517',
+          source: 'create',
+        },
+      ]);
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual(
+        effective.prs,
+      );
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('rejects a pr state outside the enum and names the constraint', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      // 'draft' is a likely mistake: gh reports it, but the sidecar and
+      // the badge only know open/merged/closed.
+      expect(() =>
+        bridge.updateSessionMetadata(session.sessionId, {
+          pr: {
+            number: 9517,
+            url: 'https://github.com/o/r/pull/9517',
+            state: 'draft',
+          } as { number: number; url: string },
+        }),
+      ).toThrow(/`state` that is one of `open`, `merged`, or `closed`/);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('propagates state through seedSessionPrs', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const issues = [
+        {
+          number: 7,
+          url: 'https://github.com/o/r/issues/7',
+          state: 'completed' as const,
+        },
+      ];
+      bridge.seedSessionPrs?.(session.sessionId, [
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+          issues,
+        },
+      ]);
+
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+          issues,
+        },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('keeps the seeded issue snapshot on a re-bind of the same pr', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const issues = [{ number: 7, url: 'https://github.com/o/r/issues/7' }];
+      bridge.seedSessionPrs?.(session.sessionId, [
+        { number: 9500, url: 'https://github.com/o/r/pull/9500', issues },
+      ]);
+
+      // The client never binds issues; the daemon-derived snapshot survives
+      // a re-bind that only carries a new state.
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+        },
+      });
+
+      expect(bridge.getSessionSummary(session.sessionId).prs).toEqual([
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+          source: 'create',
+          issues,
+        },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('drops client-supplied issues from a bind', async () => {
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const seeded = [{ number: 7, url: 'https://github.com/o/r/issues/7' }];
+      bridge.seedSessionPrs?.(session.sessionId, [
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          issues: seeded,
+        },
+      ]);
+      const fabricated = { number: 1, url: 'https://github.com/o/r/issues/1' };
+
+      // The input type omits issues; a raw ACP/REST payload can still
+      // carry them, and only the daemon sweep may write the snapshot.
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'open',
+          issues: [fabricated],
+        } as { number: number; url: string },
+      });
+      const fresh = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9501,
+          url: 'https://github.com/o/r/pull/9501',
+          issues: [fabricated],
+        } as { number: number; url: string },
+      });
+
+      expect(fresh.prs).toEqual([
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'open',
+          source: 'create',
+          issues: seeded,
+        },
+        {
+          number: 9501,
+          url: 'https://github.com/o/r/pull/9501',
+          source: 'create',
+        },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
     it('bumps the catalog revision when a pr is bound', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -27780,6 +34190,138 @@ describe('createAcpSessionBridge', () => {
         pr: { number: 9517, url: 'https://github.com/o/r/pull/9517' },
       });
       expect(bridge.getSessionCatalogVersion().revision).toBe(before + 1);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('republishes and bumps the catalog when only the latest state changes', async () => {
+      // Live-state clients refetch only on catalog revision change; a
+      // state-only re-bind short-circuited as "no change" strands the
+      // stale badge state until unrelated catalog churn or a restart.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const events: BridgeEvent[] = [];
+      const sub = bridge.subscribeEvents(session.sessionId);
+      const drain = (async () => {
+        for await (const ev of sub) events.push(ev);
+      })();
+      await new Promise((r) => setImmediate(r));
+
+      const before = bridge.getSessionCatalogVersion().revision;
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'open',
+        },
+      });
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'merged',
+        },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          state: 'merged',
+          source: 'create',
+        },
+      ]);
+      expect(bridge.getSessionCatalogVersion().revision).toBe(before + 2);
+
+      await new Promise((r) => setImmediate(r));
+      const prEvents = events.filter(
+        (e) =>
+          e.type === 'session_metadata_updated' &&
+          (e.data as { prs?: unknown }).prs !== undefined,
+      );
+      expect(prEvents).toHaveLength(2);
+
+      await bridge.closeSession(session.sessionId);
+      await drain;
+      await bridge.shutdown();
+    });
+
+    it('does not inherit the prior state when re-binding a number to another URL', async () => {
+      // The same number in another repository is another PR: inheriting
+      // the old repo's terminal 'merged' would render the new repo's open
+      // PR as merged permanently.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 5,
+          url: 'https://github.com/repo-a/r/pull/5',
+          state: 'merged',
+        },
+      });
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: { number: 5, url: 'https://github.com/repo-b/r/pull/5' },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 5,
+          url: 'https://github.com/repo-b/r/pull/5',
+          source: 'create',
+        },
+      ]);
+
+      await bridge.closeSession(session.sessionId);
+      await bridge.shutdown();
+    });
+
+    it('re-bind of the same PR moves it to latest with the new state', async () => {
+      // A re-bind is a fresh binding event: the number moves to latest and
+      // an omitted-then-supplied state applies; state-only refreshes go
+      // through the sweep, which preserves order.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'open',
+        },
+      });
+      bridge.updateSessionMetadata(session.sessionId, {
+        pr: { number: 9517, url: 'https://github.com/o/r/pull/9517' },
+      });
+      const effective = bridge.updateSessionMetadata(session.sessionId, {
+        pr: {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+        },
+      });
+
+      expect(effective.prs).toEqual([
+        {
+          number: 9517,
+          url: 'https://github.com/o/r/pull/9517',
+          source: 'create',
+        },
+        {
+          number: 9500,
+          url: 'https://github.com/o/r/pull/9500',
+          state: 'merged',
+          source: 'create',
+        },
+      ]);
 
       await bridge.closeSession(session.sessionId);
       await bridge.shutdown();
@@ -27841,6 +34383,122 @@ describe('createAcpSessionBridge', () => {
 
       await bridge.closeSession(session.sessionId);
       await bridge.shutdown();
+    });
+
+    it('reconciles the live list to the authoritative persisted list', async () => {
+      // The sidecar cap evicts by provenance authority (the created
+      // binding at the head survives, the oldest REVIEW goes) while the
+      // bridge merge above caps positionally (the head goes); once 11
+      // numbers accumulate the two stores evict DIFFERENT entries. The
+      // metadata routes reconcile the live entry to the persisted list
+      // after upsert — without that, every later event and rename
+      // response serves the diverged list until daemon restart.
+      const bridge = makeBridge({
+        channelFactory: async () => makeChannel().channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const dir = await fsp.mkdtemp(
+        path.join(os.tmpdir(), 'bridge-pr-reconcile-'),
+      );
+      // Not `${session.sessionId}.pr.json`: the bridge id is `sess:<cwd>`,
+      // so on Windows the filename carries a drive colon and separators and
+      // the sidecar's `mkdir(dirname)` fails with ENOENT. Production paths
+      // come from sessionService and key off the persisted UUID instead.
+      const sidecarPath = path.join(dir, 'session.pr.json');
+      try {
+        // The finding's shape: the created PR at position 0, nine reviews.
+        const seeded: SessionPr[] = [
+          {
+            number: 1,
+            url: 'https://github.com/o/r/pull/1',
+            createdAt: '2026-08-20T00:00:00.000Z',
+            source: 'create',
+          },
+          ...Array.from({ length: 9 }, (_, i) => ({
+            number: i + 2,
+            url: `https://github.com/o/r/pull/${i + 2}`,
+            createdAt: `2026-08-20T00:00:0${i + 1}.000Z`,
+            source: 'review' as const,
+          })),
+        ];
+        await writeSessionPrs(sidecarPath, seeded);
+        const persisted = await upsertSessionPr(sidecarPath, {
+          number: 11,
+          url: 'https://github.com/o/r/pull/11',
+          source: 'create',
+        });
+        // The authority-ranked cap keeps the created #1 and evicts the
+        // oldest review (#2).
+        expect(persisted.map((p) => p.number)).toEqual([
+          1, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        ]);
+
+        bridge.seedSessionPrs?.(session.sessionId, seeded);
+        const events: BridgeEvent[] = [];
+        const sub = bridge.subscribeEvents(session.sessionId);
+        const drain = (async () => {
+          for await (const ev of sub) events.push(ev);
+        })();
+        await new Promise((r) => setImmediate(r));
+        bridge.updateSessionMetadata(session.sessionId, {
+          pr: { number: 11, url: 'https://github.com/o/r/pull/11' },
+        });
+        // The positional bridge merge evicted #1 — the stores diverged…
+        expect(
+          bridge.getSessionSummary(session.sessionId).prs?.map((p) => p.number),
+        ).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        // …until the route reconciles the entry to the persisted list.
+        const reconciled = persisted.map(({ number, url, state, source }) => ({
+          number,
+          url,
+          ...(state ? { state } : {}),
+          ...(source ? { source } : {}),
+        }));
+        expect(bridge.getSessionSummary(session.sessionId).prs).not.toEqual(
+          reconciled,
+        );
+        const revisionBeforeSet = bridge.getSessionCatalogVersion().revision;
+        bridge.setSessionPrs?.(session.sessionId, persisted);
+        expect(bridge.getSessionSummary(session.sessionId).prs).toEqual(
+          reconciled,
+        );
+        // The mutation's own event went out with the diverged list; the
+        // reconcile must publish a corrective event carrying the
+        // authoritative list and advance the catalog so revision-gated
+        // refetchers re-trigger — silence here left event consumers on
+        // the wrong list until unrelated churn.
+        await new Promise((r) => setImmediate(r));
+        const prEvents = events.filter(
+          (e) =>
+            e.type === 'session_metadata_updated' &&
+            (e.data as { prs?: unknown }).prs !== undefined,
+        );
+        expect(
+          (
+            prEvents[prEvents.length - 1]?.data as {
+              prs?: Array<{ number: number }>;
+            }
+          ).prs?.map((p) => p.number),
+        ).toEqual([1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        expect(bridge.getSessionCatalogVersion().revision).toBe(
+          revisionBeforeSet + 1,
+        );
+        // Reconciling to a list the live entry already matches is a no-op:
+        // no event, no revision bump.
+        const eventCount = events.length;
+        bridge.setSessionPrs?.(session.sessionId, persisted);
+        await new Promise((r) => setImmediate(r));
+        expect(events.length).toBe(eventCount);
+        expect(bridge.getSessionCatalogVersion().revision).toBe(
+          revisionBeforeSet + 1,
+        );
+
+        await bridge.closeSession(session.sessionId);
+        await drain;
+        await bridge.shutdown();
+      } finally {
+        await fsp.rm(dir, { recursive: true, force: true });
+      }
     });
 
     it('does not apply displayName when the combined pr is invalid', async () => {
@@ -28357,6 +35015,80 @@ describe('extractErrorMessage', () => {
         },
       }),
     ).toBe('<503> model serving is throttled');
+  });
+
+  it('extracts nested provider messages from data.error.message', () => {
+    // Shape the ACP SDK produces when the agent throws an error whose
+    // message is a JSON string: internalError(JSON.parse(message)).
+    expect(
+      extractErrorMessage(
+        new RequestError(-32603, 'Internal error', {
+          error: {
+            message:
+              'The engine is currently overloaded, please try again later',
+            type: 'engine_overloaded_error',
+          },
+        }),
+      ),
+    ).toBe('The engine is currently overloaded, please try again later');
+  });
+
+  it('extracts string data.error from JSON-RPC error data', () => {
+    expect(
+      extractErrorMessage({
+        code: -32603,
+        message: 'Internal error',
+        data: { error: 'plain string detail' },
+      }),
+    ).toBe('plain string detail');
+  });
+
+  it('prefers top-level data.details over nested data.error.message', () => {
+    expect(
+      extractErrorMessage({
+        code: -32603,
+        message: 'Internal error',
+        data: { details: 'top', error: { message: 'nested' } },
+      }),
+    ).toBe('top');
+  });
+
+  it('prefers top-level data.message over nested data.error.message', () => {
+    expect(
+      extractErrorMessage({
+        code: -32603,
+        message: 'Internal error',
+        data: { message: 'top', error: { message: 'nested' } },
+      }),
+    ).toBe('top');
+  });
+
+  it('falls back to message when data.error has no usable string', () => {
+    expect(
+      extractErrorMessage(
+        new RequestError(-32603, 'Internal error', {
+          error: { type: 'engine_overloaded_error' },
+        }),
+      ),
+    ).toBe('Internal error');
+  });
+
+  it('falls back to message when data.error is an empty string', () => {
+    expect(
+      extractErrorMessage(
+        new RequestError(-32603, 'Internal error', { error: '' }),
+      ),
+    ).toBe('Internal error');
+  });
+
+  it('falls back to message when data.error.message is an empty string', () => {
+    expect(
+      extractErrorMessage(
+        new RequestError(-32603, 'Internal error', {
+          error: { message: '' },
+        }),
+      ),
+    ).toBe('Internal error');
   });
 
   it('extracts details from Error subclasses with JSON-RPC data', () => {
@@ -29540,7 +36272,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
           get(target, prop) {
             if (prop === 'unstable_setSessionModel') {
               return async () => {
-                throw new Error('agent refused model switch');
+                throw new RequestError(-32603, 'Internal error', {
+                  message: 'agent refused model switch',
+                });
               };
             }
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -29576,6 +36310,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const it2 = iter[Symbol.asyncIterator]();
       const next = await it2.next();
       expect(next.value?.type).toBe('model_switch_failed');
+      expect(next.value?.data).toMatchObject({
+        error: 'agent refused model switch',
+      });
       // Give any (incorrectly) scheduled reconcile a tick to fire.
       await new Promise((r) => setTimeout(r, 10));
       expect(statusReads).toBe(0);
@@ -29881,26 +36618,51 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
-    it('syncs peer session cache on persisted approval-mode change (snapshot reflects new mode)', async () => {
-      // F7qEK: when session A persists a mode change, peer session B's
-      // cache should be updated so a subsequent snapshot on B reports
-      // the new workspace default — not the stale pre-change value.
+    it('preserves peer session approval-mode cache on persisted approval-mode change', async () => {
+      // Persisting a mode change on session A updates the workspace
+      // default for future sessions, but does not change peer session B's
+      // live agent Config — so B's cached snapshot must retain B's own
+      // approval mode and plan execution mode.
+      const modesById = new Map<
+        string,
+        {
+          currentModeId: string;
+          availableModes: [];
+          _meta?: { planExecutionMode?: string };
+        }
+      >();
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent({
+          newSessionImpl: () => {
+            const index = modesById.size;
+            const sessionId = `peer-cache-${index}`;
+            const modes =
+              index === 1
+                ? {
+                    currentModeId: 'plan',
+                    availableModes: [] as [],
+                    _meta: { planExecutionMode: 'default' },
+                  }
+                : { currentModeId: 'default', availableModes: [] as [] };
+            modesById.set(sessionId, modes);
+            return Promise.resolve({ sessionId, modes });
+          },
           extMethodImpl: (method, params) => {
-            if (method === 'qwen/control/session/approval_mode') {
+            const payload = params as { sessionId?: string; mode?: string };
+            const modes = modesById.get(String(payload.sessionId));
+            if (method === 'qwen/control/session/approval_mode' && modes) {
+              const previous = modes.currentModeId;
+              modes.currentModeId = String(payload.mode);
+              modes._meta = undefined;
               return Promise.resolve({
-                previous: 'default',
-                current: (params as { mode: string }).mode,
+                previous,
+                current: modes.currentModeId,
               });
             }
             if (method === 'qwen/status/session/context') {
-              // Status RPC returns agent's authoritative mode. After the
-              // persist, the agent is on 'yolo' — return it so reconcile
-              // sees no drift and does not emit a corrective.
               return Promise.resolve({
-                state: { modes: { currentModeId: 'yolo' } },
+                state: { modes: modes ?? { currentModeId: 'default' } },
               });
             }
             return Promise.resolve({});
@@ -29922,13 +36684,11 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         sessionScope: 'thread',
         persistApprovalMode: async () => {},
       });
-      // Two sessions in the same workspace (thread scope → each attach
-      // creates a new session).
       const sessionA = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const sessionB = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(sessionA.sessionId).not.toBe(sessionB.sessionId);
 
-      // Persist a mode change on A.
+      // Persist a mode change on A with planMode omitted.
       await bridge.setSessionApprovalMode(
         sessionA.sessionId,
         ApprovalMode.YOLO,
@@ -29936,7 +36696,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         undefined,
       );
 
-      // Subscribe on B with snapshot — should reflect the persisted mode.
+      // Subscribe on B with snapshot — must retain B's own mode and plan state.
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(sessionB.sessionId, {
         signal: abort.signal,
@@ -29945,10 +36705,10 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const it2 = iter[Symbol.asyncIterator]();
       const first = await it2.next();
       expect(first.value?.type).toBe('session_snapshot');
-      expect(
-        (first.value?.data as { currentApprovalMode: string | null })
-          .currentApprovalMode,
-      ).toBe('yolo');
+      expect(first.value?.data).toMatchObject({
+        currentApprovalMode: 'plan',
+        planExecutionMode: 'default',
+      });
       abort.abort();
       await bridge.shutdown();
     });
@@ -30074,6 +36834,1174 @@ describe('channelIdleTimeoutMs', () => {
 });
 
 describe('preheat', () => {
+  it('reports cold, starting, and idle from one atomic lifecycle snapshot', async () => {
+    const handle = makeChannel();
+    const factoryResult = deferred<typeof handle.channel>();
+    const factory: ChannelFactory = async () => await factoryResult.promise;
+    const bridge = makeBridge({ channelFactory: factory });
+
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toEqual({
+      state: 'cold',
+      runtimeLive: false,
+      runtimeEpoch: 0,
+      activeWork: false,
+    });
+
+    const preheat = bridge.preheat();
+    await vi.waitFor(() => {
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'starting',
+        runtimeLive: false,
+        runtimeEpoch: 0,
+        activeWork: true,
+      });
+    });
+
+    factoryResult.resolve(handle.channel);
+    await preheat;
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toEqual({
+      state: 'idle',
+      runtimeLive: true,
+      runtimeEpoch: 1,
+      activeWork: false,
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('keeps an outer runtime reservation after channel startup completes', async () => {
+    const handle = makeChannel();
+    const preheatInnerCompleted = deferred<void>();
+    const releasePreheat = deferred<void>();
+    const telemetry: BridgeTelemetry = {
+      captureContext: () => undefined,
+      runWithContext: (_captured, fn) => fn(),
+      async withSpan(operation, _attributes, fn) {
+        const result = await fn();
+        if (operation === 'channel.preheat') {
+          preheatInnerCompleted.resolve();
+          await releasePreheat.promise;
+        }
+        return result;
+      },
+      event() {},
+      injectPromptContext: (request) => request,
+    };
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      telemetry,
+    });
+
+    const preheat = bridge.preheat();
+    await preheatInnerCompleted.promise;
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+      state: 'active',
+      runtimeLive: true,
+      activeWork: true,
+    });
+
+    releasePreheat.resolve();
+    await preheat;
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+      state: 'idle',
+      runtimeLive: true,
+      activeWork: false,
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('rejects a channel that exits before initialization can publish it', async () => {
+    const handle = makeChannel({
+      initializeImpl: async () => {
+        handle.crash({ exitCode: 1, signalCode: null });
+        await Promise.resolve();
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          agentInfo: { name: 'fake-agent', version: '0' },
+          authMethods: [],
+          agentCapabilities: {},
+        };
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+    });
+
+    await expect(bridge.preheat()).rejects.toBeInstanceOf(
+      BridgeChannelClosedError,
+    );
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toEqual({
+      state: 'cold',
+      runtimeLive: false,
+      runtimeEpoch: 0,
+      activeWork: false,
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('clears a timed-out physical spawn so a later preheat can retry', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const stuckFactory = new Promise<never>(() => {});
+      let factoryCalls = 0;
+      const factory: ChannelFactory = async () => {
+        factoryCalls++;
+        if (factoryCalls === 1) return await stuckFactory;
+        return handle.channel;
+      };
+      const bridge = makeBridge({
+        channelFactory: factory,
+        initializeTimeoutMs: 50,
+      });
+
+      const firstPreheat = bridge.preheat();
+      void firstPreheat.catch(() => undefined);
+      await vi.waitFor(() => expect(factoryCalls).toBe(1));
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!().state).toBe(
+        'starting',
+      );
+
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(firstPreheat).rejects.toThrow(/channel factory timed out/);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toEqual({
+        state: 'cold',
+        runtimeLive: false,
+        runtimeEpoch: 0,
+        activeWork: false,
+      });
+
+      await bridge.preheat();
+      expect(factoryCalls).toBe(2);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'idle',
+        runtimeLive: true,
+        runtimeEpoch: 1,
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('kills a channel returned after its factory deadline without publishing it', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const factoryResult = deferred<typeof handle.channel>();
+      const bridge = makeBridge({
+        channelFactory: async () => await factoryResult.promise,
+        initializeTimeoutMs: 50,
+      });
+
+      const preheat = bridge.preheat();
+      void preheat.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!().state).toBe(
+          'starting',
+        );
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(preheat).rejects.toThrow(/channel factory timed out/);
+
+      factoryResult.resolve(handle.channel);
+      await vi.waitFor(() => expect(handle.killed).toBe(true));
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toEqual({
+        state: 'cold',
+        runtimeLive: false,
+        runtimeEpoch: 0,
+        activeWork: false,
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps runtime epochs monotonic across bridge replacement', async () => {
+    let runtimeEpoch = 0;
+    const runtimeEpochSource: BridgeRuntimeEpochSource = {
+      current: () => runtimeEpoch,
+      allocate: () => ++runtimeEpoch,
+    };
+    const firstHandle = makeChannel();
+    const firstBridge = makeBridge({
+      channelFactory: async () => firstHandle.channel,
+      runtimeEpochSource,
+    });
+
+    await firstBridge.preheat();
+    expect(
+      firstBridge.getWorkspaceRuntimeLifecycleSnapshot!().runtimeEpoch,
+    ).toBe(1);
+    await firstBridge.shutdown();
+
+    const secondHandle = makeChannel();
+    const secondBridge = makeBridge({
+      channelFactory: async () => secondHandle.channel,
+      runtimeEpochSource,
+    });
+    expect(secondBridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+      state: 'cold',
+      runtimeLive: false,
+      runtimeEpoch: 1,
+    });
+
+    await secondBridge.preheat();
+    expect(
+      secondBridge.getWorkspaceRuntimeLifecycleSnapshot!().runtimeEpoch,
+    ).toBe(2);
+    await secondBridge.shutdown();
+  });
+
+  it('reaps an idle-timeout-zero preheat after workspace status settles', async () => {
+    const statusResult = deferred<Record<string, unknown>>();
+    const statusMethod = 'qwen/status/workspace/test';
+    const handle = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === statusMethod) return await statusResult.promise;
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      channelIdleTimeoutMs: 0,
+    });
+    await bridge.preheat();
+
+    const status = bridge.queryWorkspaceStatus(statusMethod, () => ({
+      idle: true,
+    }));
+    await vi.waitFor(() =>
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: statusMethod,
+        params: { cwd: WS_A },
+      }),
+    );
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+      state: 'active',
+      runtimeLive: true,
+      activeWork: true,
+    });
+    expect(handle.killed).toBe(false);
+
+    statusResult.resolve({ ready: true });
+    await expect(status).resolves.toEqual({ ready: true });
+    expect(handle.killed).toBe(true);
+    expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+      state: 'cold',
+      runtimeLive: false,
+      activeWork: false,
+    });
+
+    await bridge.shutdown();
+  });
+
+  it('tags live Skills status with its runtime epoch', async () => {
+    const handle = makeChannel({
+      extMethodImpl: async (method) =>
+        method === SERVE_STATUS_EXT_METHODS.workspaceSkills
+          ? {
+              v: 1,
+              workspaceCwd: WS_A,
+              initialized: true,
+              skills: [],
+            }
+          : {},
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+
+    await bridge.preheat();
+
+    await expect(
+      bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceSkills,
+        () => ({ initialized: false, skills: [] }),
+      ),
+    ).resolves.toMatchObject({ initialized: true, runtimeEpoch: 1 });
+
+    await bridge.shutdown();
+  });
+
+  it('reaps an idle-timeout-zero channel whose session is removed mid-initialization', async () => {
+    const handle = makeChannel({
+      extMethodImpl: (method) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionApprovalMode) {
+          throw new Error('approval mode rejected');
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      channelIdleTimeoutMs: 0,
+    });
+
+    const err = await bridge
+      .spawnOrAttach({
+        workspaceCwd: WS_A,
+        approvalMode: ApprovalMode.YOLO,
+      })
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+    expect(err).not.toBeNull();
+    await vi.waitFor(() => expect(handle.killed).toBe(true));
+    await vi.waitFor(() =>
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'cold',
+        runtimeLive: false,
+        activeWork: false,
+      }),
+    );
+
+    await bridge.shutdown();
+  });
+
+  it('aborts the startup signal when channel initialization fails', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const handle = makeChannel({
+      initializeThrows: new Error('handshake refused'),
+    });
+    const bridge = makeBridge({
+      channelFactory: async (_workspaceCwd, _childEnvOverrides, signal) => {
+        capturedSignal = signal;
+        return handle.channel;
+      },
+    });
+
+    const err = await bridge.preheat().then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).not.toBeNull();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(handle.killed).toBe(true);
+    await bridge.shutdown();
+  });
+
+  it('aborts the startup signal when the runtime epoch regresses', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const handle = makeChannel();
+    const bridge = makeBridge({
+      channelFactory: async (_workspaceCwd, _childEnvOverrides, signal) => {
+        capturedSignal = signal;
+        return handle.channel;
+      },
+      runtimeEpochSource: {
+        current: () => 5,
+        allocate: () => 5,
+      },
+    });
+
+    await expect(bridge.preheat()).rejects.toThrow(/monotonically/);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(handle.killed).toBe(true);
+    await bridge.shutdown();
+  });
+
+  it('aborts the startup signal when the channel factory times out', async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const handle = makeChannel();
+      const factoryResult = deferred<typeof handle.channel>();
+      const bridge = makeBridge({
+        channelFactory: async (_workspaceCwd, _childEnvOverrides, signal) => {
+          capturedSignal = signal;
+          return await factoryResult.promise;
+        },
+        initializeTimeoutMs: 50,
+      });
+
+      const preheat = bridge.preheat();
+      void preheat.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(preheat).rejects.toThrow(/channel factory timed out/);
+      expect(capturedSignal?.aborted).toBe(true);
+
+      factoryResult.resolve(handle.channel);
+      await vi.waitFor(() => expect(handle.killed).toBe(true));
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      label: 'MCP initialization',
+      method: SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize,
+      timeoutMs: 50,
+      invoke: (bridge: ReturnType<typeof makeBridge>) =>
+        bridge.initializeWorkspaceMcp(),
+    },
+    {
+      label: 'MCP authentication',
+      method: SERVE_CONTROL_EXT_METHODS.workspaceMcpManage,
+      timeoutMs: 600_000,
+      invoke: (bridge: ReturnType<typeof makeBridge>) =>
+        bridge.manageMcpServer('aone', 'authenticate', undefined),
+    },
+  ])(
+    'retires a kept-alive channel when $label exceeds its physical lease',
+    async ({ method, timeoutMs, invoke }) => {
+      vi.useFakeTimers();
+      try {
+        const stalledResult = deferred<Record<string, unknown>>();
+        const firstHandle = makeChannel({
+          extMethodImpl: async (candidate) =>
+            candidate === method ? await stalledResult.promise : {},
+        });
+        const secondHandle = makeChannel();
+        const channelFactory = vi
+          .fn()
+          .mockResolvedValueOnce(firstHandle.channel)
+          .mockResolvedValueOnce(secondHandle.channel);
+        const bridge = makeBridge({
+          channelFactory,
+          initializeTimeoutMs: 50,
+        });
+
+        await bridge.preheat({ keepAliveMs: 600_000 });
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+          state: 'idle',
+          runtimeLive: true,
+          runtimeEpoch: 1,
+        });
+
+        const request = invoke(bridge);
+        void request.catch(() => undefined);
+        await vi.waitFor(() =>
+          expect(firstHandle.agent.extMethodCalls).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                method,
+              }),
+            ]),
+          ),
+        );
+
+        await vi.advanceTimersByTimeAsync(timeoutMs);
+        await expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
+        expect(firstHandle.killed).toBe(true);
+        await vi.waitFor(() =>
+          expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+            state: 'cold',
+            runtimeLive: false,
+            runtimeEpoch: 1,
+            activeWork: false,
+          }),
+        );
+
+        await bridge.preheat({ keepAliveMs: 600_000 });
+        expect(channelFactory).toHaveBeenCalledTimes(2);
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+          state: 'idle',
+          runtimeLive: true,
+          runtimeEpoch: 2,
+        });
+
+        await bridge.shutdown();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('retires a kept-alive channel when MCP detail discovery times out', async () => {
+    vi.useFakeTimers();
+    const detailResult = deferred<Record<string, unknown>>();
+    const firstHandle = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+          return {
+            v: 1,
+            workspaceCwd: WS_A,
+            initialized: true,
+            discoveryState: 'completed',
+            servers: [{ name: 'aone', mcpStatus: 'connected' }],
+          };
+        }
+        if (
+          method === SERVE_STATUS_EXT_METHODS.workspaceMcpTools ||
+          method === SERVE_STATUS_EXT_METHODS.workspaceMcpResources
+        ) {
+          return await detailResult.promise;
+        }
+        return {};
+      },
+    });
+    const secondHandle = makeChannel();
+    const channelFactory = vi
+      .fn()
+      .mockResolvedValueOnce(firstHandle.channel)
+      .mockResolvedValueOnce(secondHandle.channel);
+    const bridge = makeBridge({
+      channelFactory,
+      initializeTimeoutMs: 50,
+    });
+
+    try {
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      const status = bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      );
+      void status.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(firstHandle.agent.extMethodCalls).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            method: SERVE_STATUS_EXT_METHODS.workspaceMcpTools,
+          }),
+          expect.objectContaining({
+            method: SERVE_STATUS_EXT_METHODS.workspaceMcpResources,
+          }),
+        ]),
+      );
+
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(status).resolves.toMatchObject({
+        discoveryState: 'completed',
+      });
+      expect(firstHandle.killed).toBe(true);
+      await vi.waitFor(() =>
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+          state: 'cold',
+          runtimeLive: false,
+          runtimeEpoch: 1,
+          activeWork: false,
+        }),
+      );
+
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      expect(channelFactory).toHaveBeenCalledTimes(2);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'idle',
+        runtimeLive: true,
+        runtimeEpoch: 2,
+      });
+    } finally {
+      detailResult.resolve({});
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers MCP detail timeout retirement until active sessions drain', async () => {
+    vi.useFakeTimers();
+    const detailResult = deferred<Record<string, unknown>>();
+    const handle = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+          return {
+            v: 1,
+            workspaceCwd: WS_A,
+            initialized: true,
+            discoveryState: 'completed',
+            servers: [{ name: 'aone', mcpStatus: 'connected' }],
+          };
+        }
+        if (
+          method === SERVE_STATUS_EXT_METHODS.workspaceMcpTools ||
+          method === SERVE_STATUS_EXT_METHODS.workspaceMcpResources
+        ) {
+          return await detailResult.promise;
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 50,
+    });
+
+    try {
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const status = bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+
+      await expect(status).resolves.toMatchObject({
+        discoveryState: 'completed',
+      });
+      expect(handle.killed).toBe(false);
+      await expect(
+        bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'still alive' }],
+        }),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+
+      await bridge.closeSession(session.sessionId);
+      expect(handle.killed).toBe(true);
+    } finally {
+      detailResult.resolve({});
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers a workspace status timeout until active sessions drain', async () => {
+    vi.useFakeTimers();
+    const stalledStatus = deferred<Record<string, unknown>>();
+    const handle = makeChannel({
+      extMethodImpl: async (method) =>
+        method === SERVE_STATUS_EXT_METHODS.workspaceMcp
+          ? await stalledStatus.promise
+          : {},
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      initializeTimeoutMs: 50,
+      channelIdleTimeoutMs: 600_000,
+    });
+
+    try {
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const status = bridge.queryWorkspaceStatus(
+        SERVE_STATUS_EXT_METHODS.workspaceMcp,
+        () => ({ discoveryState: 'not_started', servers: [] }),
+      );
+      void status.catch(() => undefined);
+
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(status).rejects.toBeInstanceOf(BridgeTimeoutError);
+      expect(handle.killed).toBe(false);
+      expect(bridge.sessionCount).toBe(1);
+      await expect(
+        bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'still alive' }],
+        }),
+      ).resolves.toMatchObject({ stopReason: 'end_turn' });
+
+      await bridge.closeSession(session.sessionId);
+      expect(handle.killed).toBe(true);
+    } finally {
+      stalledStatus.resolve({});
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a shared channel while a timed-out new session RPC settles', async () => {
+    vi.useFakeTimers();
+    const stalledStarted = deferred<void>();
+    const stalled = deferred<Record<string, unknown>>();
+    let newSessionCalls = 0;
+    const firstHandle = makeChannel({
+      extMethodImpl: activeWorkCloseImpl,
+      newSessionImpl: async () => {
+        newSessionCalls++;
+        if (newSessionCalls === 1) {
+          return { sessionId: 'live-session' };
+        }
+        stalledStarted.resolve();
+        return (await stalled.promise) as NewSessionResponse;
+      },
+    });
+    const secondHandle = makeChannel();
+    const channelFactory = vi
+      .fn()
+      .mockResolvedValueOnce(firstHandle.channel)
+      .mockResolvedValueOnce(secondHandle.channel);
+    const bridge = makeBridge({
+      channelFactory,
+      initializeTimeoutMs: 50,
+      sessionScope: 'thread',
+    });
+
+    try {
+      await bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      const request = bridge.spawnOrAttach({
+        workspaceCwd: WS_A,
+        sessionScope: 'thread',
+      });
+      void request.catch(() => undefined);
+      await stalledStarted.promise;
+
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
+      expect(firstHandle.killed).toBe(false);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'active',
+        runtimeLive: true,
+        runtimeEpoch: 1,
+        activeWork: true,
+      });
+
+      stalled.resolve({ sessionId: 'late-session' });
+      await vi.advanceTimersByTimeAsync(0);
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      expect(channelFactory).toHaveBeenCalledTimes(1);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'active',
+        runtimeLive: true,
+        runtimeEpoch: 1,
+      });
+    } finally {
+      stalled.resolve({ sessionId: 'late-session' });
+      await bridge.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('transfers an outer reservation before an idle workspace call drains', async () => {
+    const statusResult = deferred<Record<string, unknown>>();
+    const initializeResult = deferred<Record<string, unknown>>();
+    const statusMethod = 'qwen/status/workspace/reservation-race';
+    const handle = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === statusMethod) return await statusResult.promise;
+        if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize) {
+          return await initializeResult.promise;
+        }
+        return {};
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      channelIdleTimeoutMs: 0,
+    });
+    await bridge.preheat();
+
+    const status = bridge.queryWorkspaceStatus(statusMethod, () => ({
+      idle: true,
+    }));
+    await vi.waitFor(() =>
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: statusMethod,
+        params: { cwd: WS_A },
+      }),
+    );
+
+    statusResult.resolve({ ready: true });
+    const initialize = bridge.initializeWorkspaceMcp();
+    await vi.waitFor(() =>
+      expect(handle.agent.extMethodCalls).toContainEqual({
+        method: SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize,
+        params: { cwd: WS_A },
+      }),
+    );
+    expect(handle.killed).toBe(false);
+
+    initializeResult.resolve({ accepted: false });
+    await expect(status).resolves.toEqual({ ready: true });
+    await expect(initialize).resolves.toEqual({ accepted: false });
+    expect(handle.killed).toBe(true);
+
+    await bridge.shutdown();
+  });
+
+  it('terminates the owning channel when MCP discovery exceeds its lease', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize
+            ? { accepted: true }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      await expect(bridge.initializeWorkspaceMcp()).resolves.toEqual({
+        accepted: true,
+      });
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'active',
+        runtimeLive: true,
+        activeWork: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(handle.killed).toBe(true);
+      await vi.waitFor(() =>
+        expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+          state: 'cold',
+          runtimeLive: false,
+          activeWork: false,
+        }),
+      );
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers an MCP discovery timeout until active sessions drain', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel({
+        extMethodImpl: async (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.workspaceMcpInitialize
+            ? { accepted: true }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        channelIdleTimeoutMs: 600_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.initializeWorkspaceMcp();
+      await vi.advanceTimersByTimeAsync(300_000);
+
+      expect(handle.killed).toBe(false);
+      expect(bridge.sessionCount).toBe(1);
+
+      await bridge.closeSession(session.sessionId);
+      expect(handle.killed).toBe(true);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers missing MCP auth retirement until active sessions drain', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage) {
+            return {
+              serverName: 'aone',
+              action: 'authenticate',
+              ok: true,
+              pending: true,
+            };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+            return {
+              v: 1,
+              workspaceCwd: WS_A,
+              initialized: true,
+              discoveryState: 'completed',
+              servers: [],
+            };
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        channelIdleTimeoutMs: 600_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await expect(
+        bridge.manageMcpServer('aone', 'authenticate', undefined),
+      ).resolves.toMatchObject({
+        serverName: 'aone',
+        action: 'authenticate',
+        pending: true,
+      });
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'active',
+        runtimeLive: true,
+        activeWork: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(handle.killed).toBe(false);
+      expect(bridge.sessionCount).toBe(1);
+
+      await bridge.closeSession(session.sessionId);
+      expect(handle.killed).toBe(true);
+      expect(bridge.sessionCount).toBe(0);
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks MCP auth before its deadline can terminate active sessions', async () => {
+    vi.useFakeTimers();
+    try {
+      let statusRequests = 0;
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage) {
+            return {
+              serverName: 'aone',
+              action: 'authenticate',
+              ok: true,
+              pending: true,
+            };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+            statusRequests += 1;
+            return {
+              v: 1,
+              workspaceCwd: WS_A,
+              initialized: true,
+              discoveryState: 'completed',
+              servers: [
+                {
+                  name: 'aone',
+                  authenticationState:
+                    statusRequests === 1 ? 'pending' : 'succeeded',
+                },
+              ],
+            };
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.manageMcpServer('aone', 'authenticate', undefined);
+      expect(statusRequests).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      await vi.waitFor(() => expect(statusRequests).toBe(2));
+      expect(handle.killed).toBe(false);
+      expect(bridge.getWorkspaceRuntimeLifecycleSnapshot!()).toMatchObject({
+        state: 'active',
+        runtimeLive: true,
+        activeWork: true,
+      });
+
+      await bridge.closeSession(session.sessionId);
+      expect(handle.killed).toBe(true);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let a superseded MCP auth timer terminate the renewed channel', async () => {
+    vi.useFakeTimers();
+    try {
+      let authenticationRequests = 0;
+      let statusRequests = 0;
+      const expiryStatusStarted = deferred<void>();
+      const expiryStatus = deferred<Record<string, unknown>>();
+      const handle = makeChannel({
+        extMethodImpl: async (method) => {
+          if (method === SERVE_CONTROL_EXT_METHODS.workspaceMcpManage) {
+            authenticationRequests++;
+            return {
+              serverName: 'aone',
+              action: 'authenticate',
+              ok: true,
+              pending: true,
+            };
+          }
+          if (method === SERVE_STATUS_EXT_METHODS.workspaceMcp) {
+            statusRequests++;
+            if (statusRequests === 2) {
+              expiryStatusStarted.resolve();
+              return await expiryStatus.promise;
+            }
+            return {
+              v: 1,
+              workspaceCwd: WS_A,
+              initialized: true,
+              discoveryState: 'completed',
+              servers: [{ name: 'aone', authenticationState: 'pending' }],
+            };
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await bridge.manageMcpServer('aone', 'authenticate', undefined);
+
+      const expiry = vi.advanceTimersByTimeAsync(600_000);
+      await expiryStatusStarted.promise;
+      const renewal = bridge.manageMcpServer('aone', 'authenticate', undefined);
+      await vi.waitFor(() => expect(authenticationRequests).toBe(2));
+      expiryStatus.resolve({
+        v: 1,
+        workspaceCwd: WS_A,
+        initialized: true,
+        discoveryState: 'completed',
+        servers: [{ name: 'aone', authenticationState: 'pending' }],
+      });
+      await Promise.all([expiry, renewal]);
+
+      expect(handle.killed).toBe(false);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors the longest keep-alive from concurrent preheats', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const factoryResult = deferred<typeof handle.channel>();
+      let factoryCalls = 0;
+      const bridge = makeBridge({
+        channelFactory: async () => {
+          factoryCalls++;
+          return await factoryResult.promise;
+        },
+      });
+
+      const shortPreheat = bridge.preheat({ keepAliveMs: 1_000 });
+      const longPreheat = bridge.preheat({ keepAliveMs: 10_000 });
+      await vi.waitFor(() => expect(factoryCalls).toBe(1));
+      factoryResult.resolve(handle.channel);
+      await Promise.all([shortPreheat, longPreheat]);
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handle.killed).toBe(true);
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('arms a keep-alive when a concurrent plain preheat finishes last', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const releasePlainPreheat = deferred<void>();
+      let preheatSpanCount = 0;
+      const telemetry: BridgeTelemetry = {
+        captureContext: () => undefined,
+        runWithContext: (_captured, fn) => fn(),
+        async withSpan(operation, _attributes, fn) {
+          const preheatIndex =
+            operation === 'channel.preheat' ? ++preheatSpanCount : 0;
+          const result = await fn();
+          if (preheatIndex === 2) await releasePlainPreheat.promise;
+          return result;
+        },
+        event() {},
+        injectPromptContext: (request) => request,
+      };
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        telemetry,
+      });
+
+      const keptAlive = bridge.preheat({ keepAliveMs: 600_000 });
+      const plain = bridge.preheat();
+      await keptAlive;
+      expect(handle.killed).toBe(false);
+
+      releasePlainPreheat.resolve();
+      await plain;
+      await vi.advanceTimersByTimeAsync(599_999);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handle.killed).toBe(true);
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renews an explicitly ensured runtime warm window', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      expect(bridge.getDaemonStatusSnapshot().limits.channelIdleTimeoutMs).toBe(
+        0,
+      );
+      await vi.advanceTimersByTimeAsync(300_000);
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      await vi.advanceTimersByTimeAsync(599_999);
+      expect(handle.killed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handle.killed).toBe(true);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the longer explicit keep-alive over a configured idle timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        channelIdleTimeoutMs: 30_000,
+      });
+
+      await bridge.preheat({ keepAliveMs: 600_000 });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(570_000);
+      expect(handle.killed).toBe(true);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clamps explicit keep-alive to the setTimeout maximum', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+
+      await bridge.preheat({ keepAliveMs: 2_147_483_648 });
+      await vi.advanceTimersByTimeAsync(2_147_483_646);
+      expect(handle.killed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handle.killed).toBe(true);
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['an omitted timeout', undefined],
+    ['an explicit zero timeout', 0],
+  ] as const)('preserves the preheated channel with %s', async (_, timeout) => {
+    const handle = makeChannel();
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      ...(timeout === undefined ? {} : { channelIdleTimeoutMs: timeout }),
+    });
+
+    await bridge.preheat();
+
+    expect(handle.killed).toBe(false);
+    expect(bridge.isChannelLive()).toBe(true);
+    await bridge.shutdown();
+  });
+
   it('spawns channel that is reused by first session', async () => {
     let factoryCalls = 0;
     const factory: ChannelFactory = async () => {
@@ -30096,7 +38024,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
-  it('is a no-op after shutdown', async () => {
+  it('rejects after shutdown without spawning a channel', async () => {
     let factoryCalls = 0;
     const factory: ChannelFactory = async () => {
       factoryCalls++;
@@ -30104,7 +38032,9 @@ describe('preheat', () => {
     };
     const bridge = makeBridge({ channelFactory: factory });
     await bridge.shutdown();
-    await bridge.preheat();
+    await expect(bridge.preheat()).rejects.toThrow(
+      'AcpSessionBridge is shutting down',
+    );
     expect(factoryCalls).toBe(0);
   });
 
@@ -30174,44 +38104,9 @@ describe('session idle reaper', () => {
       // reaper can catch this.
       await vi.advanceTimersByTimeAsync(6_000);
       expect(bridge.sessionCount).toBe(0);
+      expect(handle.killed).toBe(true);
 
       await bridge.shutdown();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('does NOT reap a session with an active prompt and client', async () => {
-    vi.useFakeTimers();
-    try {
-      const handle = makeChannel({
-        promptImpl: () => new Promise<never>(() => {}),
-      });
-      const bridge = makeBridge({
-        channelFactory: async () => handle.channel,
-        sessionReapIntervalMs: 1_000,
-        sessionIdleTimeoutMs: 2_000,
-      });
-      const session = await bridge.spawnOrAttach({
-        workspaceCwd: WS_A,
-        sessionScope: 'thread',
-      });
-
-      const promptPromise = bridge
-        .sendPrompt(session.sessionId, {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'hi' }],
-        })
-        .catch(() => {});
-      await vi.waitFor(() => {
-        expect(handle.agent.promptCalls).toHaveLength(1);
-      });
-
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(bridge.sessionCount).toBe(1);
-
-      await bridge.shutdown();
-      await promptPromise;
     } finally {
       vi.useRealTimers();
     }
@@ -30404,6 +38299,36 @@ describe('session idle reaper', () => {
     await bridge.shutdown();
   });
 
+  it.each([undefined, 'user'] as const)(
+    'carries only an explicit client close intent to the child: %s',
+    async (cancelReason) => {
+      const handle = makeChannel({
+        extMethodImpl: (method) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionClose
+            ? { closed: true }
+            : {},
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      await bridge.closeSession(
+        session.sessionId,
+        undefined,
+        cancelReason ? { cancelReason } : undefined,
+      );
+      const close = handle.agent.extMethodCalls.find(
+        (call) => call.method === SERVE_CONTROL_EXT_METHODS.sessionClose,
+      );
+      if (cancelReason) {
+        expect(close?.params).toHaveProperty('cancelReason', 'user');
+      } else {
+        expect(close?.params).not.toHaveProperty('cancelReason');
+      }
+      await bridge.shutdown();
+    },
+  );
+
   it('does not cancel a session the agent already closed', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) =>
@@ -30567,24 +38492,6 @@ describe('session idle reaper', () => {
 // Close on last client detach
 // ---------------------------------------------------------------------------
 describe('close on last client detach', () => {
-  it('closes the session when the last client detaches', async () => {
-    const handle = makeChannel();
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      sessionReapIntervalMs: 0,
-    });
-    const session = await bridge.spawnOrAttach({
-      workspaceCwd: WS_A,
-      sessionScope: 'thread',
-    });
-    expect(bridge.sessionCount).toBe(1);
-
-    await bridge.detachClient(session.sessionId, session.clientId);
-    expect(bridge.sessionCount).toBe(0);
-
-    await bridge.shutdown();
-  });
-
   it('does NOT close when other clients remain', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -31024,6 +38931,7 @@ describe('createAcpSessionBridge — background notifications', () => {
         taskId: 'worker-1',
         status: 'completed',
         kind: 'agent',
+        label: 'research worker',
       }),
     ).resolves.toEqual({ sessionId: session.sessionId, accepted: true });
 
@@ -31036,6 +38944,7 @@ describe('createAcpSessionBridge — background notifications', () => {
         taskId: 'worker-1',
         status: 'completed',
         kind: 'agent',
+        label: 'research worker',
       },
     });
     await bridge.shutdown();
@@ -31081,2817 +38990,50 @@ describe('createAcpSessionBridge — background notifications', () => {
   });
 });
 
-/**
- * `enqueueMidTurnMessage` backs the web-shell mid-turn drain: the browser
- * pushes a message typed during a turn, the ACP child drains it via
- * `craft/drainMidTurnQueue` (answered by BridgeClient.extMethod). The accept
- * gate is the exactly-once linchpin: accepted requests are daemon-owned, and a
- * caller-supplied id makes retries idempotent.
- */
-describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessage)', () => {
-  function hangingPromptFactory(): {
-    factory: ChannelFactory;
-    release: () => void;
-  } {
-    let release: (() => void) | undefined;
-    const factory: ChannelFactory = async () =>
-      makeChannel({
-        promptImpl: async () => {
-          await new Promise<void>((res) => {
-            release = res;
-          });
-          return { stopReason: 'end_turn' };
-        },
-      }).channel;
-    return { factory, release: () => release?.() };
-  }
+describe('createAcpSessionBridge — session agent records', () => {
+  const request = {
+    kind: 'agent_message' as const,
+    recordKey: 'run-1:result',
+    modelText: '<agent_message from="claude-B">done</agent_message>',
+    payload: {
+      displayText: 'done',
+      author: { agentId: 'agent-1', name: 'claude-B' },
+      runId: 'run-1',
+      status: 'completed' as const,
+    },
+  };
 
-  it('owns and promotes a request without a caller-supplied id', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const result = bridge.enqueueMidTurnMessage(session.sessionId, 'later');
-    expect(result).toEqual({
-      accepted: true,
-      messageId: expect.any(String),
-    });
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([
-      expect.objectContaining({ promptId: result.messageId, text: 'later' }),
-    ]);
-    await new Promise((r) => setTimeout(r, 10));
-    release();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('rejects admission while the session is closing', async () => {
-    const closeStarted = deferred<void>();
-    const closeGate = deferred<Record<string, unknown>>();
+  it('forwards the record to the live session and returns its id', async () => {
     const handle = makeChannel({
-      extMethodImpl: async (method) => {
-        if (method !== 'qwen/control/session/close') return {};
-        closeStarted.resolve();
-        return closeGate.promise;
-      },
+      extMethodImpl: async (method, params) =>
+        method === SERVE_CONTROL_EXT_METHODS.sessionExternalRecord
+          ? { sessionId: params['sessionId'], recordId: 'rec-1', created: true }
+          : {},
     });
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
-    const close = bridge.closeSession(session.sessionId);
-    await closeStarted.promise;
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'too late',
-        { clientId: session.clientId },
-        'closing-message',
-      ),
-    ).toEqual({ accepted: false });
-
-    closeGate.resolve({});
-    await close;
-    await bridge.shutdown();
-  });
-
-  it('promotes a stable-id request that reaches an idle session', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'late request',
-        { clientId: session.clientId },
-        'client-mid-late',
-      ),
-    ).toEqual({ accepted: true, messageId: 'client-mid-late' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'late request',
-        { clientId: session.clientId },
-        'client-mid-late',
-      ),
-    ).toEqual({ accepted: true, messageId: 'client-mid-late' });
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([
-      expect.objectContaining({
-        promptId: 'client-mid-late',
-        text: 'late request',
-      }),
-    ]);
-
-    await new Promise((r) => setTimeout(r, 10));
-    release();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  /**
-   * A Goal turn runs inside the child via `prompt()` directly, so the bridge
-   * never sees a `session/prompt` RPC for it and `pendingPromptCount` stays 0
-   * for its whole duration. The child still drains this queue between tool
-   * batches, so the session is busy: without the `goalTurnActive` check every
-   * mid-turn insert during a Goal turn would be refused as idle — while the
-   * client enables the affordance precisely because a Goal turn is non-idle.
-   */
-  it('accepts a rejectIfIdle insert while a child-driven Goal turn runs', async () => {
-    const handle = makeChannel({});
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    await handle.agentConnection.extNotification('_qwencode/start_turn', {
+    await expect(
+      bridge.appendExternalRecord(session.sessionId, request),
+    ).resolves.toEqual({
       sessionId: session.sessionId,
-      source: 'goal',
+      recordId: 'rec-1',
+      created: true,
     });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'insert me',
-        { clientId: session.clientId },
-        'goal-insert',
-        { rejectIfIdle: true },
-      ),
-    ).toEqual({ accepted: true, messageId: 'goal-insert' });
-    // Queued for the child's drain, NOT promoted into a prompt of its own.
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }).messages,
-    ).toEqual([
-      expect.objectContaining({ messageId: 'goal-insert', text: 'insert me' }),
-    ]);
-
+    expect(handle.agent.extMethodCalls).toContainEqual({
+      method: SERVE_CONTROL_EXT_METHODS.sessionExternalRecord,
+      params: { sessionId: session.sessionId, ...request },
+    });
     await bridge.shutdown();
   });
 
-  it('promotes what the ending Goal turn never drained', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((res) => {
-          release = res;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    await handle.agentConnection.extNotification('_qwencode/start_turn', {
-      sessionId: session.sessionId,
-      source: 'goal',
-    });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'never drained',
-        { clientId: session.clientId },
-        'goal-undrained',
-        { rejectIfIdle: true },
-      ),
-    ).toEqual({ accepted: true, messageId: 'goal-undrained' });
-
-    // A Goal turn owns no prompt slot, so its end is the only signal that can
-    // settle what its last drain missed.
-    await handle.agentConnection.extNotification('_qwencode/end_turn', {
-      sessionId: session.sessionId,
-      reason: 'end_turn',
-      source: 'goal',
-      promptId: `${session.sessionId}########1`,
-    });
-
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([
-        expect.objectContaining({
-          promptId: 'goal-undrained',
-          text: 'never drained',
-        }),
-      ]),
-    );
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }).messages,
-    ).toEqual([]);
-
-    release?.();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('rejects a whitespace-only message even while busy', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'x' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-    expect(bridge.enqueueMidTurnMessage(session.sessionId, '   ')).toEqual({
-      accepted: false,
-    });
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('throws SessionNotFoundError for an unknown session', async () => {
+  it('rejects a record for an unknown session', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
     });
-    expect(() => bridge.enqueueMidTurnMessage('nope', 'hi')).toThrow(
-      SessionNotFoundError,
-    );
-    await bridge.shutdown();
-  });
-
-  it('lets another attached client remove an undrained session message', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const admission = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'remove me',
-      { clientId: session.clientId },
-    );
-    expect(admission).toEqual({
-      accepted: true,
-      messageId: expect.any(String),
-    });
-    const attached = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, admission.messageId!, {
-        clientId: attached.clientId,
-      }),
-    ).toEqual({ removed: true });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, admission.messageId!, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: false });
-
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('keeps uploaded attachments after deleting a mid-turn message', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'go' }],
-      },
-      undefined,
-      { clientId: session.clientId },
-    );
-    const reference = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1, 2, 3),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'remove image',
-        { clientId: session.clientId },
-        'media-delete-mid-turn',
-        { content: [reference] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-delete-mid-turn' });
-
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, 'media-delete-mid-turn', {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: true });
-    expect(
-      await bridge.readSessionAttachment(
-        session.sessionId,
-        reference.attachmentId,
-        {
-          clientId: session.clientId,
-        },
-      ),
-    ).toEqual({ data: Buffer.from([1, 2, 3]), mimeType: 'image/png' });
-
-    release();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('acks a same-id retry after the queued media is removed', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-    const reference = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1, 2, 3),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'look at this',
-        { clientId: session.clientId },
-        'retry-after-media-gone',
-        { content: [reference] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'retry-after-media-gone' });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, 'retry-after-media-gone', {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: true });
-
-    // The removal settled the id; a same-id retry must hit the settled ring
-    // and ack, not throw session_attachments_gone (410).
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'look at this',
-        { clientId: session.clientId },
-        'retry-after-media-gone',
-        { content: [reference] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'retry-after-media-gone' });
-
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('does not recreate a deleted stable id when its admission is retried', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-    const abort = new AbortController();
-    const events: BridgeEvent[] = [];
-    const collecting = (async () => {
-      for await (const event of bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      })) {
-        events.push(event);
-      }
-    })();
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'delete me',
-        { clientId: session.clientId },
-        'stable-deleted',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-deleted' });
-    const attached = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, 'stable-deleted', {
-        clientId: attached.clientId,
-      }),
-    ).toEqual({ removed: true });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'delete me',
-        { clientId: session.clientId },
-        'stable-deleted',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-deleted' });
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({
-      messages: [],
-      settledMessageIds: ['stable-deleted'],
-      promotedMessageIds: [],
-    });
-    await vi.waitFor(() => {
-      expect(
-        events.some(
-          (event) =>
-            event.type === 'pending_prompt_added' &&
-            event.promptId === 'stable-deleted',
-        ),
-      ).toBe(true);
-      expect(
-        events.some(
-          (event) =>
-            event.type === 'pending_prompt_completed' &&
-            event.promptId === 'stable-deleted' &&
-            (event.data as { state?: string }).state === 'removed',
-        ),
-      ).toBe(true);
-    });
-
-    abort.abort();
-    await collecting;
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('mints distinct stable ids so two same-text messages remove independently', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const first = bridge.enqueueMidTurnMessage(session.sessionId, 'same text', {
-      clientId: session.clientId,
-    });
-    const second = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'same text',
-      { clientId: session.clientId },
-    );
-    expect(first.messageId).toEqual(expect.any(String));
-    expect(second.messageId).toEqual(expect.any(String));
-    // A reused or unstable id would couple the two entries; each admission must
-    // mint its own so a removal addresses exactly one of them.
-    expect(first.messageId).not.toBe(second.messageId);
-
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, second.messageId!, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: true });
-    // The first entry survives its sibling's removal and is independently
-    // removable by its own id.
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, first.messageId!, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: true });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, first.messageId!, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: false });
-
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('drains the queue through the child connection; a second drain is empty', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    bridge.enqueueMidTurnMessage(session.sessionId, 'm1');
-    bridge.enqueueMidTurnMessage(session.sessionId, 'm2');
-
-    // The child pulls them via the ext-method the real Session calls between
-    // tool batches — exercising bridge queue ⇄ BridgeClient.extMethod end to end.
-    const drained = await handle.agentConnection.extMethod(
-      'craft/drainMidTurnQueue',
-      { sessionId: session.sessionId },
-    );
-    expect(drained).toEqual({
-      messages: ['m1', 'm2'],
-      items: [
-        {
-          messageId: expect.any(String),
-          displayText: 'm1',
-          content: [{ type: 'text', text: 'm1' }],
-        },
-        {
-          messageId: expect.any(String),
-          displayText: 'm2',
-          content: [{ type: 'text', text: 'm2' }],
-        },
-      ],
-      hasQueuedPrompt: false,
-    });
-    // Spliced out, so the next batch's drain is empty.
-    expect(
-      await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
-        sessionId: session.sessionId,
-      }),
-    ).toEqual({ messages: [], items: [], hasQueuedPrompt: false });
-
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('drains media blocks as structured items alongside the text', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const image = {
-      type: 'image',
-      data: 'aW1n',
-      mimeType: 'image/png',
-    } as const;
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'see this',
-        { clientId: session.clientId },
-        'media-1',
-        { content: [image, { type: 'text', text: 'sneaky' }] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-1' });
-    // Empty text is admitted when media blocks are present.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        '   ',
-        { clientId: session.clientId },
-        'media-2',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-2' });
-    // No text AND no media stays rejected.
-    expect(
-      bridge.enqueueMidTurnMessage(session.sessionId, '', undefined, 'nope', {
-        content: [],
-      }),
-    ).toEqual({ accepted: false });
-    // Same-id retry with the SAME payload is idempotent...
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'see this',
-        { clientId: session.clientId },
-        'media-1',
-        { content: [image, { type: 'text', text: 'ignored' }] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-1' });
-    // ...but a same-id retry with DIFFERENT media is rejected, so the
-    // original attachments can never be silently swapped.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'see this',
-        { clientId: session.clientId },
-        'media-1',
-        { content: [{ ...image, data: 'T1RIRVI=' }] },
-      ),
-    ).toEqual({ accepted: false });
-
-    const drained = await handle.agentConnection.extMethod(
-      'craft/drainMidTurnQueue',
-      { sessionId: session.sessionId },
-    );
-    expect(drained).toEqual({
-      messages: ['see this', ''],
-      items: [
-        {
-          messageId: 'media-1',
-          displayText: 'see this',
-          // Text blocks from `content` are dropped — the text rides `message`.
-          content: [{ type: 'text', text: 'see this' }, image],
-        },
-        { messageId: 'media-2', displayText: '', content: [image] },
-      ],
-      hasQueuedPrompt: false,
-    });
-
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('promotes a media message into the prompt FIFO with its blocks', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((r) => {
-          releases.push(r);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const image = {
-      type: 'image',
-      data: 'aW1n',
-      mimeType: 'image/png',
-    } as const;
-
-    // Idle session: the message is promoted straight into the FIFO.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'with media',
-        undefined,
-        'media-promo-1',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-promo-1' });
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    expect(prompts[0]).toEqual([{ type: 'text', text: 'with media' }, image]);
-    releases[0]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-
-    // Image-only promotion keeps the prompt media-only.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        '',
-        undefined,
-        'media-promo-2',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-promo-2' });
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-    expect(prompts[1]).toEqual([image]);
-    releases[1]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('ignores legacy audio when matching a promoted mid-turn retry', async () => {
-    const done = deferred<void>();
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await done.promise;
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [
-            { type: 'text', text: 'listen' },
-            { type: 'audio', data: 'YXVkaW8=', mimeType: 'audio/wav' },
-          ],
-        },
-        undefined,
-        { promptId: 'promoted-audio' },
-      )
-      .catch(() => {});
-    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'listen',
-        undefined,
-        'promoted-audio',
-      ),
-    ).toEqual({ accepted: true, messageId: 'promoted-audio' });
-
-    done.resolve();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('promotes an undrained media message at settle with its blocks', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((r) => {
-          releases.push(r);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const t1 = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 't1' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const image = {
-      type: 'image',
-      data: 'aW1n',
-      mimeType: 'image/png',
-    } as const;
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'leftover media',
-        undefined,
-        'media-leftover',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-leftover' });
-
-    // The turn settles without draining: the message promotes into the FIFO
-    // and must keep its media blocks.
-    releases[0]!();
-    await t1;
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-    expect(prompts[1]).toEqual([
-      { type: 'text', text: 'leftover media' },
-      image,
-    ]);
-    releases[1]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('degrades expired media at settle without skipping later messages', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 't1' }] },
-      undefined,
-      { clientId: session.clientId },
-    );
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    const reference = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'expired attachment',
-      { clientId: session.clientId },
-      'expired-media',
-      { content: [reference] },
-    );
-    bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'still runs',
-      { clientId: session.clientId },
-      'normal-message',
-    );
-    await bridge.removeSessionAttachment(
-      session.sessionId,
-      reference.attachmentId,
-      {
-        clientId: session.clientId,
-      },
-    );
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-    expect(prompts[1]).toEqual([
-      {
-        type: 'text',
-        text: 'expired attachment\n[Attachment is no longer available]',
-      },
-    ]);
-    releases[1]!();
-    await vi.waitFor(() => expect(prompts).toHaveLength(3));
-    expect(prompts[2]).toEqual([{ type: 'text', text: 'still runs' }]);
-    releases[2]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('keeps resolvable siblings when one reference is removed before settle', async () => {
-    // The settle-time degrade must drop only the removed reference: the
-    // sibling the store still holds reaches the model instead of being
-    // swallowed by a wholesale marker.
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 't1' }] },
-      undefined,
-      { clientId: session.clientId },
-    );
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    const kept = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1, 2),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    const removed = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(3, 4),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'two images',
-      { clientId: session.clientId },
-      'mixed-media',
-      { content: [removed, kept] },
-    );
-    await bridge.removeSessionAttachment(
-      session.sessionId,
-      removed.attachmentId,
-      {
-        clientId: session.clientId,
-      },
-    );
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-    expect(prompts[1]).toEqual([
-      {
-        type: 'text',
-        text: 'two images\n[Attachment is no longer available]',
-      },
-      { type: 'image', data: 'AQI=', mimeType: 'image/png' },
-    ]);
-    releases[1]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('keeps a resolvable sibling when one reference dies between admission and dispatch', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'p1' }] },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-p1' },
-    );
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    const kept = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1, 2),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    const removed = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(3, 4),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm1',
-        { clientId: session.clientId },
-        'mid-m1',
-      ),
-    ).toEqual({ accepted: true, messageId: 'mid-m1' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm2',
-        { clientId: session.clientId },
-        'mid-m2',
-        { content: [removed, kept] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'mid-m2' });
-
-    releases[0]!();
-    await first;
-    // m1 promoted to running; m2 admitted queued behind it.
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-
-    await bridge.removeSessionAttachment(
-      session.sessionId,
-      removed.attachmentId,
-      {
-        clientId: session.clientId,
-      },
-    );
-
-    releases[1]!();
-    await vi.waitFor(() => expect(prompts).toHaveLength(3));
-    // The dispatch-time degrade drops only the dead reference; the stored
-    // sibling still reaches the model.
-    expect(prompts[2]).toEqual([
-      {
-        type: 'text',
-        text: 'm2\n[Attachment is no longer available]',
-      },
-      { type: 'image', data: 'AQI=', mimeType: 'image/png' },
-    ]);
-    releases[2]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('degrades media removed between admission and dispatch in place, keeping FIFO order and one terminal', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const events: BridgeEvent[] = [];
-    const sub = (async () => {
-      for await (const ev of bridge.subscribeEvents(session.sessionId)) {
-        events.push(ev);
-      }
-    })();
-    sub.catch(() => {});
-
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'p1' }] },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-p1' },
-    );
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    const reference = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    // Two undrained messages: at settle the first promotes to running and
-    // this one is admitted QUEUED behind it — the window in which its media
-    // can disappear after admission but before dispatch.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm1',
-        { clientId: session.clientId },
-        'mid-m1',
-      ),
-    ).toEqual({ accepted: true, messageId: 'mid-m1' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm2',
-        { clientId: session.clientId },
-        'mid-m2',
-        { content: [reference] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'mid-m2' });
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-
-    await bridge.removeSessionAttachment(
-      session.sessionId,
-      reference.attachmentId,
-      {
-        clientId: session.clientId,
-      },
-    );
-    // An ordinary prompt admitted after the media message must stay behind it.
-    const p3 = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'p3' }] },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-p3' },
-    );
-
-    releases[1]!();
-    // The degraded prompt keeps its FIFO position instead of re-admitting at
-    // the tail behind p3.
-    await vi.waitFor(() => expect(prompts).toHaveLength(3));
-    expect(prompts[2]).toEqual([
-      {
-        type: 'text',
-        text: 'm2\n[Attachment is no longer available]',
-      },
-    ]);
-    releases[2]!();
-    await vi.waitFor(() => expect(prompts).toHaveLength(4));
-    expect(prompts[3]).toEqual([{ type: 'text', text: 'p3' }]);
-    releases[3]!();
-    await p3;
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-
-    // One terminal per promptId, and the degraded turn completes normally —
-    // a re-admitted fallback would publish turn_error then a second terminal.
-    const terminalsFor = (promptId: string) =>
-      events.filter(
-        (e) =>
-          (e.type === 'turn_complete' || e.type === 'turn_error') &&
-          e.promptId === promptId,
-      );
-    await vi.waitFor(() => {
-      for (const promptId of ['prompt-p1', 'mid-m1', 'mid-m2', 'prompt-p3']) {
-        const terms = terminalsFor(promptId);
-        expect(terms).toHaveLength(1);
-        expect(terms[0]?.type).toBe('turn_complete');
-      }
-      // No second admission: exactly one started event for the degraded turn.
-      expect(
-        events.filter(
-          (e) => e.type === 'pending_prompt_started' && e.promptId === 'mid-m2',
-        ),
-      ).toHaveLength(1);
-    });
-
-    await bridge.shutdown();
-  });
-
-  it('degrades in place on a fully detached session instead of racing the deferred close', async () => {
-    const prompts: unknown[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'p1' }] },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-p1' },
-    );
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    const reference = await bridge.storeSessionAttachment(
-      session.sessionId,
-      Uint8Array.of(1),
-      'image/png',
-      { clientId: session.clientId },
-    );
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm1',
-        { clientId: session.clientId },
-        'detached-m1',
-      ),
-    ).toEqual({ accepted: true, messageId: 'detached-m1' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'm2',
-        { clientId: session.clientId },
-        'detached-m2',
-        { content: [reference] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'detached-m2' });
-
-    // Fully detached from here: no attached clients and no subscribers.
-    await bridge.detachClient(session.sessionId, session.clientId);
-
-    releases[0]!();
-    await first;
-    // m1 promoted to running, m2 admitted queued behind it.
-    await vi.waitFor(() => expect(prompts).toHaveLength(2));
-
-    // Media disappears between admission and dispatch (async arm).
-    await bridge.removeSessionAttachment(
-      session.sessionId,
-      reference.attachmentId,
-    );
-
-    releases[1]!();
-    // The degraded prompt must still reach the child — a re-admitted
-    // fallback loses the race with the deferred close-on-prompt-complete
-    // on a detached session and is swallowed by `session_closing`.
-    await vi.waitFor(() => expect(prompts).toHaveLength(3));
-    expect(prompts[2]).toEqual([
-      {
-        type: 'text',
-        text: 'm2\n[Attachment is no longer available]',
-      },
-    ]);
-    releases[2]!();
-    await vi.waitFor(() =>
-      expect(() => bridge.getSessionSummary(session.sessionId)).toThrow(
-        SessionNotFoundError,
-      ),
-    );
-    await bridge.shutdown();
-  });
-
-  it('promotes every undrained message at settle', async () => {
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          releases.push(r);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const send = (text: string) =>
-      bridge
-        .sendPrompt(
-          session.sessionId,
-          { sessionId: session.sessionId, prompt: [{ type: 'text', text }] },
-          undefined,
-          { clientId: session.clientId },
-        )
-        .catch(() => {});
-    const t1 = send('t1');
-    await new Promise((r) => setTimeout(r, 10));
-    const admission = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'leftover',
-      { clientId: session.clientId },
-      'leftover-public',
-      { rejectIfIdle: true },
-    );
-    expect(admission).toEqual({
-      accepted: true,
-      messageId: 'leftover-public',
-    });
-    releases[0]!();
-    await t1;
-
-    await vi.waitFor(() => expect(releases).toHaveLength(2));
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([
-      expect.objectContaining({
-        promptId: admission.messageId,
-        text: 'leftover',
-        originatorClientId: session.clientId,
-      }),
-    ]);
-    releases[1]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('promotes messages after their client detaches without reapplying the cap', async () => {
-    const prompts: string[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(
-          (req.prompt[0] as { text?: string } | undefined)?.text ?? '',
-        );
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      maxPendingPromptsPerSession: 1,
-    });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'first' }],
-      },
-      undefined,
-      { clientId: session.clientId, promptId: 'first-id' },
-    );
-    await vi.waitFor(() => expect(prompts).toEqual(['first']));
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'follow up',
-        { clientId: session.clientId },
-        'webui-follow-up',
-      ),
-    ).toEqual({ accepted: true, messageId: 'webui-follow-up' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'follow up',
-        { clientId: session.clientId },
-        'webui-follow-up',
-      ),
-    ).toEqual({ accepted: true, messageId: 'webui-follow-up' });
-    await bridge.detachClient(session.sessionId, session.clientId);
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(prompts).toEqual(['first', 'follow up']));
-    expect(bridge.getMidTurnMessages(session.sessionId)).toEqual({
-      messages: [],
-      settledMessageIds: [],
-      promotedMessageIds: ['webui-follow-up'],
-    });
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([
-      expect.objectContaining({
-        promptId: 'webui-follow-up',
-        text: 'follow up',
-        state: 'running',
-      }),
-    ]);
-    releases[1]!();
-    await vi.waitFor(() => {
-      expect(() => bridge.getSessionSummary(session.sessionId)).toThrow(
-        SessionNotFoundError,
-      );
-    });
-    expect(prompts).toEqual(['first', 'follow up']);
-    await bridge.shutdown();
-  });
-
-  it('removes a promoted message through the shared mid-turn API', async () => {
-    const prompts: string[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(
-          (req.prompt[0] as { text?: string } | undefined)?.text ?? '',
-        );
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(session.sessionId, {
-      sessionId: session.sessionId,
-      prompt: [{ type: 'text', text: 'first' }],
-    });
-    await vi.waitFor(() => expect(prompts).toEqual(['first']));
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'follow up',
-        { clientId: session.clientId },
-        'promoted-delete',
-      ),
-    ).toEqual({ accepted: true, messageId: 'promoted-delete' });
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(prompts).toEqual(['first', 'follow up']));
-    const attached = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, 'promoted-delete', {
-        clientId: attached.clientId,
-      }),
-    ).toEqual({ removed: true });
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }).settledMessageIds,
-    ).toContain('promoted-delete');
-
-    releases[1]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await bridge.shutdown();
-  });
-
-  it('does not remove an ordinary pending prompt through the mid-turn API', async () => {
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const first = bridge.sendPrompt(session.sessionId, {
-      sessionId: session.sessionId,
-      prompt: [{ type: 'text', text: 'first' }],
-    });
-    await vi.waitFor(() => expect(releases).toHaveLength(1));
-    const ordinary = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'ordinary queued prompt' }],
-      },
-      undefined,
-      { clientId: session.clientId, promptId: 'ordinary-pending' },
-    );
-
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, 'ordinary-pending', {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: false });
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ promptId: 'ordinary-pending' }),
-      ]),
-    );
-
-    releases[0]!();
-    await first;
-    await vi.waitFor(() => expect(releases).toHaveLength(2));
-    releases[1]!();
-    await ordinary;
-    await bridge.shutdown();
-  });
-
-  it('keeps the queue across a back-to-back prompt FIFO, clearing only at true idle', async () => {
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          releases.push(r);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const send = (text: string, promptId: string) =>
-      bridge
-        .sendPrompt(
-          session.sessionId,
-          { sessionId: session.sessionId, prompt: [{ type: 'text', text }] },
-          undefined,
-          { clientId: session.clientId, promptId },
-        )
-        .catch(() => {});
-
-    const abort = new AbortController();
-    const iter = bridge.subscribeEvents(session.sessionId, {
-      signal: abort.signal,
-    });
-    const injected = (async () => {
-      for await (const event of iter) {
-        if (event.type === 'mid_turn_message_injected') return event;
-      }
-      throw new Error('no mid_turn_message_injected observed');
-    })();
-
-    const p1 = send('p1', 'prompt-1');
-    await new Promise((r) => setTimeout(r, 10));
-    const p2 = send('p2', 'prompt-2'); // queued behind p1 ⇒ pendingPromptCount = 2
-    expect(
-      await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
-        sessionId: session.sessionId,
-      }),
-    ).toEqual({ messages: [], items: [], hasQueuedPrompt: true });
-    expect(
-      bridge.enqueueMidTurnMessage(session.sessionId, 'x', {
-        clientId: session.clientId,
-      }),
-    ).toEqual({
-      accepted: true,
-      messageId: expect.any(String),
-    });
-
-    releases[0]!(); // settle p1 — session still busy (p2 pending), so NOT idle
-    await new Promise((r) => setTimeout(r, 10));
-    // Survived the p1→p2 boundary: the clear only fires at true idle.
-    expect(
-      await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
-        sessionId: session.sessionId,
-      }),
-    ).toEqual({
-      messages: ['x'],
-      items: [
-        {
-          messageId: expect.any(String),
-          displayText: 'x',
-          content: [{ type: 'text', text: 'x' }],
-        },
-      ],
-      hasQueuedPrompt: false,
-    });
-    expect((await injected).promptId).toBe('prompt-2');
-
-    releases[1]!();
-    await Promise.all([p1, p2]);
-    abort.abort();
-    await bridge.shutdown();
-  });
-
-  it('switches session-update attribution between queued turns and clears it at idle', async () => {
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const abort = new AbortController();
-    const iter = bridge.subscribeEvents(session.sessionId, {
-      signal: abort.signal,
-    });
-    const updates = (async () => {
-      const observed: Array<{ text: string; promptId?: string }> = [];
-      for await (const event of iter) {
-        if (event.type !== 'session_update') continue;
-        const update = (
-          event.data as {
-            update?: { content?: { text?: string } };
-          }
-        ).update;
-        const text = update?.content?.text;
-        if (!text?.startsWith('agent-')) continue;
-        observed.push({ text, promptId: event.promptId });
-        if (observed.length === 3) return observed;
-      }
-      throw new Error('session update stream ended early');
-    })();
-
-    const p1 = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'p1' }],
-      },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-1' },
-    );
-    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-    await handle.agentConnection.sessionUpdate({
-      sessionId: session.sessionId,
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'agent-one' },
-      },
-    });
-
-    const p2 = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'p2' }],
-      },
-      undefined,
-      { clientId: session.clientId, promptId: 'prompt-2' },
-    );
-    releases[0]!();
-    await p1;
-    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(2));
-    await handle.agentConnection.sessionUpdate({
-      sessionId: session.sessionId,
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'agent-two' },
-      },
-    });
-
-    releases[1]!();
-    await p2;
-    await handle.agentConnection.sessionUpdate({
-      sessionId: session.sessionId,
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'agent-idle' },
-      },
-    });
-
-    await expect(updates).resolves.toEqual([
-      { text: 'agent-one', promptId: 'prompt-1' },
-      { text: 'agent-two', promptId: 'prompt-2' },
-      { text: 'agent-idle', promptId: undefined },
-    ]);
-    abort.abort();
-    await bridge.shutdown();
-  });
-
-  it('rejects a non-member client id (mirrors /prompt and /btw authorization)', async () => {
-    // The route forwards the client-declared id; the bridge must authorize it
-    // against THIS session before queuing — a token-holding client bound to
-    // another session must not push into this turn. The check runs before the
-    // message validation, so it throws even on an idle session.
-    const bridge = makeBridge({
-      channelFactory: async () => makeChannel().channel,
-    });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(() =>
-      bridge.enqueueMidTurnMessage(session.sessionId, 'sneaky', {
-        clientId: 'client-not-issued',
-      }),
-    ).toThrow(InvalidClientIdError);
-    await bridge.shutdown();
-  });
-
-  it('publishes a session-wide injection frame', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId, promptId: 'prompt-mid-turn' },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const admission = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'hi',
-      { clientId: session.clientId },
-      'public-mid-turn',
-      { rejectIfIdle: true },
-    );
-    expect(admission).toEqual({
-      accepted: true,
-      messageId: 'public-mid-turn',
-    });
-
-    // Subscribe before the drain so the live injection frame is captured. The
-    // hanging prompt publishes nothing in between, so it is the first frame.
-    const abort = new AbortController();
-    const iter = bridge.subscribeEvents(session.sessionId, {
-      signal: abort.signal,
-    });
-    const drained = await handle.agentConnection.extMethod(
-      'craft/drainMidTurnQueue',
-      { sessionId: session.sessionId },
-    );
-    expect(drained).toEqual({
-      messages: ['hi'],
-      items: [
-        {
-          messageId: admission.messageId,
-          displayText: 'hi',
-          content: [{ type: 'text', text: 'hi' }],
-        },
-      ],
-      hasQueuedPrompt: false,
-    });
-
-    const it = iter[Symbol.asyncIterator]();
-    const next = await it.next();
-    expect(next.value?.type).toBe('mid_turn_message_injected');
-    expect(next.value?.promptId).toBe('prompt-mid-turn');
-    expect(next.value?.originatorClientId).toBeUndefined();
-    expect(next.value?.data).toMatchObject({
-      messages: ['hi'],
-      messageIds: [admission.messageId],
-    });
-    expect(
-      bridge.removeMidTurnMessage(session.sessionId, admission.messageId!, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({ removed: false });
-
-    abort.abort();
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('rejects past MAX_MID_TURN_QUEUE_DEPTH (20) — the DoS bound', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const acceptedIds: string[] = [];
-    for (let i = 0; i < 20; i++) {
-      const result = bridge.enqueueMidTurnMessage(session.sessionId, `m${i}`);
-      expect(result).toEqual({
-        accepted: true,
-        messageId: expect.any(String),
-      });
-      acceptedIds.push(result.messageId!);
-    }
-    expect(bridge.enqueueMidTurnMessage(session.sessionId, 'overflow')).toEqual(
-      { accepted: false },
-    );
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'stable overflow',
-        { clientId: session.clientId },
-        'stable-overflow',
-      ),
-    ).toEqual({ accepted: false });
-
-    for (const messageId of acceptedIds) {
-      bridge.removeMidTurnMessage(session.sessionId, messageId);
-    }
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('uses a caller message id idempotently', async () => {
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(session.sessionId, {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'go' }],
-      })
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'note',
-        { clientId: session.clientId },
-        'client-mid-1',
-      ),
-    ).toEqual({ accepted: true, messageId: 'client-mid-1' });
-    const attached = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'different note',
-        { clientId: attached.clientId },
-        'client-mid-1',
-      ),
-    ).toEqual({ accepted: false });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'note',
-        { clientId: attached.clientId },
-        'client-mid-1',
-      ),
-    ).toEqual({ accepted: true, messageId: 'client-mid-1' });
-
-    const snapshot = bridge.getMidTurnMessages(session.sessionId);
-    expect(snapshot.messages).toEqual([
-      {
-        messageId: 'client-mid-1',
-        text: 'note',
-      },
-    ]);
-
-    release();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('trims the message before queuing (drain returns the trimmed text)', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(
-      bridge.enqueueMidTurnMessage(session.sessionId, '   hello   '),
-    ).toEqual({ accepted: true, messageId: expect.any(String) });
-    const drained = await handle.agentConnection.extMethod(
-      'craft/drainMidTurnQueue',
-      { sessionId: session.sessionId },
-    );
-    expect(drained).toEqual({
-      messages: ['hello'],
-      items: [
-        {
-          messageId: expect.any(String),
-          displayText: 'hello',
-          content: [{ type: 'text', text: 'hello' }],
-        },
-      ],
-      hasQueuedPrompt: false,
-    });
-
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('getMidTurnMessages returns every shared message', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const admission = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'still waiting',
-      { clientId: session.clientId },
-      'client-mid-waiting',
-    );
-    expect(admission.accepted).toBe(true);
-    const generated = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'server-generated id',
-      { clientId: session.clientId },
-    );
-    expect(generated.accepted).toBe(true);
-
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({
-      messages: [
-        {
-          messageId: admission.messageId,
-          text: 'still waiting',
-        },
-        {
-          messageId: generated.messageId,
-          text: 'server-generated id',
-        },
-      ],
-      settledMessageIds: [],
-      promotedMessageIds: [],
-    });
-
-    await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
-      sessionId: session.sessionId,
-    });
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('getMidTurnMessages returns attachment blocks so a refresh keeps them', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const image = {
-      type: 'image',
-      data: 'aW1n',
-      mimeType: 'image/png',
-    } as const;
-    const resource = {
-      type: 'resource',
-      resource: {
-        uri: 'file:///notes.txt',
-        mimeType: 'text/plain',
-        text: 'notes',
-      },
-    } as const;
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'with media',
-        { clientId: session.clientId },
-        'media-snap',
-        { content: [image, resource] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-snap' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'with media',
-        { clientId: session.clientId },
-        'media-snap',
-        { content: [image, resource] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'media-snap' });
-
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({
-      messages: [
-        {
-          messageId: 'media-snap',
-          text: 'with media',
-          content: [image, resource],
-        },
-      ],
-      settledMessageIds: [],
-      promotedMessageIds: [],
-    });
-
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('rejects queued inline attachments past the session byte budget', async () => {
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((resolve) => releases.push(resolve));
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const busy = bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'go' }],
-      },
-      undefined,
-      { clientId: session.clientId },
-    );
-    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
-
-    const half = 'x'.repeat(50 * 1024 * 1024 + 1024);
-    const inline = {
-      type: 'resource',
-      resource: {
-        uri: 'file:///large.txt',
-        mimeType: 'text/plain',
-        text: half,
-      },
-    } as const;
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'first half',
-        { clientId: session.clientId },
-        'inline-1',
-        { content: [inline] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'inline-1' });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'second half',
-        { clientId: session.clientId },
-        'inline-2',
-        { content: [inline] },
-      ),
-    ).toEqual({ accepted: false });
-
-    releases[0]!();
-    await busy;
-    await bridge.shutdown();
-  });
-
-  it('getPendingPrompts returns attachment blocks for refresh', async () => {
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    const image = {
-      type: 'image',
-      data: 'aW1n',
-      mimeType: 'image/png',
-    } as const;
-    const resource = await bridge.storeSessionAttachment(
-      session.sessionId,
-      new TextEncoder().encode('notes'),
-      'text/plain',
-      { clientId: session.clientId },
-      'notes.txt',
-    );
-
-    // Start first prompt that will hang
-    bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'go' }],
-      },
-      undefined,
-      { clientId: session.clientId },
-    );
-
-    // Send second prompt with media - it should be queued
-    bridge.sendPrompt(
-      session.sessionId,
-      {
-        sessionId: session.sessionId,
-        prompt: [{ type: 'text', text: 'with media' }, image, resource],
-      },
-      undefined,
-      { clientId: session.clientId, promptId: 'media-prompt' },
-    );
-
-    // Wait for both prompts to be in the queue
-    await new Promise((r) => setTimeout(r, 20));
-    const pending = bridge.getPendingPrompts(session.sessionId);
-    expect(pending).toHaveLength(2);
-
-    const mediaEntry = pending.find((p) => p.promptId === 'media-prompt');
-    expect(mediaEntry).toMatchObject({
-      promptId: 'media-prompt',
-      text: 'with media',
-      content: [image, resource],
-    });
-
-    release?.();
-    await bridge.shutdown();
-  });
-
-  it('getMidTurnMessages moves drained stable ids into the settled ring', async () => {
-    // The reconciliation contract: after a drain, a client that missed the
-    // SSE echo (or refreshed the page) sees its messageId under
-    // `settledMessageIds` and must NOT resend the message.
-    let release: (() => void) | undefined;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        await new Promise<void>((r) => {
-          release = r;
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const admission = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'note',
-      { clientId: session.clientId },
-      'client-mid-drained',
-    );
-    expect(admission.accepted).toBe(true);
-
-    await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
-      sessionId: session.sessionId,
-    });
-
-    expect(
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: session.clientId,
-      }),
-    ).toEqual({
-      messages: [],
-      settledMessageIds: [admission.messageId],
-      promotedMessageIds: [],
-    });
-
-    release?.();
-    await prompt;
-    await bridge.shutdown();
-  });
-
-  it('getMidTurnMessages throws for unknown sessions and unbound client ids', async () => {
-    const bridge = makeBridge({
-      channelFactory: async () => makeChannel().channel,
-    });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(() => bridge.getMidTurnMessages('nope')).toThrow(
-      SessionNotFoundError,
-    );
-    expect(() =>
-      bridge.getMidTurnMessages(session.sessionId, {
-        clientId: 'not-bound-to-this-session',
-      }),
-    ).toThrow(InvalidClientIdError);
-    await bridge.shutdown();
-  });
-
-  it('answers a retry from the promoted ring after the promoted prompt completes', async () => {
-    // An ambiguous HTTP retry of a stable id that was already promoted and has
-    // since completed (id no longer pending, only in the promoted ring) must
-    // be answered from the ring — falling through to the idle promote branch
-    // would run the message a second time.
-    const prompts: string[] = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(
-          (req.prompt[0] as { text?: string } | undefined)?.text ?? '',
-        );
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'promote once',
-        { clientId: session.clientId },
-        'stable-promoted',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-promoted' });
-    await vi.waitFor(() => expect(prompts).toEqual(['promote once']));
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'promote once',
-        { clientId: session.clientId },
-        'stable-promoted',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-promoted' });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(prompts).toEqual(['promote once']);
-    await bridge.shutdown();
-  });
-
-  it('answers an image-only retry from the promoted ring without running it twice', async () => {
-    const prompts: unknown[] = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(req.prompt);
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const image = {
-      type: 'image' as const,
-      data: 'AQID',
-      mimeType: 'image/png',
-    };
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        '',
-        { clientId: session.clientId },
-        'stable-image-promoted',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-image-promoted' });
-    await vi.waitFor(() => expect(prompts).toHaveLength(1));
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        '',
-        { clientId: session.clientId },
-        'stable-image-promoted',
-        { content: [image] },
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-image-promoted' });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(prompts).toHaveLength(1);
-    await bridge.shutdown();
-  });
-
-  it('promotes multiple undrained messages at settle in FIFO order', async () => {
-    const prompts: string[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(
-          (req.prompt[0] as { text?: string } | undefined)?.text ?? '',
-        );
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const anchor = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await vi.waitFor(() => expect(prompts).toEqual(['go']));
-
-    const m1 = bridge.enqueueMidTurnMessage(session.sessionId, 'leftover one');
-    const m2 = bridge.enqueueMidTurnMessage(session.sessionId, 'leftover two');
-    const m3 = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      'leftover three',
-    );
-
-    releases[0]!();
-    await anchor;
-    for (const expected of [
-      ['go', 'leftover one'],
-      ['go', 'leftover one', 'leftover two'],
-      ['go', 'leftover one', 'leftover two', 'leftover three'],
-    ]) {
-      await vi.waitFor(() => expect(prompts).toEqual(expected));
-      const release = releases[prompts.length - 1];
-      if (release) release();
-    }
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    expect(bridge.getMidTurnMessages(session.sessionId)).toEqual({
-      messages: [],
-      settledMessageIds: [],
-      promotedMessageIds: [m1.messageId, m2.messageId, m3.messageId],
-    });
-    await bridge.shutdown();
-  });
-
-  it('bounds the settled ring across many removals', async () => {
-    // rememberMidTurnId (shared by remove and promote) must evict the oldest
-    // ids; a long session's many deletions must not grow the ring unboundedly.
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-
-    const total = MID_TURN_RECONCILIATION_RING_SIZE + 1;
-    for (let i = 0; i < total; i++) {
-      expect(
-        bridge.enqueueMidTurnMessage(
-          session.sessionId,
-          `m${i}`,
-          { clientId: session.clientId },
-          `ring-${i}`,
-        ).accepted,
-      ).toBe(true);
-      expect(
-        bridge.removeMidTurnMessage(session.sessionId, `ring-${i}`, {
-          clientId: session.clientId,
-        }),
-      ).toEqual({ removed: true });
-    }
-
-    const snapshot = bridge.getMidTurnMessages(session.sessionId, {
-      clientId: session.clientId,
-    });
-    expect(snapshot.settledMessageIds).toHaveLength(
-      MID_TURN_RECONCILIATION_RING_SIZE,
-    );
-    expect(snapshot.settledMessageIds).not.toContain('ring-0');
-    expect(snapshot.settledMessageIds).toContain(`ring-${total - 1}`);
-
-    release();
-    await promptPromise;
-    await bridge.shutdown();
-  });
-
-  it('bounds the promoted ring across many idle promotions', async () => {
-    const handle = makeChannel({
-      promptImpl: async () => ({ stopReason: 'end_turn' }),
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    const burstSize = 20;
-    const bursts = Math.ceil(
-      (MID_TURN_RECONCILIATION_RING_SIZE + 1) / burstSize,
-    );
-    for (let burst = 0; burst < bursts; burst++) {
-      for (let i = 0; i < burstSize; i++) {
-        expect(
-          bridge.enqueueMidTurnMessage(
-            session.sessionId,
-            `p-${burst}-${i}`,
-            { clientId: session.clientId },
-            `p-${burst}-${i}`,
-          ).accepted,
-        ).toBe(true);
-      }
-      await vi.waitFor(() => {
-        expect(bridge.getMidTurnMessages(session.sessionId).messages).toEqual(
-          [],
-        );
-        expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
-      });
-    }
-
-    const snapshot = bridge.getMidTurnMessages(session.sessionId);
-    expect(snapshot.promotedMessageIds).toHaveLength(
-      MID_TURN_RECONCILIATION_RING_SIZE,
-    );
-    expect(snapshot.promotedMessageIds).not.toContain('p-0-0');
-    expect(snapshot.promotedMessageIds).toContain(
-      `p-${bursts - 1}-${burstSize - 1}`,
-    );
-    await bridge.shutdown();
-  });
-
-  it('rejects mid-turn admission while a conditional close is being confirmed', async () => {
-    // `closing` is false for the whole confirmation round trip; the gate must
-    // cover `activeWorkCloseInFlight` like `sendPrompt` does, or a message
-    // acked and promoted in that window is dropped by the teardown it raced.
-    const closeRequested = deferred<void>();
-    const closeResponse = deferred<Record<string, unknown>>();
-    const handle = makeChannel({
-      initializeImpl: () => activeWorkInitializeResponse(),
-      extMethodImpl: async (method) => {
-        if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
-        closeRequested.resolve();
-        return closeResponse.promise;
-      },
-    });
-    const bridge = makeBridge({
-      channelFactory: async () => handle.channel,
-      sessionReapIntervalMs: 0,
-    });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'already owned',
-        undefined,
-        'stable-owned',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-owned' });
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    await sendActiveWorkSnapshot(handle, 1, [
-      { sessionId: session.sessionId, holds: [] },
-    ]);
-
-    const detached = bridge
-      .detachClient(session.sessionId, session.clientId)
-      .catch(() => undefined);
-    await closeRequested.promise;
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'already owned',
-        undefined,
-        'stable-owned',
-      ),
-    ).toEqual({ accepted: true, messageId: 'stable-owned' });
-    expect(
-      bridge.enqueueMidTurnMessage(session.sessionId, 'race the teardown'),
-    ).toEqual({ accepted: false });
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
-
-    closeResponse.resolve({ closed: true, holds: [] });
-    await detached;
-    await vi.waitFor(() => expect(bridge.sessionCount).toBe(0));
-    await bridge.shutdown();
-  });
-
-  it('publishes pending_prompt_started for a promoted message that starts immediately', async () => {
-    // The settle-window case: the POST lands after the turn settled, so the
-    // message is promoted and starts without a queued phase. Only the started
-    // event tells the originator to render the user message (its own stream
-    // echo is suppressed and no client-side row exists).
-    const prompts: string[] = [];
-    const releases: Array<() => void> = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push(
-          (req.prompt[0] as { text?: string } | undefined)?.text ?? '',
-        );
-        await new Promise<void>((resolve) => {
-          releases.push(resolve);
-        });
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const abort = new AbortController();
-    const events: BridgeEvent[] = [];
-    const collecting = (async () => {
-      for await (const event of bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      })) {
-        events.push(event);
-      }
-    })();
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'settled late',
-        { clientId: session.clientId },
-        'late-started',
-      ),
-    ).toEqual({ accepted: true, messageId: 'late-started' });
-
-    await vi.waitFor(() => expect(prompts).toEqual(['settled late']));
-    await vi.waitFor(() =>
-      expect(
-        events.some(
-          (event) =>
-            event.type === 'pending_prompt_started' &&
-            event.promptId === 'late-started' &&
-            (event.data as { text?: string }).text === 'settled late' &&
-            event.originatorClientId === session.clientId,
-        ),
-      ).toBe(true),
-    );
-    // An immediate start never queues: the added event would be unpaired.
-    expect(
-      events.filter(
-        (event) =>
-          event.type === 'pending_prompt_added' &&
-          event.promptId === 'late-started',
-      ),
-    ).toEqual([]);
-
-    releases[0]!();
-    await vi.waitFor(() =>
-      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
-    );
-    abort.abort();
-    await collecting;
-    await bridge.shutdown();
-  });
-
-  it('rejects a queueOnly enqueue on an idle session instead of promoting', async () => {
-    // Live steering passes `queueOnly`: an idle session must hand the next
-    // turn back to the caller instead of running a bare promoted prompt.
-    let promptCalls = 0;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        promptCalls++;
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'steering',
-        { clientId: session.clientId },
-        'steer-idle',
-        { queueOnly: true },
-      ),
-    ).toEqual({ accepted: false });
-    expect(promptCalls).toBe(0);
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
-    expect(
-      bridge.getMidTurnMessages(session.sessionId).promotedMessageIds,
-    ).toEqual([]);
-
-    // The default path still promotes on idle.
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'steering',
-        { clientId: session.clientId },
-        'steer-idle',
-      ),
-    ).toEqual({ accepted: true, messageId: 'steer-idle' });
-    await vi.waitFor(() => expect(promptCalls).toBe(1));
-    await bridge.shutdown();
-  });
-
-  it('rejects a public enqueue on idle only when rejectIfIdle is set', async () => {
-    let promptCalls = 0;
-    const handle = makeChannel({
-      promptImpl: async () => {
-        promptCalls++;
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'public message',
-        { clientId: session.clientId },
-        'public-idle',
-        { rejectIfIdle: true },
-      ),
-    ).toEqual({ accepted: false });
-    expect(promptCalls).toBe(0);
-    expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
-    await bridge.shutdown();
-  });
-
-  it('still queues a queueOnly enqueue while the session is busy', async () => {
-    const release = deferred<void>();
-    const prompts: string[] = [];
-    const handle = makeChannel({
-      promptImpl: async (req) => {
-        prompts.push((req.prompt[0] as { text?: string }).text ?? '');
-        if (prompts.length === 1) await release.promise;
-        return { stopReason: 'end_turn' };
-      },
-    });
-    const bridge = makeBridge({ channelFactory: async () => handle.channel });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const abort = new AbortController();
-    const events: BridgeEvent[] = [];
-    const collecting = (async () => {
-      for await (const event of bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      })) {
-        events.push(event);
-      }
-    })();
-    let fallback: Promise<unknown> | undefined;
-    const onSettledWithoutDrain = vi.fn(() => {
-      fallback = bridge.sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'steer busy' }],
-        },
-        undefined,
-        { promptId: 'steer-next' },
-      );
-    });
-    const prompt = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await vi.waitFor(() => expect(prompts).toEqual(['go']));
-
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'steer busy',
-        undefined,
-        'steer-busy',
-        { queueOnly: true, onSettledWithoutDrain },
-      ),
-    ).toEqual({ accepted: true, messageId: 'steer-busy' });
-    expect(bridge.getMidTurnMessages(session.sessionId).messages).toEqual([]);
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'ordinary after steering',
-        { clientId: session.clientId },
-        'ordinary-after-steering',
-      ),
-    ).toEqual({
-      accepted: true,
-      messageId: 'ordinary-after-steering',
-    });
-
-    release.resolve();
-    await prompt;
-    await vi.waitFor(() =>
-      expect(onSettledWithoutDrain).toHaveBeenCalledOnce(),
-    );
-    await vi.waitFor(() =>
-      expect(prompts).toEqual(['go', 'steer busy', 'ordinary after steering']),
-    );
-    await fallback;
-    expect(
-      bridge.getMidTurnMessages(session.sessionId).promotedMessageIds,
-    ).toEqual(['ordinary-after-steering']);
-    expect(
-      events.filter(
-        (event) =>
-          (event.type === 'pending_prompt_added' ||
-            event.type === 'pending_prompt_started') &&
-          event.promptId === 'steer-next',
-      ),
-    ).toEqual([]);
-    const steeringUserEvents = events.filter(
-      (event) =>
-        event.type === 'session_update' &&
-        event.promptId === 'steer-next' &&
-        (event.data as { update?: { sessionUpdate?: string } }).update
-          ?.sessionUpdate === 'user_message_chunk',
-    );
-    expect(steeringUserEvents).toHaveLength(1);
-    expect(steeringUserEvents[0]).toMatchObject({
-      data: { update: { content: { text: 'steer busy' } } },
-    });
-    expect(steeringUserEvents[0]?.originatorClientId).toBeUndefined();
-    abort.abort();
-    await collecting;
-    await bridge.shutdown();
-  });
-
-  it('keeps anonymous enqueues off the shared queue surface', async () => {
-    // Live steering enqueues without a client id: its raw delegation prompt
-    // must not reach other attached clients through the added event or the
-    // reconciliation snapshot, while UI enqueues stay fully visible.
-    const { factory, release } = hangingPromptFactory();
-    const bridge = makeBridge({ channelFactory: factory });
-    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
-    const promptPromise = bridge
-      .sendPrompt(
-        session.sessionId,
-        {
-          sessionId: session.sessionId,
-          prompt: [{ type: 'text', text: 'go' }],
-        },
-        undefined,
-        { clientId: session.clientId },
-      )
-      .catch(() => {});
-    await new Promise((r) => setTimeout(r, 10));
-    const abort = new AbortController();
-    const events: BridgeEvent[] = [];
-    const collecting = (async () => {
-      for await (const event of bridge.subscribeEvents(session.sessionId, {
-        signal: abort.signal,
-      })) {
-        events.push(event);
-      }
-    })();
-
-    const anonymous = bridge.enqueueMidTurnMessage(
-      session.sessionId,
-      '<realtime_delegation>internal steering</realtime_delegation>',
-    );
-    expect(anonymous.accepted).toBe(true);
-    expect(
-      bridge.enqueueMidTurnMessage(
-        session.sessionId,
-        'from the ui',
-        { clientId: session.clientId },
-        'ui-visible',
-      ),
-    ).toEqual({ accepted: true, messageId: 'ui-visible' });
-
-    await vi.waitFor(() =>
-      expect(
-        events.some(
-          (event) =>
-            event.type === 'pending_prompt_added' &&
-            event.promptId === 'ui-visible',
-        ),
-      ).toBe(true),
-    );
-    expect(
-      events.filter(
-        (event) =>
-          event.type === 'pending_prompt_added' &&
-          event.promptId === anonymous.messageId,
-      ),
-    ).toEqual([]);
-    expect(bridge.getMidTurnMessages(session.sessionId).messages).toEqual([
-      { messageId: 'ui-visible', text: 'from the ui' },
-    ]);
-
-    abort.abort();
-    await collecting;
-    release();
-    await promptPromise;
+    await expect(
+      bridge.appendExternalRecord('missing', request),
+    ).rejects.toBeInstanceOf(SessionNotFoundError);
     await bridge.shutdown();
   });
 });
@@ -34081,5 +39223,1186 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     } finally {
       await bridge.shutdown();
     }
+  });
+});
+
+describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settled close', () => {
+  it('keeps session alive during grace window after prompt settles with no subscriber', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Client detaches after receiving the result
+      await bridge.detachClient(session.sessionId, session.clientId);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Advance to just before the grace window ends — session must survive
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Advance past the grace window — session should now close
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.waitFor(() => {
+        expect(bridge.sessionCount).toBe(0);
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels deferred close when a poll-based client re-subscribes within grace window', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Client detaches — starts the grace timer
+      await bridge.detachClient(session.sessionId, session.clientId);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Advance into the grace window
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Poll client reconnects via subscribeEvents — must cancel the timer
+      const abort = new AbortController();
+      bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
+
+      // Advance well past the original deadline — session must still be alive
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      abort.abort();
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes session immediately after prompt settles when grace is 0 (default)', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        // default: 0 — original behavior preserved
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Detach the only client
+      await bridge.detachClient(session.sessionId, session.clientId);
+
+      // With grace=0 the session closes synchronously on detach (no timer)
+      await vi.waitFor(() => {
+        expect(bridge.sessionCount).toBe(0);
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-arms remaining grace after subscribe → Abort churn', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Detach starts the grace timer.
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Poll client reconnects and then aborts mid-window. Aborting the
+      // subscription alone does not detach the bridge client; the HTTP layer
+      // does that via detachClient after the pump settles.
+      const abort = new AbortController();
+      bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
+      await vi.advanceTimersByTimeAsync(5_000);
+      abort.abort();
+      await bridge.detachClient(session.sessionId, session.clientId);
+
+      // Session must close at the original deadline (10s + 5s elapsed = 15s,
+      // remaining 15s), not at a fresh 30s after the abort.
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(bridge.sessionCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.waitFor(() => {
+        expect(bridge.sessionCount).toBe(0);
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves deferred close when subscribeEvents throws', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Detach starts the grace timer.
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Force the EventBus subscribe to fail. The pending close must survive.
+      vi.spyOn(EventBus.prototype, 'subscribe').mockImplementationOnce(() => {
+        throw new Error('subscribe boom');
+      });
+      expect(() => bridge.subscribeEvents(session.sessionId, {})).toThrow(
+        'subscribe boom',
+      );
+
+      // Session still closes at the original deadline.
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(bridge.sessionCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.waitFor(() => {
+        expect(bridge.sessionCount).toBe(0);
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not orphan the timer across two prompt settles inside one grace window', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel();
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      // First prompt settles with no subscriber.
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'first' }],
+      });
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Reconnect, send a second prompt, and detach again. The second
+      // schedulePromptSettledClose must clear the first timer instead of
+      // leaking it; if it leaked, the first timer would close the session
+      // at 30s even though the second prompt reset the clock.
+      const abort1 = new AbortController();
+      bridge.subscribeEvents(session.sessionId, { signal: abort1.signal });
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'second' }],
+      });
+      abort1.abort();
+      await bridge.detachClient(session.sessionId, session.clientId);
+
+      // Advance to 35s absolute: well past the first timer's 30s deadline,
+      // but only 25s after the second prompt settled.
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Advance 6s more to pass the second deadline.
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.waitFor(() => {
+        expect(bridge.sessionCount).toBe(0);
+      });
+
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves the grace hold when killSession is refused by the agent', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = makeChannel({
+        extMethodImpl: (method) => {
+          if (method === 'qwen/control/session/close') {
+            throw RequestError.methodNotFound(method);
+          }
+          return {};
+        },
+      });
+      const bridge = makeBridge({
+        channelFactory: async () => handle.channel,
+        sessionPromptSettledCloseGraceMs: 30_000,
+      });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      });
+
+      // Detach starts the grace timer.
+      await bridge.detachClient(session.sessionId, session.clientId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Kill is refused. The grace hold must survive so a reconnecting client
+      // can still cancel the deferred close inside the original window.
+      await expect(bridge.killSession(session.sessionId)).resolves.toBe(false);
+      expect(bridge.sessionCount).toBe(1);
+
+      // Reconnect within the original grace window — the session must stay
+      // open well past the original deadline because the reconnect cancelled
+      // the deferred close.
+      const abort = new AbortController();
+      bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(bridge.sessionCount).toBe(1);
+
+      abort.abort();
+      await bridge.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('background notification admission', () => {
+  const backgroundTurn = {
+    turnId: 'notification-1',
+    taskId: 'Explore-1',
+    kind: 'agent',
+    sourceTurnId: 'user-1',
+    toolUseId: 'call-1',
+    label: 'Explore',
+    startedAt: 1000,
+  };
+
+  it.each([false, true])(
+    'rejects a reset barrier armed while waiting for a prompt: %s',
+    async (whileWaiting) => {
+      const prompt = deferred<PromptResponse>();
+      const handle = makeChannel({ promptImpl: () => prompt.promise });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      try {
+        let running: Promise<PromptResponse> | undefined;
+        if (whileWaiting) {
+          running = bridge.sendPrompt(
+            session.sessionId,
+            {
+              sessionId: session.sessionId,
+              prompt: [{ type: 'text', text: 'start' }],
+            },
+            undefined,
+            { promptId: 'user-1' },
+          );
+          await vi.waitFor(() =>
+            expect(handle.agent.promptCalls).toHaveLength(1),
+          );
+        } else {
+          bridge.setSessionResetPending!(session.sessionId);
+        }
+        const admission = vi.spyOn(BridgeClient.prototype, 'extMethod');
+        // The prototype spy must not outlive this test: without a restore it
+        // keeps recording every later child→bridge extMethod call into
+        // `admission.mock.calls` for the rest of this 40k-line file (#11768
+        // R1-12).
+        onTestFinished(() => admission.mockRestore());
+        const start = handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          afterPromptId: 'user-1',
+          ...backgroundTurn,
+        });
+        if (whileWaiting) {
+          await vi.waitFor(() =>
+            expect(admission).toHaveBeenCalledWith(
+              '_qwencode/start_turn',
+              expect.objectContaining({ sessionId: session.sessionId }),
+            ),
+          );
+          bridge.setSessionResetPending!(session.sessionId);
+          prompt.resolve({ stopReason: 'end_turn' });
+          await running;
+        }
+        expect(await start).toEqual({ accepted: false });
+        expect(
+          bridge.getSessionSummary(session.sessionId).backgroundTurn,
+        ).toBeUndefined();
+      } finally {
+        prompt.resolve({ stopReason: 'end_turn' });
+        await bridge.shutdown();
+      }
+    },
+  );
+
+  it('orders start after the preceding RPC terminal and exposes silent activity', async () => {
+    const prompt = deferred<PromptResponse>();
+    const handle = makeChannel({ promptImpl: () => prompt.promise });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const abort = new AbortController();
+    const events: BridgeEvent[] = [];
+    const collecting = (async () => {
+      for await (const event of bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      }))
+        events.push(event);
+    })();
+    try {
+      const running = bridge.sendPrompt(
+        session.sessionId,
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'start' }],
+        },
+        undefined,
+        { promptId: 'user-1' },
+      );
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      const start = handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        afterPromptId: 'user-1',
+        ...backgroundTurn,
+      });
+      prompt.resolve({ stopReason: 'end_turn' });
+      await running;
+      expect(await start).toEqual({ accepted: true });
+      expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
+        hasActivePrompt: true,
+        backgroundTurn,
+      });
+      const loaded = await bridge.loadSession({
+        sessionId: session.sessionId,
+        workspaceCwd: WS_A,
+      });
+      expect(loaded).toMatchObject({ hasActivePrompt: true, backgroundTurn });
+      await vi.waitFor(() =>
+        expect(events.some((e) => e.promptId === backgroundTurn.turnId)).toBe(
+          true,
+        ),
+      );
+      const oldTerminal = events.findIndex(
+        (e) => e.type === 'turn_complete' && e.promptId === 'user-1',
+      );
+      const newStart = events.findIndex(
+        (e) =>
+          e.type === 'session_update' && e.promptId === backgroundTurn.turnId,
+      );
+      expect(oldTerminal).toBeGreaterThanOrEqual(0);
+      expect(newStart).toBeGreaterThan(oldTerminal);
+      expect(
+        bridge.enqueueMidTurnMessage(
+          session.sessionId,
+          'steering',
+          { clientId: session.clientId },
+          'steer-1',
+          { rejectIfIdle: true },
+        ),
+      ).toEqual({ accepted: true, messageId: 'steer-1' });
+      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
+      await handle.agentConnection.extMethod(MID_TURN_QUEUE_DRAIN_METHOD, {
+        sessionId: session.sessionId,
+      });
+      await handle.agentConnection.extNotification('_qwencode/end_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        reason: 'end_turn',
+        turnId: 'stale',
+      });
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn,
+      ).toEqual(backgroundTurn);
+      await handle.agentConnection.extNotification('_qwencode/end_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        reason: 'end_turn',
+        turnId: backgroundTurn.turnId,
+      });
+      await vi.waitFor(() =>
+        expect(
+          bridge.getSessionSummary(session.sessionId).hasActivePrompt,
+        ).toBe(false),
+      );
+    } finally {
+      abort.abort();
+      await collecting;
+      await bridge.shutdown();
+    }
+  });
+
+  it('rejects queueOnly steering during a background turn but queues ordinary input', async () => {
+    const handle = makeChannel({
+      promptImpl: async () => ({ stopReason: 'end_turn' }),
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          ...backgroundTurn,
+        }),
+      ).toEqual({ accepted: true });
+      // A background turn has no coordinator collector: queueOnly steering
+      // must still be refused so the Live coordinator runs the next turn
+      // itself.
+      expect(
+        bridge.enqueueMidTurnMessage(
+          session.sessionId,
+          'live steering',
+          { clientId: session.clientId },
+          'queue-only-1',
+          { queueOnly: true },
+        ),
+      ).toEqual({ accepted: false, reason: 'session_idle' });
+      // Ordinary input and the public rejectIfIdle route queue into the
+      // running automatic execution instead of promoting a new prompt.
+      expect(
+        bridge.enqueueMidTurnMessage(
+          session.sessionId,
+          'user input',
+          { clientId: session.clientId },
+          'plain-1',
+        ),
+      ).toEqual({ accepted: true, messageId: 'plain-1' });
+      expect(
+        bridge.enqueueMidTurnMessage(
+          session.sessionId,
+          'btw',
+          { clientId: session.clientId },
+          'idle-guard-1',
+          { rejectIfIdle: true },
+        ),
+      ).toEqual({ accepted: true, messageId: 'idle-guard-1' });
+      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
+      expect(handle.agent.promptCalls).toHaveLength(0);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('resolves the terminal record installed after the terminal was published', async () => {
+    const prompt = deferred<PromptResponse>();
+    const handle = makeChannel({ promptImpl: () => prompt.promise });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const resolveSpy = vi.spyOn(
+      SessionAttachmentStore.prototype,
+      'resolveContent',
+    );
+    const gate =
+      deferred<Awaited<ReturnType<SessionAttachmentStore['resolveContent']>>>();
+    resolveSpy.mockReturnValueOnce(gate.promise);
+    try {
+      const running = bridge.sendPrompt(
+        session.sessionId,
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'work' }],
+        },
+        undefined,
+        { promptId: 'user-1', deadlineMs: 50 },
+      );
+      // The deadline fires while the dispatch is parked in attachment
+      // resolution, so the terminal is published before the
+      // activePromptTerminal record exists.
+      await vi.waitFor(() =>
+        expect(bridge.getSessionSummary(session.sessionId).hasTurnError).toBe(
+          true,
+        ),
+      );
+      gate.resolve([{ type: 'text', text: 'work' }]);
+      await expect(running).rejects.toBeInstanceOf(PromptDeadlineExceededError);
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      // A background admission ordering itself after that prompt must not
+      // hang on the record's never-resolved promise.
+      const start = await Promise.race([
+        handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          afterPromptId: 'user-1',
+          ...backgroundTurn,
+        }),
+        new Promise((resolve) => setTimeout(() => resolve('timed out'), 2000)),
+      ]);
+      expect(start).toEqual({ accepted: true });
+    } finally {
+      resolveSpy.mockRestore();
+      prompt.resolve({ stopReason: 'end_turn' });
+      await bridge.shutdown();
+    }
+  });
+
+  it('rejects a start behind a newer RPC instead of waiting for it', async () => {
+    const prompt = deferred<PromptResponse>();
+    const handle = makeChannel({ promptImpl: () => prompt.promise });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const running = bridge.sendPrompt(
+      session.sessionId,
+      { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'new' }] },
+      undefined,
+      { promptId: 'user-2' },
+    );
+    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+    expect(
+      await handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        afterPromptId: 'user-1',
+        ...backgroundTurn,
+      }),
+    ).toEqual({ accepted: false });
+    prompt.resolve({ stopReason: 'end_turn' });
+    await running;
+    await bridge.shutdown();
+  });
+
+  it.each([true, false])(
+    'restores running task state %s without treating it as an active prompt',
+    async (hasRunningBackgroundTasks) => {
+      const handle = makeChannel({
+        loadSessionImpl: () => ({ _meta: { hasRunningBackgroundTasks } }),
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const loaded = await bridge.loadSession({
+        sessionId: 'restored-running',
+        workspaceCwd: WS_A,
+      });
+      expect(loaded).toMatchObject({
+        hasActivePrompt: false,
+        hasRunningBackgroundTasks,
+      });
+      expect(bridge.getSessionSummary(loaded.sessionId)).toMatchObject({
+        hasActivePrompt: false,
+        hasRunningBackgroundTasks,
+      });
+      const attached = await bridge.loadSession({
+        sessionId: loaded.sessionId,
+        workspaceCwd: WS_A,
+      });
+      expect(attached.hasRunningBackgroundTasks).toBe(
+        hasRunningBackgroundTasks,
+      );
+      await bridge.shutdown();
+    },
+  );
+
+  it('restores activity from the live child snapshot without a historical start event', async () => {
+    const handle = makeChannel({
+      loadSessionImpl: () => ({ _meta: { backgroundTurn } }),
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const loaded = await bridge.loadSession({
+      sessionId: 'restored-background',
+      workspaceCwd: WS_A,
+    });
+    expect(loaded).toMatchObject({ hasActivePrompt: true, backgroundTurn });
+    expect(bridge.getSessionSummary(loaded.sessionId)).toMatchObject({
+      hasActivePrompt: true,
+      backgroundTurn,
+    });
+    await handle.agentConnection.extNotification('_qwencode/end_turn', {
+      sessionId: loaded.sessionId,
+      source: 'background_notification',
+      reason: 'end_turn',
+      turnId: backgroundTurn.turnId,
+    });
+    await vi.waitFor(() =>
+      expect(bridge.getSessionSummary(loaded.sessionId).hasActivePrompt).toBe(
+        false,
+      ),
+    );
+    await bridge.shutdown();
+  });
+
+  it('rejects delayed starts after explicit stop until a new user prompt', async () => {
+    const handle = makeChannel({});
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await bridge.cancelSession(session.sessionId);
+    expect(
+      await handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...backgroundTurn,
+      }),
+    ).toEqual({ accepted: false });
+    await bridge.sendPrompt(session.sessionId, {
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text: 'continue' }],
+    });
+    expect(
+      await handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...backgroundTurn,
+      }),
+    ).toEqual({ accepted: true });
+    await bridge.shutdown();
+  });
+
+  it('promotes undrained steering only after the background terminal', async () => {
+    const handle = makeChannel({});
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    expect(
+      await handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...backgroundTurn,
+      }),
+    ).toEqual({ accepted: true });
+    bridge.enqueueMidTurnMessage(
+      session.sessionId,
+      'last-second steering',
+      { clientId: session.clientId },
+      'steer-2',
+      { rejectIfIdle: true },
+    );
+    await handle.agentConnection.extNotification('_qwencode/end_turn', {
+      sessionId: session.sessionId,
+      source: 'background_notification',
+      reason: 'end_turn',
+      turnId: backgroundTurn.turnId,
+    });
+    await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+    expect(handle.agent.promptCalls[0].prompt).toEqual([
+      { type: 'text', text: 'last-second steering' },
+    ]);
+    await vi.waitFor(() =>
+      expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]),
+    );
+    await bridge.shutdown();
+  });
+});
+
+describe('background execution recovery', () => {
+  const turn = {
+    turnId: 'auto-recovery',
+    taskId: 'worker',
+    kind: 'agent',
+    startedAt: 100,
+  };
+  it.each(['heartbeat', 'RPC'] as const)(
+    'recovers a lost end using %s without clearing a newer execution',
+    async (recovery) => {
+      const handle = makeChannel({
+        initializeImpl: () => activeWorkInitializeResponse(),
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const start = (turnId: string) =>
+        handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          ...turn,
+          turnId,
+        });
+      try {
+        expect(await start(turn.turnId)).toEqual({ accepted: true });
+        if (recovery === 'heartbeat') {
+          await sendActiveWorkSnapshot(handle, 1, [
+            {
+              sessionId: session.sessionId,
+              holds: [],
+              finishedBackgroundTurnId: turn.turnId,
+            },
+          ]);
+        } else {
+          await bridge.sendPrompt(session.sessionId, {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: 'next' }],
+          });
+        }
+        expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
+          hasActivePrompt: false,
+        });
+        expect(
+          bridge.getSessionSummary(session.sessionId).backgroundTurn,
+        ).toBeUndefined();
+        expect(await start('auto-newer')).toEqual({ accepted: true });
+        await sendActiveWorkSnapshot(handle, 2, [
+          {
+            sessionId: session.sessionId,
+            holds: [],
+            finishedBackgroundTurnId: turn.turnId,
+          },
+        ]);
+        expect(
+          bridge.getSessionSummary(session.sessionId).backgroundTurn?.turnId,
+        ).toBe('auto-newer');
+      } finally {
+        await bridge.shutdown();
+      }
+    },
+  );
+  it('acknowledges a repeated start without duplicating the start marker', async () => {
+    const handle = makeChannel({});
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      const request = {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...turn,
+      };
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', request),
+      ).toEqual({ accepted: true });
+      const lastEventId = bridge.getSessionLastEventId(session.sessionId);
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', request),
+      ).toEqual({ accepted: true });
+      expect(bridge.getSessionLastEventId(session.sessionId)).toBe(lastEventId);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+  it('keeps the preceding execution until its normal end while the RPC drains it', async () => {
+    const response = deferred<PromptResponse>();
+    const handle = makeChannel({ promptImpl: () => response.promise });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      await handle.agentConnection.extMethod('_qwencode/start_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...turn,
+      });
+      const prompt = bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'next' }],
+      });
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn?.turnId,
+      ).toBe(turn.turnId);
+      await handle.agentConnection.extNotification('_qwencode/end_turn', {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        turnId: turn.turnId,
+        reason: 'cancelled',
+      });
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn,
+      ).toBeUndefined();
+      response.resolve({ stopReason: 'end_turn' });
+      await prompt;
+    } finally {
+      response.resolve({ stopReason: 'end_turn' });
+      await bridge.shutdown();
+    }
+  });
+});
+
+describe('background admission ownership boundaries', () => {
+  const turn = {
+    turnId: 'old-auto',
+    taskId: 'old-task',
+    kind: 'agent',
+    startedAt: 100,
+  };
+
+  it('keeps the previous turn error when a background turn is admitted', async () => {
+    const handle = makeChannel({
+      promptImpl: async () => {
+        throw Object.assign(new Error('model unavailable'), {
+          code: 'model_error',
+        });
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      await expect(
+        bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'fail' }],
+        }),
+      ).rejects.toThrow();
+      expect(bridge.getSessionSummary(session.sessionId).hasTurnError).toBe(
+        true,
+      );
+
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          ...turn,
+        }),
+      ).toEqual({ accepted: true });
+
+      // Admitting an automatic background turn does not supersede the failed
+      // prompt: the terminal error stays visible until a new user prompt
+      // clears it (the dispatch-path clearing is pinned elsewhere).
+      expect(bridge.getSessionSummary(session.sessionId).hasTurnError).toBe(
+        true,
+      );
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
+  it('keeps new RPC permission and text ownership when old background completion is missing', async () => {
+    let continueReply!: () => void;
+    const replyGate = new Promise<void>((resolve) => (continueReply = resolve));
+    const externalToolGuard = vi.fn(async () => ({ allowed: true as const }));
+    const handle = makeChannel({
+      initializeImpl: async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: {},
+        authMethods: [],
+        _meta: {
+          [EXTERNAL_TOOL_GUARD_READY_META_KEY]:
+            EXTERNAL_TOOL_GUARD_REQUIRED_VALUE,
+        },
+      }),
+      promptImpl: async (p) => {
+        for (const promptId of [turn.turnId, 'new-rpc']) {
+          await expect(
+            handle.agentConnection.extMethod(
+              'qwen/control/external_tool_guard/prepare',
+              {
+                sessionId: p.sessionId,
+                promptId,
+                toolCallId: `shell-${promptId}`,
+                toolName: 'run_shell_command',
+                arguments: { command: 'pwd' },
+              },
+            ),
+          ).resolves.toMatchObject({ allowed: true });
+        }
+        await handle.agentConnection.sessionUpdate({
+          sessionId: p.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'NEW_RPC_TEXT' },
+          },
+        });
+        await handle.agentConnection.requestPermission({
+          sessionId: p.sessionId,
+          toolCall: { toolCallId: 'new-rpc-tool', title: 'new RPC write' },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        });
+        await replyGate;
+        return { stopReason: 'end_turn' };
+      },
+    });
+    const bridge = makeBridge({
+      channelFactory: async () => handle.channel,
+      externalToolGuard,
+    });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const abort = new AbortController();
+    const events: BridgeEvent[] = [];
+    const collection = (async () => {
+      for await (const event of bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      }))
+        events.push(event);
+    })();
+    let rpc: Promise<unknown> | undefined;
+    try {
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          ...turn,
+        }),
+      ).toEqual({ accepted: true });
+      // Omit old completion and its recovery heartbeat, as if both were lost/delayed.
+      rpc = bridge.sendPrompt(
+        session.sessionId,
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'new user prompt' }],
+        },
+        undefined,
+        { promptId: 'new-rpc', clientId: session.clientId },
+      );
+      await vi.waitFor(() =>
+        expect(events.some((e) => e.type === 'permission_request')).toBe(true),
+      );
+      expect(externalToolGuard).toHaveBeenCalledTimes(2);
+      const text = events.find(
+        (e) =>
+          e.type === 'session_update' &&
+          (e.data as { update?: { content?: { text?: string } } }).update
+            ?.content?.text === 'NEW_RPC_TEXT',
+      );
+      const permission = events.find((e) => e.type === 'permission_request');
+      expect(text).toMatchObject({
+        promptId: 'new-rpc',
+        originatorClientId: session.clientId,
+      });
+      expect(permission).toMatchObject({
+        promptId: 'new-rpc',
+        originatorClientId: session.clientId,
+      });
+      bridge.respondToPermission(
+        (permission!.data as { requestId: string }).requestId,
+        { outcome: { outcome: 'selected', optionId: 'allow' } },
+      );
+      continueReply();
+      await rpc;
+    } finally {
+      continueReply();
+      abort.abort();
+      await bridge.shutdown();
+      await rpc?.catch(() => {});
+      await collection;
+    }
+  });
+  it('cancel while start awaits the preceding RPC terminal rejects admission', async () => {
+    let resolve!: (v: { stopReason: 'end_turn' }) => void;
+    const gate = new Promise<{ stopReason: 'end_turn' }>((r) => (resolve = r));
+    const handle = makeChannel({ promptImpl: () => gate });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const startHandler = vi.spyOn(BridgeClient.prototype, 'extMethod');
+    onTestFinished(() => startHandler.mockRestore());
+    let rpc: Promise<unknown> | undefined;
+    try {
+      rpc = bridge.sendPrompt(
+        session.sessionId,
+        {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'first' }],
+        },
+        undefined,
+        { promptId: 'previous-rpc' },
+      );
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      let settled = false;
+      const start = handle.agentConnection
+        .extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          afterPromptId: 'previous-rpc',
+          ...turn,
+        })
+        .then((v) => {
+          settled = true;
+          return v;
+        });
+      await vi.waitFor(() =>
+        expect(startHandler).toHaveBeenCalledWith(
+          '_qwencode/start_turn',
+          expect.objectContaining({ afterPromptId: 'previous-rpc' }),
+        ),
+      );
+      expect(settled).toBe(false);
+      await bridge.cancelSession(session.sessionId);
+      resolve({ stopReason: 'end_turn' });
+      await rpc;
+      expect(await start).toEqual({ accepted: false });
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn,
+      ).toBeUndefined();
+    } finally {
+      startHandler.mockRestore();
+      resolve({ stopReason: 'end_turn' });
+      await rpc?.catch(() => {});
+      await bridge.shutdown();
+    }
+  });
+  it('a different background turn is refused while the admitted turn remains active', async () => {
+    const handle = makeChannel({});
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    try {
+      const params = {
+        sessionId: session.sessionId,
+        source: 'background_notification',
+        ...turn,
+      };
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', params),
+      ).toEqual({ accepted: true });
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', {
+          ...params,
+          turnId: 'foreign-auto',
+        }),
+      ).toEqual({ accepted: false });
+      expect(
+        bridge.getSessionSummary(session.sessionId).backgroundTurn?.turnId,
+      ).toBe('old-auto');
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+});
+
+describe('background handoff cancellation', () => {
+  it('cancels only the admitted RPC during background handoff', async () => {
+    const response = deferred<PromptResponse>();
+    const handle = makeChannel({ promptImpl: () => response.promise });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const peerAbort = new AbortController();
+    const events: BridgeEvent[] = [];
+    const collecting = (async () => {
+      for await (const event of bridge.subscribeEvents(session.sessionId, {
+        signal: peerAbort.signal,
+      })) {
+        if (event.type === 'prompt_cancelled') events.push(event);
+      }
+    })();
+    try {
+      expect(
+        await handle.agentConnection.extMethod('_qwencode/start_turn', {
+          sessionId: session.sessionId,
+          source: 'background_notification',
+          turnId: 'old-auto',
+          taskId: 'task',
+          kind: 'agent',
+          startedAt: 100,
+        }),
+      ).toEqual({ accepted: true });
+      const prompt = bridge
+        .sendPrompt(
+          session.sessionId,
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: 'text', text: 'next' }],
+          },
+          undefined,
+          { promptId: 'new-rpc' },
+        )
+        .catch(() => {});
+      await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      await bridge.cancelSession(session.sessionId);
+      response.resolve({ stopReason: 'cancelled' });
+      await prompt;
+      peerAbort.abort();
+      await collecting;
+      expect(events.map((event) => event.promptId)).toEqual(['new-rpc']);
+    } finally {
+      response.resolve({ stopReason: 'cancelled' });
+      peerAbort.abort();
+      await bridge.shutdown();
+    }
+  });
+});
+
+describe('message group deletion', () => {
+  it('rejects at admission while a prompt is active', async () => {
+    const gate = deferred<void>();
+    const ext = vi.fn(async (_method: string) => ({}));
+    const handle = makeChannel({
+      promptImpl: async () => {
+        await gate.promise;
+        return { stopReason: 'end_turn' };
+      },
+      extMethodImpl: ext,
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    const prompt = bridge.sendPrompt(session.sessionId, {
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text: 'active' }],
+    });
+    await expect(
+      bridge.deleteMessageGroups(session.sessionId, {
+        snapshot: 'v1',
+        groupIds: ['group'],
+      }),
+    ).rejects.toBeInstanceOf(SessionBusyError);
+    expect(
+      ext.mock.calls.some(
+        ([method]) =>
+          method === SERVE_CONTROL_EXT_METHODS.sessionMessagesDelete,
+      ),
+    ).toBe(false);
+    gate.resolve();
+    await prompt;
+    await bridge.shutdown();
+  });
+
+  it('purges deleted replay and publishes invalidation only after the authoritative replacement is seeded', async () => {
+    const handle = makeChannel({
+      extMethodImpl: async (method) => {
+        if (method === SERVE_CONTROL_EXT_METHODS.sessionMessagesDelete)
+          return { deletedGroupIds: ['group'], deletedPromptIds: ['prompt'] };
+        if (method === 'qwen/session/loadUpdates') return { updates: [] };
+        return {};
+      },
+    });
+    const bridge = makeBridge({ channelFactory: async () => handle.channel });
+    const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+    await handle.agentConnection.sessionUpdate({
+      sessionId: session.sessionId,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: 'deleted content' },
+      },
+    });
+    await expect(
+      bridge.deleteMessageGroups(session.sessionId, {
+        snapshot: 'v1',
+        groupIds: ['group'],
+      }),
+    ).resolves.toEqual({
+      deletedGroupIds: ['group'],
+      deletedPromptIds: ['prompt'],
+    });
+    expect(
+      JSON.stringify(bridge.getSessionReplaySnapshot(session.sessionId)),
+    ).not.toContain('deleted content');
+    expect(
+      JSON.stringify(bridge.getSessionReplaySnapshot(session.sessionId)),
+    ).toContain('session_messages_deleted');
+    await bridge.shutdown();
   });
 });

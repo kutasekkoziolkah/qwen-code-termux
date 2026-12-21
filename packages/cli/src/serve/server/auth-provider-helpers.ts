@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { resolveVoiceTransport } from '@qwen-code/serve/support/services/voice-model.js';
+
 import * as net from 'node:net';
-import { ALL_PROVIDERS, shouldShowStep } from '@qwen-code/qwen-code-core';
+import { ALL_PROVIDERS } from '@qwen-code/qwen-code-core/providers/all-providers.js';
+import { shouldShowStep } from '@qwen-code/qwen-code-core/providers/provider-config.js';
 import type {
   ServeAuthProviderCatalog,
   ServeAuthProviderDescriptor,
@@ -14,6 +17,7 @@ import type {
 
 const AUTH_PROVIDER_STEPS: ServeAuthProviderDescriptor['steps'] = [
   'protocol',
+  'wireApi',
   'baseUrl',
   'apiKey',
   'models',
@@ -82,6 +86,13 @@ export function buildAuthProviderCatalog(
     workspaceCwd,
     providers,
     groups: [
+      {
+        id: 'qwencloud',
+        label: 'QwenCloud',
+        description:
+          'Official recommended setup: Token Plan or Standard API Key',
+        providerIds: providerIdsByGroup('qwencloud'),
+      },
       {
         id: 'alibaba',
         label: 'Alibaba ModelStudio',
@@ -294,6 +305,18 @@ export function parseAuthProviderInstallRequest(
     };
   }
   const protocol = body['protocol'];
+  const wireApi = body['wireApi'];
+  if (
+    wireApi !== undefined &&
+    wireApi !== 'chat-completions' &&
+    wireApi !== 'responses'
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_api',
+      error: '`wireApi` must be chat-completions or responses',
+    };
+  }
   const baseUrl = parseAuthProviderBaseUrl(
     body['baseUrl'],
     options?.allowPrivateBaseUrl === true,
@@ -311,6 +334,50 @@ export function parseAuthProviderInstallRequest(
     body['advancedConfig'] && typeof body['advancedConfig'] === 'object'
       ? (body['advancedConfig'] as Record<string, unknown>)
       : undefined;
+  const purpose = rawAdvanced?.['purpose'];
+  if (purpose !== undefined && purpose !== 'image' && purpose !== 'voice') {
+    return {
+      ok: false,
+      code: 'invalid_model_purpose',
+      error: 'Invalid model purpose',
+    };
+  }
+  if (purpose && providerId.trim() !== 'custom-openai-compatible') {
+    return {
+      ok: false,
+      code: 'invalid_model_purpose',
+      error: 'Model purpose requires a custom provider',
+    };
+  }
+  if (
+    purpose === 'voice' &&
+    ((protocol ?? 'openai') !== 'openai' ||
+      wireApi === 'responses' ||
+      !baseUrl ||
+      !modelIds?.length ||
+      modelIds.some((id) => resolveVoiceTransport(id) === 'unsupported'))
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_voice_model',
+      error:
+        'Voice transcription requires OpenAI Chat Completions and a supported ASR model ID',
+    };
+  }
+  if (
+    purpose === 'image' &&
+    (!modelIds?.length ||
+      !baseUrl?.startsWith('https://') ||
+      new URL(baseUrl).search ||
+      new URL(baseUrl).hash)
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_image_model',
+      error:
+        'Image generation requires an HTTPS endpoint without query or fragment',
+    };
+  }
   const rawMultimodal =
     rawAdvanced?.['multimodal'] && typeof rawAdvanced['multimodal'] === 'object'
       ? (rawAdvanced['multimodal'] as Record<string, unknown>)
@@ -323,37 +390,43 @@ export function parseAuthProviderInstallRequest(
     rawAdvanced?.['maxTokens'],
     10_000_000,
   );
-  const advancedConfig = rawAdvanced
-    ? {
-        ...(typeof rawAdvanced['enableThinking'] === 'boolean'
-          ? { enableThinking: rawAdvanced['enableThinking'] }
-          : {}),
-        ...(rawMultimodal
-          ? {
-              multimodal: {
-                ...(typeof rawMultimodal['image'] === 'boolean'
-                  ? { image: rawMultimodal['image'] }
-                  : {}),
-                ...(typeof rawMultimodal['pdf'] === 'boolean'
-                  ? { pdf: rawMultimodal['pdf'] }
-                  : {}),
-                ...(typeof rawMultimodal['audio'] === 'boolean'
-                  ? { audio: rawMultimodal['audio'] }
-                  : {}),
-                ...(typeof rawMultimodal['video'] === 'boolean'
-                  ? { video: rawMultimodal['video'] }
-                  : {}),
-              },
-            }
-          : {}),
-        ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-      }
-    : undefined;
+  const advancedConfig: ServeAuthProviderInstallRequest['advancedConfig'] =
+    rawAdvanced
+      ? {
+          ...(rawAdvanced['replaceExisting'] === true
+            ? { replaceExisting: true }
+            : {}),
+          ...(purpose ? { purpose } : {}),
+          ...(typeof rawAdvanced['enableThinking'] === 'boolean'
+            ? { enableThinking: rawAdvanced['enableThinking'] }
+            : {}),
+          ...(rawMultimodal
+            ? {
+                multimodal: {
+                  ...(typeof rawMultimodal['image'] === 'boolean'
+                    ? { image: rawMultimodal['image'] }
+                    : {}),
+                  ...(typeof rawMultimodal['pdf'] === 'boolean'
+                    ? { pdf: rawMultimodal['pdf'] }
+                    : {}),
+                  ...(typeof rawMultimodal['audio'] === 'boolean'
+                    ? { audio: rawMultimodal['audio'] }
+                    : {}),
+                  ...(typeof rawMultimodal['video'] === 'boolean'
+                    ? { video: rawMultimodal['video'] }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(contextWindowSize !== undefined ? { contextWindowSize } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        }
+      : undefined;
   return {
     ok: true,
     value: {
       providerId: providerId.trim(),
+      ...(wireApi ? { wireApi } : {}),
       ...(typeof protocol === 'string' && protocol.trim()
         ? {
             protocol:

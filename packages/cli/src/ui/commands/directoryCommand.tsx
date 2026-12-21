@@ -12,11 +12,9 @@ import type {
 import { CommandKind } from './types.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import {
-  loadServerHierarchicalMemory,
-  ConditionalRulesRegistry,
-  expandHomeDir,
-} from '@qwen-code/qwen-code-core';
+import { ConditionalRulesRegistry } from '@qwen-code/qwen-code-core/config/rulesDiscovery.js';
+import { loadServerHierarchicalMemory } from '@qwen-code/qwen-code-core/memory/memoryDiscovery.js';
+import { expandHomeDir } from '@qwen-code/qwen-code-core/utils/paths.js';
 import { t } from '../../i18n/index.js';
 import { SettingScope } from '../../config/settings.js';
 
@@ -256,14 +254,15 @@ export const directoryCommand: SlashCommand = {
                   context.services.settings.merged.context?.importFormat ||
                     'tree',
                   config.getContextRuleExcludes(),
+                  { extensionRuleSources: config.getExtensionRuleSources() },
                 );
                 config.setUserMemory(memoryContent);
-                config.setGeminiMdFileCount(fileCount);
+                config.setMemoryFileCount(fileCount);
                 config.setContextFilePaths(contextFilePaths);
                 config.setConditionalRulesRegistry(
                   new ConditionalRulesRegistry(conditionalRules, projectRoot),
                 );
-                context.ui.setGeminiMdFileCount(fileCount);
+                context.ui.setMemoryFileCount(fileCount);
                 messages.push(
                   t(
                     'Successfully added QWEN.md files from the following directories if there are:\n- {{directories}}',
@@ -281,7 +280,7 @@ export const directoryCommand: SlashCommand = {
           }
 
           if (added.length > 0) {
-            const gemini = config.getGeminiClient();
+            const gemini = config.getLlmClient();
             if (gemini) {
               try {
                 await gemini.addDirectoryContext();

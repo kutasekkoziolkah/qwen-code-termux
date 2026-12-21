@@ -5,8 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
+import type { PermissionDecision } from '../permissions/types.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { isTermux } from '../utils/termux-detect.js';
 import {
@@ -54,6 +55,12 @@ export class TtsNotificationTool extends BaseDeclarativeTool<
     );
   }
 
+  protected validateToolParamValues(
+    params: TtsNotificationParams,
+  ): string | null {
+    return params.message?.trim() ? null : 'message must not be empty';
+  }
+
   protected createInvocation(
     params: TtsNotificationParams,
   ): BaseToolInvocation<TtsNotificationParams, ToolResult> {
@@ -71,7 +78,7 @@ export class TtsNotificationInvocation extends BaseToolInvocation<
     return `TTS: "${truncated}"`;
   }
 
-  override async getDefaultPermission(): Promise<'allow'> {
+  override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'allow';
   }
 
@@ -85,25 +92,29 @@ export class TtsNotificationInvocation extends BaseToolInvocation<
     }
 
     const message = this.params.message.trim();
-    const escaped = message.replace(/"/g, '\\"');
-    const cmd = `echo "${escaped}" | termux-tts-speak`;
 
     return new Promise<ToolResult>((resolve) => {
-      exec(cmd, { timeout: 5000 }, (error) => {
-        if (error) {
-          debugLogger.warn('[TTS] Failed:', error.message);
+      const child = execFile(
+        'termux-tts-speak',
+        [],
+        { timeout: 5000 },
+        (error) => {
+          if (error) {
+            debugLogger.warn('[TTS] Failed:', error.message);
+            resolve({
+              llmContent: `TTS attempted: "${message}"`,
+              returnDisplay: `[TTS] "${message}" (failed)`,
+            });
+            return;
+          }
+          debugLogger.debug('[TTS] Spoke:', message);
           resolve({
-            llmContent: `TTS attempted: "${message}"`,
-            returnDisplay: `[TTS] "${message}" (failed)`,
+            llmContent: `TTS: "${message}"`,
+            returnDisplay: `[TTS] "${message}"`,
           });
-          return;
-        }
-        debugLogger.debug('[TTS] Spoke:', message);
-        resolve({
-          llmContent: `TTS: "${message}"`,
-          returnDisplay: `[TTS] "${message}"`,
-        });
-      });
+        },
+      );
+      child.stdin?.end(message);
     });
   }
 }

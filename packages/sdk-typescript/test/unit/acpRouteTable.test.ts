@@ -57,6 +57,37 @@ describe('acpRouteTable – matchRoute', () => {
     expect(params).toEqual({ model: 'gpt-4' });
   });
 
+  it('preserves startup configuration and explicit scope for daemon validation', () => {
+    const result = matchRoute('/session', 'POST')!;
+    const body = {
+      startupConfig: {
+        modelServiceId: 'gpt-5.4(openai)',
+        reasoningEffort: 'high',
+      },
+      sessionScope: 'single',
+    };
+    expect(result.mapping.extractParams(result.segments, body, 'POST')).toEqual(
+      body,
+    );
+  });
+
+  it('preserves startup scope when mapping a caller-supplied session id', () => {
+    const route = matchRoute('/session', 'POST')!;
+    const startupConfig = { modelServiceId: 'gpt-5.4(openai)' };
+    const sessionId = '550E8400-E29B-41D4-A716-446655440000';
+    expect(
+      route.mapping.extractParams(
+        route.segments,
+        { sessionId, startupConfig, sessionScope: 'single' },
+        'POST',
+      ),
+    ).toEqual({
+      startupConfig,
+      sessionScope: 'single',
+      _meta: { 'qwen-code/sessionId': sessionId },
+    });
+  });
+
   it('POST /session maps sessionId into ACP metadata', () => {
     const result = matchRoute('/session', 'POST')!;
     const params = result.mapping.extractParams(
@@ -253,6 +284,24 @@ describe('acpRouteTable – matchRoute', () => {
     expect(result!.mapping.method).toBe('session/set_model');
   });
 
+  it.each([
+    { configId: 'workflow_mode', value: 'off' },
+    { configId: 'reasoning_effort', value: 'high', persist: false },
+  ])(
+    'maps config options without dropping server validation fields: %j',
+    (body) => {
+      const result = matchRoute('/session/owner%2FB/config-option', 'POST');
+      expect(result?.mapping.method).toBe('session/set_config_option');
+      expect(
+        result?.mapping.extractParams(
+          result.segments,
+          { ...body, sessionId: 'forged-owner' },
+          'POST',
+        ),
+      ).toEqual({ ...body, sessionId: 'owner/B' });
+    },
+  );
+
   // ---- Vendor session extensions (_qwen/ prefix) ----------------------
 
   it('PATCH /session/:id/metadata maps to _qwen/session/update_metadata', () => {
@@ -349,6 +398,18 @@ describe('acpRouteTable – matchRoute', () => {
     expect(
       result!.mapping.extractParams(result!.segments, undefined, 'GET'),
     ).toEqual({ sessionId: 's8' });
+    expect(
+      result!.mapping.extractParams(
+        result!.segments,
+        undefined,
+        'GET',
+        new URLSearchParams('turnId=turn-1&turnIds=turn%2C2&turnIds=turn-3'),
+      ),
+    ).toEqual({
+      sessionId: 's8',
+      turnId: 'turn-1',
+      turnIds: ['turn,2', 'turn-3'],
+    });
   });
 
   it('POST /session/:id/artifacts maps to _qwen/session/artifacts/add', () => {
@@ -404,6 +465,16 @@ describe('acpRouteTable – matchRoute', () => {
     const result = matchRoute('/session/s9/recap', 'POST');
     expect(result).not.toBeNull();
     expect(result!.mapping.method).toBe('_qwen/session/recap');
+    expect(
+      result!.mapping.extractParams(
+        result!.segments,
+        { trigger: 'automatic', sessionId: 'wrong' },
+        'POST',
+      ),
+    ).toEqual({ sessionId: 's9', trigger: 'automatic' });
+    expect(result!.mapping.extractParams(result!.segments, {}, 'POST')).toEqual(
+      { sessionId: 's9' },
+    );
   });
 
   it('POST /session/:id/btw maps to _qwen/session/btw', () => {
@@ -424,10 +495,11 @@ describe('acpRouteTable – matchRoute', () => {
     expect(result!.mapping.method).toBe('session/fork');
   });
 
-  it('POST /session/:id/detach maps to _qwen/session/detach', () => {
+  it('POST /session/:id/detach maps to _qwen/session/detach with 204 status', () => {
     const result = matchRoute('/session/s14/detach', 'POST');
     expect(result).not.toBeNull();
     expect(result!.mapping.method).toBe('_qwen/session/detach');
+    expect(result!.mapping.responseStatus).toBe(204);
   });
 
   // ---- Session diagnostic routes (_qwen/ prefix) ----------------------
@@ -460,6 +532,77 @@ describe('acpRouteTable – matchRoute', () => {
     const result = matchRoute('/session/s17/tasks', 'GET');
     expect(result).not.toBeNull();
     expect(result!.mapping.method).toBe('_qwen/session/tasks');
+    const params = result!.mapping.extractParams(
+      result!.segments,
+      undefined,
+      'GET',
+      new URLSearchParams('includeWorkflows=true'),
+    );
+    expect(params).toEqual({ sessionId: 's17', includeWorkflows: true });
+  });
+
+  it('POST /session/:id/tasks/:taskId/cancel maps to _qwen/session/tasks/cancel', () => {
+    const result = matchRoute('/session/s17/tasks/task%2F1/cancel', 'POST');
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/tasks/cancel');
+    const params = result!.mapping.extractParams(
+      result!.segments,
+      { kind: 'workflow' },
+      'POST',
+    );
+    expect(params).toEqual({
+      sessionId: 's17',
+      taskId: 'task/1',
+      kind: 'workflow',
+    });
+  });
+
+  it('POST /session/:id/tasks/:taskId/workflow-action maps to _qwen/session/tasks/workflow_action', () => {
+    const result = matchRoute(
+      '/session/s17/tasks/workflow%201/workflow-action',
+      'POST',
+    );
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/tasks/workflow_action');
+    const params = result!.mapping.extractParams(
+      result!.segments,
+      { action: 'retry' },
+      'POST',
+    );
+    expect(params).toEqual({
+      sessionId: 's17',
+      taskId: 'workflow 1',
+      action: 'retry',
+    });
+  });
+
+  it('GET /session/:id/agents maps to _qwen/session/agents', () => {
+    const result = matchRoute('/session/s17/agents', 'GET');
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/agents');
+  });
+
+  it('GET /session/:id/agent-trace maps its optional root filter', () => {
+    const result = matchRoute('/session/s17/agent-trace', 'GET');
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/agent_trace');
+    expect(
+      result!.mapping.extractParams(
+        result!.segments,
+        undefined,
+        'GET',
+        new URLSearchParams('rootAgentId=root-1'),
+      ),
+    ).toEqual({ sessionId: 's17', rootAgentId: 'root-1' });
+  });
+
+  it('GET /session/:id/attachments maps to _qwen/session/attachments', () => {
+    const result = matchRoute('/session/s17/attachments', 'GET');
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/attachments');
+    expect(
+      result!.mapping.extractParams(result!.segments, undefined, 'GET'),
+    ).toEqual({ sessionId: 's17' });
   });
 
   it('GET /session/:id/lsp maps to _qwen/session/lsp', () => {
@@ -472,6 +615,21 @@ describe('acpRouteTable – matchRoute', () => {
       'GET',
     );
     expect(params).toEqual({ sessionId: 's18' });
+  });
+
+  it('GET /session/:id/saved-workflows/:name maps to _qwen/session/saved_workflow', () => {
+    const result = matchRoute(
+      '/session/s19/saved-workflows/deep%20review',
+      'GET',
+    );
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/session/saved_workflow');
+    const params = result!.mapping.extractParams(
+      result!.segments,
+      undefined,
+      'GET',
+    );
+    expect(params).toEqual({ sessionId: 's19', name: 'deep review' });
   });
 
   // ---- Granular workspace routes ----------------------------------------
@@ -539,6 +697,15 @@ describe('acpRouteTable – matchRoute', () => {
     });
   });
 
+  it('POST /workspace/trust/grant maps to _qwen/workspace/trust/grant', () => {
+    const result = matchRoute('/workspace/trust/grant', 'POST');
+    expect(result).not.toBeNull();
+    expect(result!.mapping.method).toBe('_qwen/workspace/trust/grant');
+    expect(result!.mapping.extractParams(result!.segments, {}, 'POST')).toEqual(
+      {},
+    );
+  });
+
   it('GET /workspace/permissions maps to _qwen/workspace/permissions', () => {
     const result = matchRoute('/workspace/permissions', 'GET');
     expect(result).not.toBeNull();
@@ -563,6 +730,22 @@ describe('acpRouteTable – matchRoute', () => {
     const result = matchRoute('/workspace/voice', 'GET');
     expect(result).not.toBeNull();
     expect(result!.mapping.method).toBe('_qwen/workspace/voice');
+    expect(
+      result!.mapping.extractParams(
+        result!.segments,
+        undefined,
+        'GET',
+        new URLSearchParams(),
+      ),
+    ).toEqual({});
+    expect(
+      result!.mapping.extractParams(
+        result!.segments,
+        undefined,
+        'GET',
+        new URLSearchParams('includeModels=false'),
+      ),
+    ).toEqual({ includeModels: false });
   });
 
   it('POST /workspace/voice maps to _qwen/workspace/voice/set', () => {
@@ -1034,6 +1217,14 @@ describe('acpRouteTable – query param coercion', () => {
     expect(method).toBe('_qwen/session/context_usage');
     expect(params).toEqual({ sessionId: 's1', detail: true });
     expect(params['detail']).toBe(true); // not the string 'true'
+  });
+
+  it('GET workspace/memory forwards content as the boolean true', () => {
+    expect(extract('/workspace/memory?content=true', 'GET')).toEqual({
+      method: '_qwen/workspace/memory',
+      params: { content: true },
+    });
+    expect(extract('/workspace/memory', 'GET').params).toEqual({});
   });
 
   it('GET context-usage without detail omits it (sessionId only)', () => {

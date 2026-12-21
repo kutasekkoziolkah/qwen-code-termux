@@ -45,19 +45,27 @@
 
 import type { CommandModule } from 'yargs';
 import { roundModelIdFrom } from './lib/round-model.js';
-import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
+import { atomicWriteFileSync } from '@qwen-code/qwen-code-core/utils/atomicFileWrite.js';
+import { isValidGitSha } from '@qwen-code/qwen-code-core/utils/gitDirect.js';
+import { readFileSync } from 'node:fs';
+import {
+  writeStdoutLine,
+  writeStderrLine,
+  writeStderrLineSafe,
+} from '../../utils/stdioHelpers.js';
 import { getCliVersion } from '../../utils/version.js';
 import { operatorReviewSettings } from './lib/review-settings.js';
 import {
+  currentUser,
+  ghApi,
+  ghRaw,
   ghWithInput,
   HOSTNAME_RE,
   isOwnerRepo,
   resolveGhHost,
   setGhHost,
 } from './lib/gh.js';
-import { REVIEW_TMP_DIR, tmpFile } from './lib/paths.js';
+import { ensureReviewTmpDir, tmpFile } from './lib/paths.js';
 import {
   parseReceiptCommentIds,
   parseReceiptIds,
@@ -65,12 +73,37 @@ import {
 } from './lib/receipt.js';
 import {
   ENTRY_FENCE_DELIMITER_RE,
+  collapseToLine,
   composeReview,
   normalizeSeverityFloor,
   tryIngestBodyCriticals,
   tryToCount,
+  toDeferredEntries,
+  bodyCriticalClaim,
   type ComposeReviewInput,
+  type DeferredEntry,
+  type FixedFinding,
+  escapeTagOpeners,
 } from './compose-review.js';
+import {
+  carriedFindingOf,
+  fetchReviewThreads,
+  fixedRulingLine,
+  planThreadActions,
+  postReviewReply,
+  resolveReviewThread,
+  stampCarriedId,
+  type ReviewThread,
+} from './lib/thread-lifecycle.js';
+import {
+  dismissPullRequestReview,
+  fetchPullRequestReviews,
+  findOwnOpenCriticalThreads,
+  formatStaleDismissalMessage,
+  isEligibleForStaleReviewDismissal,
+  selectStaleOwnReviewsToDismiss,
+  trailingReviewLedger,
+} from './lib/stale-review-dismissal.js';
 import {
   recordedSeverityFloor,
   reviewWriteAuthorization,
@@ -93,10 +126,17 @@ import {
   SUGGESTION_PREFIX,
   carriedClaimLine,
   countInlineFindings,
+  markerStrippedBody,
+  readClaimHead,
   severityOf,
-  stripSeverityPrefix,
 } from './lib/inline-counts.js';
-import { validateNewSideAnchors } from './lib/anchors.js';
+import {
+  validateGitHubAnchors,
+  validateNewSideAnchors,
+  type GitHubAnchorCounts,
+  type GitHubAnchorStatus,
+} from './lib/anchors.js';
+import { parseLedger, type Ledger } from './lib/ledger.js';
 import {
   commentMarker,
   footerVersion,
@@ -105,7 +145,9 @@ import {
   stripForgedFooterLines,
   stripForUnattributedPost,
   stripReviewFooter,
+  stripReviewFooterLine,
   swallowsAppendedMarker,
+  FIXED_RULING_MARKER,
 } from './lib/review-footer.js';
 
 /** The only events GitHub's Create Review API accepts. */
@@ -161,7 +203,7 @@ function recordAoneReceipt(pr: number, newIds: number[], event: string): void {
     const receiptPath = tmpFile(`pr-${pr}`, 'submit-receipt.json');
     const priorIds = readReceiptIds(receiptPath, parseReceiptCommentIds);
     const commentIds = [...new Set([...priorIds, ...newIds])];
-    mkdirSync(REVIEW_TMP_DIR, { recursive: true });
+    ensureReviewTmpDir('submit');
     atomicWriteFileSync(
       receiptPath,
       `${JSON.stringify({
@@ -171,8 +213,16 @@ function recordAoneReceipt(pr: number, newIds: number[], event: string): void {
         postedAt: new Date().toISOString(),
       })}\n`,
     );
-  } catch {
-    /* audit metadata only — the post itself succeeded */
+  } catch (err) {
+    // Audit metadata only — the post itself succeeded — but never silent:
+    // cleanup's bypass audit reads this receipt, and a missing one earns the
+    // operator a bypass warning for their own sanctioned review. The SAFE
+    // writer: this catch's contract is that a review which DID post never
+    // fails here, and `writeStderrLine` throws on EPIPE.
+    writeStderrLineSafe(
+      `submit: could not record the receipt (${(err as Error).message}); ` +
+        `cleanup's bypass audit will not see this review's ids.`,
+    );
   }
 }
 
@@ -187,24 +237,73 @@ function isDiffLine(n: unknown): n is number {
   return typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
 }
 
+/** A line that is nothing but a label introducing the block beneath it. */
+const BARE_LABEL_RE = /^.{1,40}[:：]$/;
+
 /**
- * The body-Critical entry an Aone-unanchorable comment relocates as:
- * `path:line — <claim>` — the attribution the inline anchor carried, kept.
- * Single-line by construction (the claim is one line, and the path guard
- * below keeps the prefix one), so compose-review's one-line entry
- * ingestion carries it as-is.
+ * A comment body's prose with every fenced code block dropped — the shape
+ * the 422 recovery's body-Critical entry carries. `ingestEntryList` refuses
+ * an entry holding a fence delimiter, and the fenced witness output and
+ * suggestion code are not a body entry's to carry; the prose around them is
+ * exactly what posting.md requires the entry to keep. A bare label line
+ * introducing a dropped block (`Witness:`) goes with it, or it dangles in
+ * front of the prose that follows. An unclosed fence drops the rest of the
+ * body — the safe direction, since no code reaches the posted line.
  */
-function relocatedAoneCriticalEntry(c: ReviewComment): string {
+function withoutFencedBlocks(text: string): string {
+  const kept: string[] = [];
+  let fenced = false;
+  for (const line of text.split(/\r\n?|\n/)) {
+    // `.trim()` mirrors the fence refusal this exists to satisfy.
+    if (!ENTRY_FENCE_DELIMITER_RE.test(line.trim())) {
+      if (!fenced) kept.push(line);
+      continue;
+    }
+    if (!fenced && BARE_LABEL_RE.test(kept.at(-1)?.trim() ?? '')) {
+      kept.pop();
+    }
+    fenced = !fenced;
+  }
+  return kept.join('\n');
+}
+
+/**
+ * The body-Critical entry an unanchorable comment relocates as:
+ * `<claim> — path:line` — the attribution the inline anchor carried, kept.
+ * Single-line by construction (the path guard below keeps the attribution
+ * one, and the recovery prose is folded), so compose-review's one-line
+ * entry ingestion carries it as-is.
+ *
+ * Two channels, which posting.md separates. An Aone target performs no
+ * server-side anchor validation, so `submit` validates the anchors itself
+ * and rebuilds the entry from the claim line alone — a channel structurally
+ * too narrow for the finding's fix-side sentences. The 422 recovery
+ * (`recovered422`) re-composes a GitHub post whose inline anchor GitHub
+ * refused, and there this entry is the finding's SOLE published copy, so it
+ * carries the whole marker-stripped prose instead: the description
+ * continuation and the fix-constraint and fix-witness sentences survive.
+ * bodyCriticals is the one entry channel compose quotes as-is and leaves
+ * unbounded, so the length needs no cap of its own.
+ */
+function relocatedCriticalEntry(
+  c: ReviewComment,
+  recovered422 = false,
+): string {
   // The body arrives footer-appended — strip the canonical footer FIRST,
   // or an empty claim line lets the extraction fall THROUGH into the
   // footer text and post it as the claim (the separator strip eats the
   // newline+colon and the footer's first line becomes the "claim").
   const body = typeof c.body === 'string' ? stripReviewFooter(c.body) : null;
-  const rawClaim = body === null ? null : carriedClaimLine(body);
-  // A looping model drafts stacked markers and every other strip iterates
-  // to a fixpoint; compose quotes this entry as-is behind the template
+  // The readback strip iterates the WHOLE stacked-marker run a looping
+  // model drafts; compose quotes this entry as-is behind the template
   // marker, so a carried second marker would post inside the blocker line.
-  const claim = rawClaim === null ? null : stripSeverityPrefix(rawClaim);
+  // The claim LINE strips too — the one-line shape this entry posts as:
+  // the whole-body strip keeps a footer quoted in code, and with an empty
+  // claim the separator strip eats the newline+colon and that footer's
+  // first line becomes the "claim". `carriedClaimLine` is the readback's
+  // own claim-line read (marker and separator stripped, CR-aware).
+  const line = body === null ? null : carriedClaimLine(body);
+  const claim = line === null ? null : stripReviewFooterLine(line);
   // The gate only relocates bodies with substance past the marker, but the
   // claim line itself can still be empty (content on a later line) or a
   // fence delimiter (a marker-alone body leading into a fence) — junk the
@@ -212,6 +311,18 @@ function relocatedAoneCriticalEntry(c: ReviewComment): string {
   // instead of posting dangling or raw.
   const visible =
     claim !== null && !ENTRY_FENCE_DELIMITER_RE.test(claim) ? claim : null;
+  // The recovery channel's fuller copy of the finding, folded onto the same
+  // one line. `claim === ''` is a body opening as an indented code block —
+  // prose the fold would flatten into a meaningless run, so that shape keeps
+  // the placeholder fallback it has always had. The footer strip runs again
+  // AFTER the fold: the folded line is the shape that posts, and a fold can
+  // expose a trailing footer the multi-line strip kept.
+  const prose =
+    body === null || !recovered422 || claim === ''
+      ? ''
+      : stripReviewFooterLine(
+          collapseToLine(withoutFencedBlocks(markerStrippedBody(body) ?? '')),
+        );
   // The shape gate admits ANY non-empty string path, and the one-line
   // channel cannot carry a hostile one: a newline collapses into a
   // garbled attribution, a line-leading fence delimiter trips compose's
@@ -232,7 +343,14 @@ function relocatedAoneCriticalEntry(c: ReviewComment): string {
   // a `path:line — ` prefix there would silently strip the id and
   // renumber a carried finding as new. The attribution rides behind the
   // claim instead.
-  let entry = `${visible || 'finding'} — ${path}:${c.line}`;
+  const location = recovered422
+    ? `${path}:${
+        c.start_line !== undefined && c.start_line !== c.line
+          ? `${c.start_line}-${c.line}`
+          : c.line
+      }${c.side === 'LEFT' ? ' (old side)' : ''}`
+    : `${path}:${c.line}`;
+  let entry = `${prose || visible || 'finding'} — ${location}`;
   // The guards above enumerate the hostile shapes this builder knows, but
   // the entrance space is unbounded model text. Compose's own ingestion
   // is the AUTHORITY on what the one-line channel carries — validate the
@@ -253,17 +371,192 @@ interface SubmitArgs {
   /** The CLI-written record of what the user typed. Overridable for tests. */
   skillArgs?: string;
   userAuthorized: boolean;
+  commentOnly?: boolean;
+  prevReviews?: string;
   host?: string;
   dryRun: boolean;
+}
+
+function readPrevLedgerFromReviews(
+  prevReviewsPath: string | undefined,
+): Ledger | undefined {
+  if (!prevReviewsPath) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(prevReviewsPath, 'utf8'));
+    if (!Array.isArray(parsed)) return undefined;
+    let best: { ledger: Ledger; at: string; id: number } | undefined;
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as {
+        body?: unknown;
+        submitted_at?: unknown;
+        id?: unknown;
+      };
+      if (typeof record.body !== 'string') continue;
+      const ledger = parseLedger(record.body);
+      if (!ledger) continue;
+      const at =
+        typeof record.submitted_at === 'string' ? record.submitted_at : '';
+      const id = typeof record.id === 'number' ? record.id : 0;
+      if (
+        !best ||
+        ledger.round > best.ledger.round ||
+        (ledger.round === best.ledger.round &&
+          (at > best.at || (at === best.at && id > best.id)))
+      ) {
+        best = { ledger, at, id };
+      }
+    }
+    return best?.ledger;
+  } catch {
+    return undefined;
+  }
 }
 
 interface ReviewComment {
   path?: string;
   line?: number;
   start_line?: number;
-  side?: string;
+  side?: string | null;
   start_side?: string;
   body?: string;
+}
+
+interface GitHubPrSnapshot {
+  state?: unknown;
+  base?: { sha?: unknown } | null;
+  head?: { sha?: unknown } | null;
+  changed_files?: unknown;
+  additions?: unknown;
+  deletions?: unknown;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isGitHub422Error(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const stderr =
+    'stderr' in err && typeof (err as { stderr?: unknown }).stderr === 'string'
+      ? (err as { stderr: string }).stderr
+      : '';
+  return /^gh: .*\(HTTP 422\)\s*$/m.test(stderr);
+}
+
+function hasMalformedCommentSide(comments: readonly ReviewComment[]): boolean {
+  return comments.some(
+    ({ side, start_side }) =>
+      (side !== undefined &&
+        side !== null &&
+        side !== 'LEFT' &&
+        side !== 'RIGHT') ||
+      (start_side !== undefined &&
+        start_side !== 'LEFT' &&
+        start_side !== 'RIGHT'),
+  );
+}
+
+function classifyGitHubAnchorsForRecovery(
+  repo: string,
+  pr: number,
+  reviewedCommit: string | undefined,
+  comments: readonly ReviewComment[],
+): { statuses: GitHubAnchorStatus[] } | { declined: string } {
+  if (typeof reviewedCommit !== 'string' || !isValidGitSha(reviewedCommit)) {
+    return { declined: 'commit_id is not a valid git SHA' };
+  }
+  const prPath = `repos/${repo}/pulls/${pr}`;
+  let before: GitHubPrSnapshot | null;
+  try {
+    before = ghApi(prPath) as GitHubPrSnapshot | null;
+  } catch {
+    return { declined: 'could not fetch pull request metadata' };
+  }
+  const base = before?.base?.sha;
+  if (before?.state !== 'open') {
+    return { declined: 'pull request is no longer open' };
+  }
+  if (typeof base !== 'string' || !isValidGitSha(base)) {
+    return { declined: 'pull request base SHA is unavailable' };
+  }
+
+  let diff: string;
+  try {
+    diff = Buffer.from(
+      ghRaw(
+        'api',
+        '-H',
+        'Accept: application/vnd.github.diff',
+        `repos/${repo}/compare/${base}...${reviewedCommit}`,
+      ),
+      'latin1',
+    ).toString('utf8');
+  } catch {
+    return { declined: 'could not fetch pinned base...commit diff' };
+  }
+
+  // Whole-diff counts prove absent files are truly outside the PR diff only
+  // when the PR head still matches reviewedCommit and did not move across the
+  // compare read. When the head has moved (salvage mode), pass undefined so
+  // files present in the compare diff with complete hunks are still classified
+  // while absent files fail closed as `unknown`.
+  let counts: GitHubAnchorCounts | undefined;
+  if (
+    before.head?.sha === reviewedCommit &&
+    isNonNegativeInt(before.changed_files) &&
+    isNonNegativeInt(before.additions) &&
+    isNonNegativeInt(before.deletions)
+  ) {
+    try {
+      const after = ghApi(prPath) as GitHubPrSnapshot | null;
+      if (
+        after?.state === 'open' &&
+        after.base?.sha === base &&
+        after.head?.sha === reviewedCommit &&
+        after.changed_files === before.changed_files &&
+        after.additions === before.additions &&
+        after.deletions === before.deletions
+      ) {
+        counts = {
+          changed_files: before.changed_files,
+          additions: before.additions,
+          deletions: before.deletions,
+        };
+      }
+    } catch {
+      // Leave counts undefined: per-file classification still works safely.
+    }
+  }
+
+  const statuses = validateGitHubAnchors(
+    diff,
+    comments.map((comment) => ({
+      path: comment.path ?? '',
+      line: comment.line ?? 0,
+      startLine: comment.start_line,
+      side: comment.side,
+      startSide: comment.start_side,
+    })),
+    counts,
+  );
+  return { statuses };
+}
+
+function applyAttributionToComments(
+  comments: readonly ReviewComment[],
+  attribution: boolean,
+): ReviewComment[] {
+  if (attribution) return [...comments];
+  return comments.map((c) => {
+    if (typeof c.body !== 'string') return c;
+    const sev = severityOf(c);
+    if (sev === null) return c;
+    return {
+      ...c,
+      body: `${stripReviewFooter(stripForUnattributedPost(c.body))}\n\n${commentMarker(sev)}`,
+    };
+  });
 }
 
 /**
@@ -378,10 +671,14 @@ function compose(
   cliVersion: string,
   attribution: boolean,
   runtimeModelId: string | undefined,
+  trustedLedger?: { prNumber: number; prevLedger?: Ledger },
 ): {
   event: string;
+  baseEvent: string;
   body: string;
   cappedBy: string[];
+  scopeUnproven: boolean;
+  dimensionGapsAreDepthOnly: boolean;
   /**
    * Indices of drafted comments compose-review's floor enforcement moved
    * into the body's deferral list — the caller removes exactly these from
@@ -389,6 +686,37 @@ function compose(
    * `payload.comments`, so the indices line up by construction.
    */
   floorEnforced: number[];
+  /**
+   * The deferral entries the floor enforcement constructed, index-aligned
+   * with `floorEnforced` — the retitled record where a rerouted Critical's
+   * carried id surfaces (the title collapses the whole marker-stripped
+   * body). The contradiction gate scans these against the `fixed` rulings
+   * (#9940 review, round 14).
+   */
+  floorEnforcedEntries: DeferredEntry[];
+  /** The body without the inline-Suggestions clause — see compose-review. */
+  bodyWithoutInlineClause: string | undefined;
+  /**
+   * Step 6's `fixed` rulings, validated by the compose — the thread
+   * lifecycle's resolve list. Rides the composed result rather than being
+   * re-read from the raw state, so the validation and the consumption are
+   * one list.
+   */
+  fixedFindings: FixedFinding[];
+  /**
+   * The ledger id the compose's marker records per drafted comment —
+   * index-aligned with the floor-enforcement-reduced posting set the
+   * marker describes; the stamp's input. Undefined when no ledger marker
+   * rides the body (the ids exist to be carried).
+   */
+  draftedIds: Array<string | undefined> | undefined;
+  /**
+   * The ids the compose's ledger MINTS fresh this round — never the
+   * carried ones. Undefined exactly when `draftedIds` is: no ledger
+   * marker rides the body. The contradiction gate refuses a `fixed`
+   * ruling naming one (#9940 review).
+   */
+  mintedIds: string[] | undefined;
 } {
   const comments = payload.comments ?? [];
   const state = payload.state ?? ({} as ComposeReviewInput);
@@ -408,15 +736,30 @@ function compose(
     env: _dropped,
     prBodyFetcher: _droppedFetcher,
     draftedComments: _droppedDrafted,
+    ledgerPrNumber: _droppedLedgerPr,
+    prevLedger: _droppedPrevLedger,
+    isolatedForkPublication: _droppedIsolatedFork,
     ...rest
   } = state;
   void _dropped;
   void _droppedFetcher;
   void _droppedDrafted;
+  void _droppedLedgerPr;
+  void _droppedPrevLedger;
+  void _droppedIsolatedFork;
 
   const r = composeReview(
     {
       ...rest,
+      ...(trustedLedger
+        ? {
+            ledgerPrNumber: trustedLedger.prNumber,
+            isolatedForkPublication: true,
+            ...(trustedLedger.prevLedger
+              ? { prevLedger: trustedLedger.prevLedger }
+              : {}),
+          }
+        : {}),
       // The state's own claim stands on BOTH platforms and is handed
       // through RAW: compose-review's boundary deliberately refuses a
       // malformed non-boolean here, and coercing the claim to a boolean
@@ -436,9 +779,17 @@ function compose(
   );
   return {
     event: r.event,
+    baseEvent: r.baseEvent,
     body: r.body,
     cappedBy: r.cappedBy,
+    scopeUnproven: r.scopeUnproven ?? true,
+    dimensionGapsAreDepthOnly: r.dimensionGapsAreDepthOnly ?? false,
     floorEnforced: r.floorEnforced,
+    floorEnforcedEntries: r.floorEnforcedEntries ?? [],
+    bodyWithoutInlineClause: r.bodyWithoutInlineClause,
+    fixedFindings: r.fixedFindings,
+    draftedIds: r.draftedIds,
+    mintedIds: r.mintedIds,
   };
 }
 
@@ -503,6 +854,33 @@ function structuralProblems(payload: ReviewPayload): string[] {
     );
   }
   return problems;
+}
+
+/**
+ * The carried ledger id of a DRAFTED comment as the CONTRADICTION GATE
+ * reads it: the union of both projections — as authored, and as the
+ * attribution-off post strips it (`stripForUnattributedPost` removes the
+ * severity marker and a forged footer, which can EXPOSE an id the drafted
+ * body hides behind a hard break).
+ *
+ * A SUPERSET of what the rest of the pipeline acts on, deliberately, and
+ * that direction is the invariant: the ledger builder and `stampCarriedId`
+ * both read the drafted projection, so a strip-only id is fresh work to
+ * them — minted a new id, stamped, posted inline — while the POSTED body
+ * still visibly leads with the old one. A pass that also ruled that old id
+ * fixed would resolve its thread beside a comment publicly re-asserting
+ * it, which is exactly the self-contradiction `refuse` exists to stop. The
+ * gate therefore refuses on either projection; nothing downstream may see
+ * an id this read cannot (#9940 review, round 30).
+ */
+function carriedInEitherProjection(
+  body: string | undefined,
+): { id: string; fixInduced: boolean } | null {
+  const drafted = body ?? '';
+  return (
+    carriedFindingOf(drafted) ??
+    carriedFindingOf(stripReviewFooter(stripForUnattributedPost(drafted)))
+  );
 }
 
 /**
@@ -616,9 +994,163 @@ function inconsistencies(
    * JSON, not its post-removal position.
    */
   authoredIndices?: number[],
+  /**
+   * Step 6's `fixed` rulings (validated by the compose), beside the payload
+   * AS THE MODEL AUTHORED IT. A ruling retires a finding; a re-report under
+   * the same id re-asserts it as standing; one payload doing both has ruled
+   * one finding two ways. Posted, the pair would reply "fixed" into the
+   * very thread its re-report just revived (an Aone-relocated Critical
+   * would carry the id into the ledger beside the closed thread); left
+   * unposted by a reroute or a discard, it is still the model's own state
+   * contradicting itself, and the re-compose loop is told which comment to
+   * settle. The gate refuses exactly the RE-REPORTS: the channels
+   * whose ids the ledger builder carries, read through the same
+   * readback it applies — a drafted comment's claim line
+   * (`**[Critical]** R1-2: …`, `carriedFindingOf`), a body Critical
+   * leading with its id (`bodyCriticalClaim`), and a deferred
+   * Critical's title, which the relocation leg carries into the body
+   * renumbered — plus a ruling naming an id this same pass MINTS,
+   * the round-off-by-one. It reads the comments the
+   * model authored rather than the posting set, so a comment the Aone
+   * anchor gate degraded or the floor enforcement rerouted still counts
+   * as the assertion it is, and the refusal cites the index in the model's
+   * own payload JSON — the one the re-compose loop fixes against.
+   *
+   * Nothing else is a channel. A retired id MENTIONED in prose — a
+   * cannot-tell about the fix, a duplicate-drop note, a Suggestion
+   * deferral's title or path (a Critical deferral is the relocation
+   * channel above), a downgrade reason, a budget-gap line, a `by`
+   * clause naming a sibling — is a cross-reference, not a re-report:
+   * the ledger does not carry it, the next round rules on nothing
+   * under it, and the thread it names is legitimately closed. A
+   * token scan over such text refused self-consistent payloads over
+   * prose no re-compose could redraft (a transcript-derived gap line)
+   * and over text the body never rendered (#9940 review, round 6);
+   * prose stays the model's responsibility — the ruling section of
+   * SKILL.md — and fails open here.
+   */
+  fixedFindings: FixedFinding[] = [],
+  authored?: { comments: ReviewComment[]; bodyCriticals: unknown },
+  /**
+   * The ids this pass MINTS fresh — the ledger's own account, never the
+   * carried ones. A fixed ruling retires an EARLIER finding, so one naming
+   * a minted id is the round-off-by-one this gate polices (#9940 review).
+   */
+  mintedIds: readonly string[] = [],
+  /**
+   * The floor enforcement's rerouted entries, each beside the authored
+   * index of the drafted comment it records. The RETITLED record is
+   * scanned, not the drafted body: the reroute collapses the whole
+   * marker-stripped body into the title, so a carried id the claim line
+   * hid on a later line (`**[Critical]** [fails-closed] [new-surface]\n
+   * R1-2: …`) leads the record — the shape the comment leg's claim-line
+   * read cannot see (#9940 review, round 14).
+   */
+  floorRerouted: ReadonlyArray<{ entry: DeferredEntry; at: number }> = [],
 ): string[] {
   const problems: string[] = [];
   const comments = payload.comments ?? [];
+
+  if (fixedFindings.length > 0) {
+    const fixedIds = new Set(fixedFindings.map((f) => f.id));
+    const contradiction = (at: string, id: string): string =>
+      `${at} re-posts ${id}, which \`state.fixedFindings\` rules fixed — ` +
+      `a finding is either still standing (re-reported under its id) or ` +
+      `fixed (retired); rule it one way`;
+    // A fixed ruling retires a PREVIOUS round's entry. An id this same
+    // pass mints for a fresh finding — inline or body-Critical — cannot
+    // be one: the ruling would resolve nothing on the PR while this pass
+    // opens the id's thread as a standing defect, and the next round
+    // rules on it as a live defect nobody fixed (#9940 review).
+    for (const id of mintedIds) {
+      if (fixedIds.has(id)) {
+        problems.push(
+          `state.fixedFindings rules ${id} fixed, but this same pass ` +
+            `mints ${id} for a fresh finding — a fixed ruling retires a ` +
+            `previous round's entry; rule the new finding itself`,
+        );
+      }
+    }
+    // The drafted comments as authored: every one the model wrote, at
+    // its authored index. Without the authored set (a caller that ran
+    // no removal) the posting set IS the authored set.
+    const drafted = authored?.comments ?? comments;
+    drafted.forEach((c, i) => {
+      const carried = carriedInEitherProjection(c.body);
+      if (carried !== null && fixedIds.has(carried.id)) {
+        problems.push(
+          contradiction(
+            `comments[${authored ? i : (authoredIndices?.[i] ?? i)}]`,
+            carried.id,
+          ),
+        );
+      }
+    });
+    // The still-standing re-post's other channel — Step 6's rule for an
+    // UNANCHORABLE carried finding sends it to the body with its id, and
+    // buildLedger carries it from there. The same read the builder
+    // performs: the entries pass through compose's ingestion first — the
+    // collapsed one-line shape whose rejoined forged footer span strips,
+    // where the raw multi-line entry can hide the id behind a hard break
+    // (#9940 review) — and the id LEADS the entry, or the entry carries
+    // none. Ingestion is index-preserving, so the refusal cites the
+    // authored position; a field compose itself refuses carries nothing
+    // this gate could contradict.
+    const ingestedCriticals = tryIngestBodyCriticals(
+      authored ? authored.bodyCriticals : payload.state?.bodyCriticals,
+    );
+    ingestedCriticals?.forEach((entry, i) => {
+      const { id } = bodyCriticalClaim(entry);
+      if (id !== undefined && fixedIds.has(id)) {
+        problems.push(contradiction(`state.bodyCriticals[${i}]`, id));
+      }
+    });
+    // The deferral channel — EVERY entry, whatever its severity. A
+    // deferred Critical is RELOCATED into the composed body's Criticals,
+    // and the relocation's `path:line — [source]` prefix strips the
+    // carried id from position 0 — buildLedger carries the claim
+    // renumbered, and no scan above sees the id. A deferred Suggestion
+    // is not relocated, but it is still a finding channel: the body's
+    // deferral list publishes its title as a standing (deferred) claim,
+    // `deferredCount` counts it as a finding, and the closure mint reads
+    // its id-bearing title as a re-post of the entry it names — severity,
+    // path and wording are irrelevant to that readback. So the gate reads
+    // the same population the mint reads, or one pass could resolve the
+    // thread as fixed while the body re-voices the claim deferred and the
+    // mint carries its lineage (#9940 review, rounds 12 and 21). An
+    // id-less title still names nothing and posts.
+    toDeferredEntries(payload.state?.deferredSuggestions).forEach((e, i) => {
+      // Through the head-slot tokeniser's own id read — the same read the
+      // closure mint applies: a title leading with its axis tags still
+      // names the claim it re-posts (#10291), and so does one leading
+      // with a SOURCE tag (`[probe] R1-1: …`) — the anchored read over
+      // `.stripped` kept the source tag at position 0 and missed exactly
+      // that shape (#9940 review, rounds 12 and 15).
+      const id = readClaimHead(e.title).id;
+      if (id !== undefined && fixedIds.has(id)) {
+        problems.push(contradiction(`state.deferredSuggestions[${i}]`, id));
+      }
+    });
+    // The floor reroute's leg — the CLI's own deferrals, beside the
+    // model-written channel above, and every entry of it for the same
+    // reason: a rerouted comment leaves the posting set but still lands
+    // in the body's deferral list as a standing assertion the closure
+    // mint reads as a re-post; a rerouted Critical's record title is
+    // where a below-the-claim-line carried id surfaces. Same head-slot
+    // id read as the legs above, refusing with the authored comment
+    // index the comment leg cites (#9940 review, rounds 14 and 21).
+    for (const { entry, at } of floorRerouted) {
+      if (entry === undefined) continue;
+      const id = readClaimHead(entry.title).id;
+      // A rerouted comment whose id already LEADS its claim line was named
+      // by the comment leg above with the identical text — one refusal
+      // line per contradiction (#9940 review, audit).
+      const line = contradiction(`comments[${at}]`, id ?? '');
+      if (id !== undefined && fixedIds.has(id) && !problems.includes(line)) {
+        problems.push(line);
+      }
+    }
+  }
 
   if (!EVENTS.has(event)) {
     // Unreachable through `composeReview`, which returns one of the three. Kept
@@ -728,6 +1260,7 @@ function submit(
     );
   }
 
+  const commentOnly = args.commentOnly === true;
   const auth = authorization(args, defaultComment);
   if (!auth.ok) {
     // Not an error the caller can retry around — a refusal it must accept. The
@@ -981,9 +1514,10 @@ function submit(
   // compose" is a poor way to say "you gave me no state".
   const structural = structuralProblems(payload);
   if (structural.length > 0) {
-    throw new Error(
+    refuse(
       `The review payload contradicts itself; refusing to post it:\n` +
         structural.map((p) => `  - ${p}`).join('\n'),
+      'payload-contradicts-itself',
     );
   }
 
@@ -995,6 +1529,16 @@ function submit(
       cliVersion,
       attribution,
     ),
+  };
+  // The payload as the model authored it — normalized like everything the
+  // gates read, captured BEFORE the Aone anchor gate and the floor
+  // enforcement rewrite the posting set. The fixed-vs-re-post gate reads
+  // this: a degraded or rerouted comment is still the assertion the model
+  // made, and a refusal must cite the index of the model's own JSON, which
+  // no reduced array carries (#9940 review).
+  const authored = {
+    comments: payload.comments ?? [],
+    bodyCriticals: payload.state?.bodyCriticals,
   };
 
   // The Aone anchor gate. GitHub validates every anchor server-side and
@@ -1105,7 +1649,7 @@ function submit(
         }
         const at = `${c.path}:${c.line}`;
         if (sev === 'critical') {
-          relocated.push(relocatedAoneCriticalEntry(c));
+          relocated.push(relocatedCriticalEntry(c));
           disclosures.push(
             `  relocated into the summary body: ${at} — ` +
               `${verdicts[i]?.reason ?? 'unanchorable'}`,
@@ -1251,11 +1795,41 @@ function submit(
 
   // The verdict, computed here. It was never in the payload.
   let event: string;
+  let baseEvent: string;
   let body: string;
   let cappedBy: string[];
+  let scopeUnproven: boolean;
+  let dimensionGapsAreDepthOnly: boolean;
   let floorEnforced: number[];
+  let floorEnforcedEntries: DeferredEntry[];
+  let bodyWithoutInlineClause: string | undefined;
+  let fixedFindings: FixedFinding[];
+  let draftedIds: Array<string | undefined> | undefined;
+  let mintedIds: string[] | undefined;
+  const preComposePayload = payload;
+  let floorKeptIndices = (preComposePayload.comments ?? []).map((_, i) => i);
+  const trustedLedger =
+    !aoneWrite && commentOnly && typeof payload.state?.planPath !== 'string'
+      ? {
+          prNumber: args.pr,
+          prevLedger: readPrevLedgerFromReviews(args.prevReviews),
+        }
+      : undefined;
   try {
-    ({ event, body, cappedBy, floorEnforced } = compose(
+    ({
+      event,
+      baseEvent,
+      body,
+      cappedBy,
+      scopeUnproven,
+      dimensionGapsAreDepthOnly,
+      floorEnforced,
+      floorEnforcedEntries,
+      bodyWithoutInlineClause,
+      fixedFindings,
+      draftedIds,
+      mintedIds,
+    } = compose(
       payload,
       cliVersion,
       attribution,
@@ -1267,6 +1841,7 @@ function submit(
       // forgeable posture DESIGN.md records for the cache path.
       // The identity this round runs under — see lib/round-model.ts.
       roundModelIdFrom(process.env),
+      trustedLedger,
     ));
   } catch (err) {
     throw new Error(
@@ -1282,17 +1857,42 @@ function submit(
   // gate: a rerouted comment is no longer posting, so it is no longer the
   // gate's business (an unmarked comment is never rerouted and still
   // refuses below).
+  // The rerouted entries, each beside the AUTHORED index of the comment it
+  // records — mapped through the same base the removal below keeps, so the
+  // contradiction gate's refusal cites the position the model authored,
+  // exactly as the comment leg does (#9940 review, round 14).
+  let floorRerouted: Array<{ entry: DeferredEntry; at: number }> = [];
   if (floorEnforced.length > 0) {
     const drop = new Set(floorEnforced);
     const comments = payload.comments ?? [];
     const base = authoredIndices ?? comments.map((_, i) => i);
+    floorRerouted = floorEnforced.map((i, k) => ({
+      entry: floorEnforcedEntries[k],
+      at: base[i] ?? i,
+    }));
     payload = {
       ...payload,
       comments: comments.filter((_, i) => !drop.has(i)),
     };
+    floorKeptIndices = floorKeptIndices.filter((_, i) => !drop.has(i));
     authoredIndices = base.filter((_, i) => !drop.has(i));
+    // By severity: a moved Critical (#10291 — fails-closed on new surface)
+    // is the move an operator would not expect from a floor, so the line
+    // names it rather than folding it into the Suggestion count.
+    const movedCriticals = floorEnforced.filter(
+      (i) => severityOf(comments[i] ?? {}) === 'critical',
+    ).length;
+    const movedSuggestions = floorEnforced.length - movedCriticals;
+    const moved = [
+      movedSuggestions > 0 ? `${movedSuggestions} Suggestion comment(s)` : '',
+      movedCriticals > 0
+        ? `${movedCriticals} fails-closed, new-surface Critical comment(s)`
+        : '',
+    ]
+      .filter((s) => s !== '')
+      .join(' and ');
     writeStderrLine(
-      `Floor enforcement: ${floorEnforced.length} Suggestion comment(s) ` +
+      `Floor enforcement: ${moved} ` +
         `drafted past the resolved critical floor were moved into the ` +
         `body's deferral list and will not post inline.`,
     );
@@ -1303,12 +1903,78 @@ function submit(
     event,
     attribution,
     authoredIndices,
+    fixedFindings,
+    authored,
+    mintedIds ?? [],
+    floorRerouted,
   );
   if (problems.length > 0) {
-    throw new Error(
+    refuse(
       `The review payload contradicts itself; refusing to post it:\n` +
         problems.map((p) => `  - ${p}`).join('\n'),
+      'payload-contradicts-itself',
     );
+  }
+
+  // The thread lifecycle matches threads by the id that LEADS their root
+  // comment, and a freshly drafted finding carries none — its id is minted
+  // only into the ledger marker at compose time. Stamp each id-less draft
+  // with the id the marker records for it (the claim-line shape Step 6
+  // writes on carried re-reports), so a thread is reachable from the round
+  // it is born: a later `still stands` replies into it, a `fixed` ruling
+  // resolves it (#9940 review). GitHub only — the Aone write path has no
+  // review-thread graph to reach into. The insertion preserves every
+  // property the gate above validated — the severity marker, visibility
+  // and fence / HTML-block state all sit behind it, untouched — because
+  // a body whose code fence, HTML block, blockquote, heading, list item,
+  // thematic break or raw-HTML opener OPENS on the marker's
+  // first line takes no stamp at all (stampCarriedId leaves it
+  // un-stamped, disclosed below): text before the construct would stop
+  // the posted first line leading it, flipping the structure the gate
+  // validated (#9940 review).
+  const stampedFresh = new Set<number>();
+  let stampSkippedFence = 0;
+  if (!aoneWrite && draftedIds !== undefined) {
+    const comments = payload.comments ?? [];
+    payload = {
+      ...payload,
+      // Index space: `draftedIds` aligns with the posting set AFTER the
+      // floor-enforcement removal — compose built the ledger off that same
+      // reduced set — so the post-removal position IS the lookup, never
+      // the authored index.
+      comments: comments.map((c, i) => {
+        const id = draftedIds[i];
+        if (id === undefined || typeof c.body !== 'string') return c;
+        const body = stampCarriedId(c.body, id);
+        if (body === c.body) {
+          // Unchanged although an id was owed: the body carries one
+          // already (the model's carry stays verbatim) or it opens a
+          // line-leading construct on its first line (or a block that
+          // cannot interrupt a paragraph right under the marker) and the stamp
+          // was skipped — only the latter is a disclosure (#9940
+          // review).
+          if (carriedFindingOf(c.body) === null) stampSkippedFence++;
+          return c;
+        }
+        stampedFresh.add(i);
+        return { ...c, body };
+      }),
+    };
+    if (stampSkippedFence > 0) {
+      writeStderrLine(
+        `Thread lifecycle: ${stampSkippedFence} draft(s) were left ` +
+          `un-stamped — inserting the id would have changed the drafted ` +
+          `body's block structure on one of the two projections the ` +
+          `stamp checks (as drafted, and as the attribution-off post ` +
+          `strips it): the first line opens a construct the id cannot ` +
+          `join (a code fence, HTML block, blockquote, heading, list ` +
+          `item, thematic break, an indented code block or a non-\`1.\` ` +
+          `ordered list right under the marker), or the stripped post ` +
+          `re-shapes around the inserted paragraph. Their thread roots ` +
+          `carry no ledger id, so no later carry or fixed ruling can ` +
+          `reach them; resolve such threads by hand.`,
+      );
+    }
   }
 
   // What the platform receives: the caller's findings, under the verdict
@@ -1325,30 +1991,320 @@ function submit(
   // Pre-existing marker strings are stripped first — the shape is public,
   // and a reviewed file can quote it into a comment body; only the
   // canonical trailing marker may survive.
-  const finalComments = attribution
-    ? (payload.comments ?? [])
-    : (payload.comments ?? []).map((c) => {
-        if (typeof c.body !== 'string') return c;
-        // The gate above refuses unmarked bodies, so the severity is
-        // always known here.
-        const sev = severityOf(c);
-        if (sev === null) return c;
-        return {
-          ...c,
-          // Exactly the body the gate above validated: a forged footer
-          // the fixpoint chain exposes at the tail survives the
-          // anywhere-strips' caps, and only the trailing strip removes
-          // it — posting the gate's view is how the two cannot drift.
-          body: `${stripReviewFooter(stripForUnattributedPost(c.body))}\n\n${commentMarker(sev)}`,
-        };
-      });
+  const finalComments = applyAttributionToComments(
+    payload.comments ?? [],
+    attribution,
+  );
+
+  if (commentOnly) {
+    if (!args.userAuthorized || aoneWrite) {
+      refuse(
+        'COMMENT-only publication requires GitHub and its trusted publisher.',
+        'comment-only-requires-github',
+      );
+    }
+    event = 'COMMENT';
+  }
+
+  // Same-commit retry tripwire (GitHub only). The Create Review POST is
+  // atomic: a receipt recording THIS commit means every inline finding is
+  // already on the PR. A re-run is not a no-op — the thread lifecycle below
+  // would find this round's OWN roots, read them as carried re-post targets,
+  // and reply a second copy of every finding into its own thread (measured;
+  // DESIGN.md — The retry that replied to itself (PR #15853)). Refuse before
+  // the thread read, in the one refusal shape Step 7 treats as a complete
+  // outcome. Failed thread replies are named in the landed submit's output
+  // and re-ruled next round by design — a re-submit is not how they finish.
+  // The Aone path keeps its own partial-post contract (references/aone.md:
+  // `partial: true` is already the do-not-retry signal there).
+  const submitReceiptPath = tmpFile(`pr-${args.pr}`, 'submit-receipt.json');
+  const priorReceipt = aoneWrite ? {} : readReceiptObject(submitReceiptPath);
+  const alreadyPostedThisCommit =
+    !aoneWrite &&
+    typeof priorReceipt['lastCommitId'] === 'string' &&
+    priorReceipt['lastCommitId'] === payload.commit_id;
+  if (alreadyPostedThisCommit && !args.dryRun) {
+    const priorIds = Array.isArray(priorReceipt['reviewIds'])
+      ? (priorReceipt['reviewIds'] as unknown[]).join(', ')
+      : 'unknown';
+    refuse(
+      `REFUSED to post to ${args.repo}#${args.pr}: a review of commit ` +
+        `${payload.commit_id} already posted from this workspace ` +
+        `(review ${priorIds}). The Create Review call is atomic — every ` +
+        `inline finding is on the PR, and a re-run would reply a second ` +
+        `copy of each into its own thread. Thread replies that failed are ` +
+        `named in that submit's output and re-ruled next round; they are ` +
+        `not finished by a re-submit. A deliberate second review of the ` +
+        `same commit is the user's call — run \`qwen review cleanup ` +
+        `pr-${args.pr}\` first. Nothing was written.`,
+      'already-posted-this-commit',
+    );
+  }
+
+  // The thread lifecycle (GitHub only — #9906). Two postings this pass
+  // makes BEYOND the review itself, both into threads this account opened
+  // in earlier rounds:
+  //
+  //  - A carried finding — Step 6's `still stands`, re-drafted under its
+  //    original id — REPLIES into that id's original thread instead of
+  //    riding the Create Review `comments[]`: the API opens a NEW thread
+  //    per comment, so re-posting multiplied one finding into one
+  //    unresolved thread per round it survived (#9659's R1-15 had four).
+  //    Only an UNRESOLVED own-account thread qualifies — a resolved or
+  //    foreign original leaves the re-post inline, where a still-standing
+  //    finding belongs — and a `(fix-induced)` re-report is never
+  //    diverted: it is a NEW defect wearing the id (the ledger's fresh
+  //    count reads it as first-time work), and new work gets its own
+  //    thread.
+  //  - A Step 6 `fixed` ruling replies its one line (`R1-2 fixed by
+  //    <what>`) into every live own thread under the id and resolves it,
+  //    so the unresolved list reads as "still standing" again.
+  //
+  // The read runs BEFORE the write: a failed thread query aborts the
+  // submit (retryable, nothing posted) rather than planning half a pass.
+  // First rounds short-circuit — no carried id, no fixed ruling, no
+  // extra API call at all.
+  let reviewComments = finalComments;
+  let carriedReplies: Array<{ commentId: number; body: string }> = [];
+  let fixedResolves: Array<{
+    threadId: string;
+    commentId: number;
+    body: string;
+  }> = [];
+  let fetchedThreads: ReviewThread[] | undefined;
+  let resolvedLogin: string | undefined;
+  // The DRAFTED bodies, at the same indices `finalComments` maps —
+  // the projection the ledger builder and `stampCarriedId` read, so
+  // this agrees with the id a comment is actually posted under. Reading
+  // the POST here instead let the diversion act on ids the gate could
+  // not see (a payload then replied "still stands" AND "fixed by" into
+  // one thread and resolved it); the gate now reads a superset of this
+  // set, which is the safe direction (`carriedInEitherProjection`).
+  // A strip-only id is fresh work to the ledger — minted, stamped, and
+  // excluded below — so diverting it here would answer a thread under
+  // an id the post no longer claims (#9940 review, round 30).
+  // Computed for both lanes: the skipped lanes still name how many of
+  // these post as NEW threads instead of replies.
+  const mintedSet = new Set(mintedIds ?? []);
+  const prevLedgerRound = trustedLedger?.prevLedger?.round;
+  const carried = (payload.comments ?? [])
+    .map((c, index) => ({
+      index,
+      finding: carriedFindingOf(c.body ?? ''),
+    }))
+    // A stamped-fresh id was minted THIS round; no existing thread can
+    // carry it, so it is no carry candidate — left in, it would pay the
+    // thread read on every round with new findings for a match that
+    // cannot exist, and cost a first round its short-circuit. Exclude ids
+    // `buildLedger` already minted fresh (e.g. a model that pre-prefixed
+    // current-round `R<round>-<n>` onto new comments) for the same reason.
+    .filter((x) => !stampedFresh.has(x.index))
+    .filter(
+      (
+        x,
+      ): x is {
+        index: number;
+        finding: { id: string; fixInduced: boolean };
+      } => {
+        if (x.finding === null || x.finding.fixInduced) return false;
+        if (mintedSet.has(x.finding.id)) return false;
+        if (prevLedgerRound !== undefined) {
+          const idRound = Number(x.finding.id.slice(1).split('-')[0]);
+          if (Number.isSafeInteger(idRound) && idRound > prevLedgerRound) {
+            return false;
+          }
+        }
+        return true;
+      },
+    );
+  if (aoneWrite || commentOnly) {
+    if (fixedFindings.length > 0) {
+      writeStderrLine(
+        aoneWrite
+          ? `Note: ${fixedFindings.length} fixed ruling(s) name threads to ` +
+              `resolve, but the thread lifecycle is GitHub-only — Aone's MR ` +
+              `discussions stay as posted.`
+          : `COMMENT-only publication leaves ${fixedFindings.length} ` +
+              `historical thread(s) unchanged; resolve them separately.`,
+      );
+    }
+    if (carried.length > 0) {
+      writeStderrLine(
+        aoneWrite
+          ? `Note: ${carried.length} carried finding(s) re-post as new ` +
+              `discussion(s); Aone's thread lifecycle stays as posted.`
+          : `COMMENT-only publication re-posts ${carried.length} carried ` +
+              `finding(s) as new threads; the earlier threads stay open.`,
+      );
+    }
+  } else {
+    // (commentOnly never reaches here: the gate above refused it.)
+    if (carried.length > 0 || fixedFindings.length > 0) {
+      fetchedThreads = fetchReviewThreads(args.repo, args.pr);
+      resolvedLogin = currentUser();
+      const plan = planThreadActions(
+        fetchedThreads,
+        resolvedLogin,
+        carried.map(({ index, finding }) => ({ index, id: finding.id })),
+        fixedFindings,
+      );
+      if (plan.replies.length > 0) {
+        const diverted = new Set(plan.replies.map((r) => r.index));
+        reviewComments = finalComments.filter((_, i) => !diverted.has(i));
+        // The opener's "Suggestions are inline." was keyed to the count
+        // compose took from the PRE-diversion posting set; when the
+        // diversion drains every inline Suggestion into thread replies,
+        // the clause would post beside an empty comments array — the
+        // count-beside-the-thing collision this file's header describes,
+        // reproduced by a transformation that runs after the compose.
+        // Reconcile the CLAUSE only: the event stays keyed to the
+        // confirmed count, carried findings included — a diverted finding
+        // still stands, it just answers in its own thread (#9940 review,
+        // round 23). Counted on the MARKED posting set, never on the
+        // posted bodies: under attribution off the rewrite above already
+        // stripped the visible markers `severityOf` classifies by, so the
+        // posted arrays counted zero Suggestions whatever they carried and
+        // the guard never fired there — the clause posted over an empty
+        // array on exactly the attribution-off runs (#9940 review, round
+        // 24). `finalComments` is a 1:1 map over the marked set, so the
+        // diverted indices address both.
+        const marked = payload.comments ?? [];
+        if (
+          countInlineFindings(marked).suggestionsInline > 0 &&
+          countInlineFindings(marked.filter((_, i) => !diverted.has(i)))
+            .suggestionsInline === 0
+        ) {
+          if (bodyWithoutInlineClause !== undefined) {
+            body = bodyWithoutInlineClause;
+          }
+        }
+        carriedReplies = plan.replies.map((r) => ({
+          commentId: r.commentId,
+          // The normalized drafted body, footer and all — the same text
+          // the re-post would have carried inline.
+          body: finalComments[r.index].body ?? '',
+        }));
+        // A PLAN, like the resolve line below: nothing is written yet.
+        writeStderrLine(
+          `Thread lifecycle: ${plan.replies.length} carried finding(s) ` +
+            `to reply into their original thread instead of opening a ` +
+            `new one (one finding, one thread).`,
+        );
+      }
+      // Threads opened before id-stamping shipped carry no ledger id the
+      // matcher can reach — the ONE case a fixed ruling retires an entry
+      // while its original thread stays open forever, and nothing else
+      // names it. Stated once: every branch a ruling can take must carry
+      // it, or the disclosure misfires exactly in the state it exists for
+      // (#9940 review).
+      const preStampCaveat =
+        'Threads this account opened before id-stamping shipped carry ' +
+        'no ledger id and cannot be matched — if such an original is ' +
+        'still open, resolve it by hand.';
+      if (plan.resolves.length > 0) {
+        // The `by` clause is model text posted into a thread, so it takes
+        // the SAME two strips an inline comment's body takes: the trailing
+        // footer at normalize time, and under attribution off the whole
+        // unattributed-post projection (mid-line footer spans included)
+        // the posted bodies get — a `by` cannot carry into the thread
+        // what the comments may not. A clause that was nothing but a
+        // forged footer reads as no clause. The real footer is then
+        // appended under attribution exactly as `normalizeInlineComments`
+        // appends it to every comment.
+        const modelId = payload.state?.modelId;
+        fixedResolves = plan.resolves.map((r) => {
+          // The strips first, the escape last: an `&lt;` made before the
+          // attribution-off strip lengthened a forged footer span past the
+          // cap that strip enforces (#9940 review, audit 6).
+          const by =
+            r.by === undefined
+              ? ''
+              : escapeTagOpeners(
+                  stripReviewFooter(
+                    attribution ? r.by : stripForUnattributedPost(r.by),
+                  ).trim(),
+                );
+          // The ruling note carries its own invisible marker — the autofix
+          // census filters the review bot's inline replies by it, and it is
+          // not the posted comment-marker shape presubmit reads ids by.
+          // Escaping `by` alone is enough HERE, unlike the downgrade
+          // reasons' join: everything put in front of it (`R<id> fixed
+          // by `) and after it (the marker, the footer) carries no
+          // backtick, so no run can re-pair across the concatenation and
+          // free a `<` this read as span-interior (#9940 review, round
+          // 30 — measured, not assumed: an escape over the assembled
+          // line killed no mutant).
+          const line = `${fixedRulingLine(r.id, by)} ${FIXED_RULING_MARKER}`;
+          return {
+            threadId: r.threadId,
+            commentId: r.commentId,
+            body:
+              normalizeInlineComments(
+                [{ body: line }],
+                modelId,
+                cliVersion,
+                attribution,
+              )[0]?.body ?? line,
+          };
+        });
+        // Phrased as a PLAN: the line is written before the dry-run
+        // check and before any write, and a resolve mutation can still
+        // fail — a past-tense "resolved" here would claim what the
+        // bookkeeping below may then deny in the same stream (#9940
+        // review).
+        writeStderrLine(
+          `Thread lifecycle: ${plan.resolves.length} thread(s) to resolve ` +
+            `for ${fixedFindings.length} fixed ruling(s). ` +
+            preStampCaveat,
+        );
+      }
+      for (const id of plan.unmatchedFixed) {
+        writeStderrLine(
+          `Thread lifecycle: fixed ruling ${id} resolved nothing — no ` +
+            `live thread this account opened carries it (already ` +
+            `resolved, or never posted), or the one that does is taking ` +
+            `this round's still-standing re-post. ${preStampCaveat}`,
+        );
+      }
+    }
+  }
 
   const post = {
     commit_id: payload.commit_id,
     event,
     body,
-    comments: finalComments,
+    comments: reviewComments,
   };
+
+  // On the commentOnly lane, carried-reply thread diversion only runs in the
+  // non-commentOnly branch above, so `post.comments` stays 1:1 with
+  // `floorKeptIndices` (the pre-compose indices remaining after floor
+  // enforcement). HTTP 422 anchor recovery maps invalid post indices back to
+  // `preComposePayload.comments` through `floorKeptIndices`; assert that
+  // bijection here so any future pre-recovery diversion fails loudly instead
+  // of silently shifting indices.
+  if (commentOnly) {
+    const preComments = preComposePayload.comments ?? [];
+    if (
+      post.comments.length !== floorKeptIndices.length ||
+      floorKeptIndices.some((preIndex, postIndex) => {
+        const preComment = preComments[preIndex];
+        const postComment = post.comments[postIndex];
+        return (
+          preComment === undefined ||
+          postComment === undefined ||
+          preComment.path !== postComment.path ||
+          !Object.is(preComment.line, postComment.line)
+        );
+      })
+    ) {
+      throw new Error(
+        `COMMENT-only post.comments (${post.comments.length}) diverged from ` +
+          `floorKeptIndices (${floorKeptIndices.length}); HTTP 422 anchor ` +
+          `recovery requires a 1:1 index mapping.`,
+      );
+    }
+  }
 
   const target = aoneWrite
     ? `a1 repo mr comment create --mr ${args.pr} --repo ${args.repo}` +
@@ -1368,13 +2324,24 @@ function submit(
           // A dry run whose gate could not run (missing capture) composes
           // the preview but reports the real post would refuse — the
           // reason distinguishes it from both a would-post and the
-          // real write's exit-3 refusal shape.
-          wouldPost: !anchorsUnchecked,
-          ...(anchorsUnchecked ? { reason: 'aone-diff-missing' } : {}),
+          // real write's exit-3 refusal shape. The same-commit tripwire
+          // previews its refusal the same way.
+          wouldPost: !anchorsUnchecked && !alreadyPostedThisCommit,
+          ...(alreadyPostedThisCommit
+            ? { reason: 'already-posted-this-commit' }
+            : anchorsUnchecked
+              ? { reason: 'aone-diff-missing' }
+              : {}),
           target,
           event,
           cappedBy,
           floorEnforced: floorEnforced.length,
+          ...(carriedReplies.length > 0
+            ? { carriedRepliesPlanned: carriedReplies.length }
+            : {}),
+          ...(fixedResolves.length > 0
+            ? { threadsResolvedPlanned: fixedResolves.length }
+            : {}),
           // Aone-only gate counts — the GitHub server performs this
           // validation itself; the fields exist only where the gate ran.
           ...(aoneWrite && !anchorsUnchecked
@@ -1631,13 +2598,159 @@ function submit(
   // GitHub would receive a payload that never passed the gate. `--input -` posts
   // exactly the object we parsed and checked. (Still `--input`, never `-f body=`,
   // so the body's newlines reach GitHub as newlines.)
-  const response = ghWithInput(
-    JSON.stringify(post),
-    'api',
-    target,
-    '--input',
-    '-',
-  );
+  const postReview = () =>
+    ghWithInput(JSON.stringify(post), 'api', target, '--input', '-');
+  let response: string;
+  try {
+    response = postReview();
+  } catch (err) {
+    if (
+      !commentOnly ||
+      post.comments.length === 0 ||
+      !isGitHub422Error(err) ||
+      hasMalformedCommentSide(post.comments)
+    ) {
+      throw err;
+    }
+    const classification = classifyGitHubAnchorsForRecovery(
+      args.repo,
+      args.pr,
+      post.commit_id,
+      post.comments,
+    );
+    if ('declined' in classification) {
+      writeStderrLineSafe(
+        `COMMENT-only 422 anchor recovery skipped: ${classification.declined}.`,
+      );
+      throw err;
+    }
+    const invalidPostIndices = classification.statuses
+      .map((status, index) => (status === 'invalid' ? index : -1))
+      .filter((index) => index >= 0);
+    if (invalidPostIndices.length === 0) {
+      writeStderrLineSafe(
+        'COMMENT-only 422 anchor recovery skipped: no inline comment was proven outside the diff.',
+      );
+      throw err;
+    }
+
+    const preComments = preComposePayload.comments ?? [];
+    const invalidPreIndices = new Set<number>();
+    const relocatedCriticals: string[] = [];
+    let discardedSuggestions = 0;
+    for (const postIndex of invalidPostIndices) {
+      const preIndex = floorKeptIndices[postIndex];
+      const comment =
+        preIndex === undefined ? undefined : preComments[preIndex];
+      if (preIndex === undefined || comment === undefined) {
+        throw new Error(
+          `COMMENT-only 422 anchor recovery lost 1:1 index mapping at ` +
+            `postIndex=${postIndex} (preIndex=${String(preIndex)}).`,
+        );
+      }
+      invalidPreIndices.add(preIndex);
+      if (severityOf(comment) === 'critical') {
+        relocatedCriticals.push(relocatedCriticalEntry(comment, true));
+      } else {
+        discardedSuggestions++;
+      }
+    }
+
+    const prevState = preComposePayload.state ?? ({} as ComposeReviewInput);
+    const existingBodyCriticals = tryIngestBodyCriticals(
+      prevState.bodyCriticals,
+    );
+    const existingDiscarded = tryToCount(prevState.suggestionsDiscarded);
+    if (
+      existingBodyCriticals === undefined ||
+      existingDiscarded === undefined
+    ) {
+      writeStderrLineSafe(
+        'COMMENT-only 422 anchor recovery skipped: compose state cannot accept relocated findings.',
+      );
+      throw err;
+    }
+
+    const retryPayload: ReviewPayload = {
+      ...preComposePayload,
+      comments: preComments.filter((_, i) => !invalidPreIndices.has(i)),
+      state: {
+        ...prevState,
+        ...(relocatedCriticals.length > 0
+          ? {
+              bodyCriticals: [
+                ...(Array.isArray(prevState.bodyCriticals)
+                  ? prevState.bodyCriticals
+                  : []),
+                ...relocatedCriticals,
+              ],
+            }
+          : {}),
+        ...(discardedSuggestions > 0
+          ? {
+              suggestionsDiscarded: existingDiscarded + discardedSuggestions,
+            }
+          : {}),
+      },
+    };
+
+    let retryComposed: ReturnType<typeof compose>;
+    try {
+      retryComposed = compose(
+        retryPayload,
+        cliVersion,
+        attribution,
+        roundModelIdFrom(process.env),
+        trustedLedger,
+      );
+    } catch (composeErr) {
+      writeStderrLineSafe(
+        `COMMENT-only 422 anchor recovery skipped: re-compose failed (${(composeErr as Error).message}).`,
+      );
+      throw err;
+    }
+    let retryKeptComments = retryPayload.comments ?? [];
+    if (retryComposed.floorEnforced.length > 0) {
+      const retryDrop = new Set(retryComposed.floorEnforced);
+      retryKeptComments = retryKeptComments.filter((_, i) => !retryDrop.has(i));
+    }
+    const retryStampedComments =
+      retryComposed.draftedIds === undefined
+        ? retryKeptComments
+        : retryKeptComments.map((c, i) => {
+            const id = retryComposed.draftedIds?.[i];
+            if (id === undefined || typeof c.body !== 'string') return c;
+            const stamped = stampCarriedId(c.body, id);
+            return stamped === c.body ? c : { ...c, body: stamped };
+          });
+    const retryFinalComments = applyAttributionToComments(
+      retryStampedComments,
+      attribution,
+    ).map((comment) =>
+      comment.side === null ? { ...comment, side: undefined } : comment,
+    );
+
+    post.body = retryComposed.body;
+    post.comments = retryFinalComments;
+    cappedBy = retryComposed.cappedBy;
+    floorEnforced = retryComposed.floorEnforced;
+    anchorsRelocated = relocatedCriticals.length;
+    anchorsDiscarded = discardedSuggestions;
+
+    try {
+      response = postReview();
+    } catch (retryErr) {
+      writeStderrLineSafe(
+        'COMMENT-only publication retry failed after HTTP 422 anchor recovery.',
+      );
+      throw retryErr;
+    }
+    writeStderrLineSafe(
+      `COMMENT-only publication recovered from HTTP 422: relocated ${anchorsRelocated} ` +
+        `Critical finding(s) into the review body and discarded ${anchorsDiscarded} ` +
+        `unanchorable Suggestion(s).`,
+    );
+  }
   // GitHub's answer, read best-effort: `id` feeds the bypass-audit receipt
   // below; `html_url` is the deep link to the review just created, surfaced in
   // both output channels so the summary the user reads can carry it — without
@@ -1679,19 +2792,28 @@ function submit(
       const receiptPath = tmpFile(`pr-${args.pr}`, 'submit-receipt.json');
       const priorIds = readReceiptIds(receiptPath, parseReceiptIds);
       const reviewIds = [...new Set([...priorIds, reviewId])];
-      mkdirSync(REVIEW_TMP_DIR, { recursive: true });
+      ensureReviewTmpDir('submit');
       atomicWriteFileSync(
         receiptPath,
         `${JSON.stringify({
           ...readReceiptObject(receiptPath),
           reviewIds,
           event,
+          // The commit the landed review posted — the same-commit retry
+          // tripwire's key. A re-submit at this commit would reply this
+          // round's own roots back to themselves (PR #15853).
+          lastCommitId: payload.commit_id,
           postedAt: new Date().toISOString(),
         })}\n`,
       );
     }
-  } catch {
-    /* audit metadata only — the post itself succeeded */
+  } catch (err) {
+    // Audit metadata only — the post itself succeeded — but never silent,
+    // and never through the throwing writer (see recordAoneReceipt).
+    writeStderrLineSafe(
+      `submit: could not record the receipt (${(err as Error).message}); ` +
+        `cleanup's bypass audit will not see this review's id.`,
+    );
   }
   writeStderrLine(
     `Posted ${event} to ${args.repo}#${args.pr} — ${auth.why}` +
@@ -1699,6 +2821,130 @@ function submit(
       '.' +
       (reviewUrl ? ` ${reviewUrl}` : ''),
   );
+  // The thread bookkeeping, after the atomic verdict landed. Replies and
+  // resolves are N independent calls — unlike the review, there is no
+  // all-or-nothing — so each failure is named and counted, never silently
+  // dropped and never fatal to the review that already posted. A failed
+  // carried reply leaves the finding on the ledger marker (the next round
+  // re-rules it); a failed fixed REPLY skips that thread's resolve too —
+  // resolving without the `fixed by` note would close the thread with no
+  // record of why.
+  let carriedRepliesPosted = 0;
+  let threadsResolved = 0;
+  let threadActionFailures = 0;
+  const resolvedThreadIds = new Set<string>();
+  for (const reply of carriedReplies) {
+    try {
+      postReviewReply(args.repo, args.pr, reply.commentId, reply.body);
+      carriedRepliesPosted++;
+    } catch (err) {
+      threadActionFailures++;
+      writeStderrLine(
+        `WARNING: carried reply into thread comment ${reply.commentId} ` +
+          `failed: ${(err as Error).message} — the finding stays on the ` +
+          `ledger and is re-ruled next round.`,
+      );
+    }
+  }
+  for (const resolve of fixedResolves) {
+    try {
+      postReviewReply(args.repo, args.pr, resolve.commentId, resolve.body);
+    } catch (err) {
+      threadActionFailures++;
+      writeStderrLine(
+        `WARNING: fixed-ruling reply into thread comment ` +
+          `${resolve.commentId} failed: ${(err as Error).message} — the ` +
+          `thread is left UNRESOLVED; resolve it by hand — a later round ` +
+          `re-rules it only if the blocker re-check re-promotes the ` +
+          `thread's root.`,
+      );
+      continue;
+    }
+    try {
+      resolveReviewThread(resolve.threadId);
+      resolvedThreadIds.add(resolve.threadId);
+      threadsResolved++;
+    } catch (err) {
+      threadActionFailures++;
+      writeStderrLine(
+        `WARNING: resolveReviewThread(${resolve.threadId}) failed: ` +
+          `${(err as Error).message} — the reply landed; resolve the ` +
+          `thread by hand.`,
+      );
+    }
+  }
+  let staleReviewsDismissed = 0;
+  let staleReviewDismissalFailures = 0;
+  if (
+    isEligibleForStaleReviewDismissal({
+      event,
+      baseEvent,
+      cappedBy,
+      scopeUnproven,
+      dimensionGapsAreDepthOnly,
+      aoneWrite,
+      commentOnly,
+    })
+  ) {
+    try {
+      const login = resolvedLogin ?? currentUser();
+      const currentRound = trailingReviewLedger(body)?.round;
+      const reviews = fetchPullRequestReviews(args.repo, args.pr);
+      const stale = selectStaleOwnReviewsToDismiss(reviews, login, {
+        excludeReviewId: reviewId,
+        currentRound,
+      });
+      if (stale.length > 0) {
+        const threads =
+          fetchedThreads ?? fetchReviewThreads(args.repo, args.pr);
+        const openCriticals = findOwnOpenCriticalThreads(
+          threads,
+          login,
+          resolvedThreadIds,
+        );
+        if (openCriticals.length > 0) {
+          writeStderrLine(
+            `Stale review dismissal skipped: ${openCriticals.length} ` +
+              `unresolved Critical thread(s) opened by ${login} still remain ` +
+              `open on ${args.repo}#${args.pr}.`,
+          );
+        } else {
+          const message = formatStaleDismissalMessage(
+            payload.commit_id as string,
+            currentRound,
+          );
+          const dismissedIds: number[] = [];
+          for (const review of stale) {
+            try {
+              dismissPullRequestReview(args.repo, args.pr, review.id, message);
+              staleReviewsDismissed++;
+              dismissedIds.push(review.id);
+            } catch (err) {
+              staleReviewDismissalFailures++;
+              writeStderrLine(
+                `WARNING: dismissing superseded review ${review.id} failed: ` +
+                  `${(err as Error).message} — dismiss it by hand if it still ` +
+                  `blocks the PR.`,
+              );
+            }
+          }
+          if (dismissedIds.length > 0) {
+            writeStderrLine(
+              `Dismissed ${dismissedIds.length} superseded /review ` +
+                `CHANGES_REQUESTED review(s): ${dismissedIds.join(', ')}.`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      staleReviewDismissalFailures++;
+      writeStderrLine(
+        `WARNING: stale CHANGES_REQUESTED review check failed: ` +
+          `${(err as Error).message} — superseded blocking reviews (if any) ` +
+          `were left untouched.`,
+      );
+    }
+  }
   writeStdoutLine(
     JSON.stringify(
       {
@@ -1707,6 +2953,18 @@ function submit(
         cappedBy,
         inlineComments: post.comments.length,
         floorEnforced: floorEnforced.length,
+        ...(anchorsRelocated > 0 || anchorsDiscarded > 0
+          ? { anchorsRelocated, anchorsDiscarded }
+          : {}),
+        ...(carriedRepliesPosted > 0
+          ? { carriedReplies: carriedRepliesPosted }
+          : {}),
+        ...(threadsResolved > 0 ? { threadsResolved } : {}),
+        ...(threadActionFailures > 0 ? { threadActionFailures } : {}),
+        ...(staleReviewsDismissed > 0 ? { staleReviewsDismissed } : {}),
+        ...(staleReviewDismissalFailures > 0
+          ? { staleReviewDismissalFailures }
+          : {}),
         ...(reviewUrl ? { url: reviewUrl } : {}),
       },
       null,
@@ -1747,6 +3005,17 @@ export const submitCommand: CommandModule = {
         default: false,
         describe:
           'Pass ONLY when the user asked, in a message they typed this session, for this review to be published. Never infer it.',
+      })
+      .option('comment-only', {
+        type: 'boolean',
+        default: false,
+        describe:
+          'Authorized CI only: publish a new COMMENT review, never APPROVE or thread mutations.',
+      })
+      .option('prev-reviews', {
+        type: 'string',
+        describe:
+          'Authorized CI only: path to prior own-account PR reviews JSON for cross-round ledger continuity.',
       })
       .option('host', {
         type: 'string',

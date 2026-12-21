@@ -17,6 +17,16 @@ const toolNamesSource = readFileSync(
   ),
   'utf8',
 );
+const toolFormattingSource = readFileSync(
+  fileURLToPath(new URL('./toolFormatting.ts', import.meta.url)),
+  'utf8',
+);
+const coreToolNameUtilsSource = readFileSync(
+  fileURLToPath(
+    new URL('../../../../core/src/utils/tool-name-utils.ts', import.meta.url),
+  ),
+  'utf8',
+);
 
 function coreWireToolNames(): string[] {
   const block = toolNamesSource.match(
@@ -45,5 +55,18 @@ describe('TOOL_DISPLAY_NAMES drift vs core ToolNames', () => {
       (wire) => !(wire in TOOL_DISPLAY_NAMES),
     );
     expect(missing).toEqual([]);
+  });
+
+  it('keeps the provider-name mirror aligned for overlength MCP names', () => {
+    for (const source of [toolFormattingSource, coreToolNameUtilsSource]) {
+      expect(source).toContain('const MAX_TOOL_NAME_LENGTH = 63;');
+      expect(source).toContain(
+        'const PROVIDER_SAFE_TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;',
+      );
+      expect(source).toContain('2166136261');
+      expect(source).toContain('16777619');
+      expect(source).toContain(".toString(36).padStart(7, '0')");
+      expect(source).toContain('MAX_TOOL_NAME_LENGTH - suffix.length');
+    }
   });
 });

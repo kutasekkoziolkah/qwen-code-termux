@@ -4,9 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { codeModeFields } from './tool-call-source.js';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import {
+  readFileHandleBytes,
+  type DescriptorFileReadSource,
+  type FileReadSource,
+} from './file-read-source.js';
+import type { ReadTextFileResponse } from '../services/fileSystemService.js';
 import path from 'node:path';
 import type { Part, PartListUnion } from '@google/genai';
 import mime from 'mime/lite';
@@ -19,6 +26,11 @@ import { createDebugLogger } from './debugLogger.js';
 import { getErrorMessage, isAbortError, isNodeError } from './errors.js';
 import type { InputModalities } from '../core/contentGenerator.js';
 import { detectEncodingFromBuffer } from './systemEncoding.js';
+import {
+  base64ByteLength,
+  readFileWithinBase64Limit,
+  type ReadFileMediaLimits,
+} from './inline-media.js';
 import type { PDFRenderedImage } from './pdf.js';
 import {
   buildLargePDFGuidance,
@@ -41,9 +53,13 @@ import {
   looksLikeText,
   sniffFileKind,
 } from './binary-content.js';
-import { readNotebookWithMetadata } from './notebook.js';
+import {
+  formatNotebookWithMetadata,
+  readNotebookWithMetadata,
+} from './notebook.js';
 import {
   readTextRange,
+  readTextContentRangeFromHandle,
   type ReadTextRangeResult,
   detectLineEndingFromContent,
 } from './read-text-range.js';
@@ -52,9 +68,13 @@ import {
   TEXT_RANGE_FAST_PATH_MAX_SIZE,
 } from './text-range-constants.js';
 import {
+  boundedSize,
+  fitsVisualBudget,
   IMAGE_MAX_SOURCE_BYTES,
   ImageViewError,
+  orientedSize,
   renderImageOverview,
+  renderImageBufferOverview,
 } from './image-view.js';
 import { PIPELINE_IMAGE_MIME_TYPES } from './request-tokenizer/supportedImageFormats.js';
 
@@ -356,8 +376,11 @@ export async function readFileWithEncodingInfo(
  * to detect encoding (e.g. GBK, Big5, Shift_JIS) and iconv-lite to decode.
  * Falls back to utf8 when detection fails.
  */
-export async function readFileWithEncoding(filePath: string): Promise<string> {
-  const result = await readFileWithEncodingInfo(filePath);
+export async function readFileWithEncoding(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await readFileWithEncodingInfo(filePath, signal);
   return result.content;
 }
 
@@ -462,7 +485,8 @@ export async function detectFileEncoding(
     }
 
     return 'utf-8';
-  } catch {
+  } catch (error) {
+    if (typeof source !== 'string') throw error;
     // If file can't be read, default to UTF-8
     return 'utf-8';
   } finally {
@@ -519,7 +543,20 @@ export function isWithinRoot(
  * Now BOM-aware: if a Unicode BOM is detected, we treat it as text.
  * For non-BOM files, retain the existing null-byte and non-printable ratio checks.
  */
-export async function isBinaryFile(filePath: string): Promise<boolean> {
+export async function isBinaryFile(
+  filePath: string,
+  source?: DescriptorFileReadSource,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (source) {
+    return isBinarySample(
+      await readFileHandleBytes(
+        source.fileHandle,
+        Math.min(4096, source.stats.size),
+        signal,
+      ),
+    );
+  }
   let fh: fs.promises.FileHandle | null = null;
   try {
     fh = await fs.promises.open(filePath, 'r');
@@ -533,19 +570,7 @@ export async function isBinaryFile(filePath: string): Promise<boolean> {
     const { bytesRead } = await fh.read(buf, 0, sampleSize, 0);
     if (bytesRead === 0) return false;
 
-    // BOM → text (avoid false positives for UTF‑16/32 with nulls)
-    const bom = detectBOM(buf.subarray(0, Math.min(4, bytesRead)));
-    if (bom) return false;
-
-    let nonPrintableCount = 0;
-    for (let i = 0; i < bytesRead; i++) {
-      if (buf[i] === 0) return true; // strong indicator of binary when no BOM
-      if (buf[i] < 9 || (buf[i] > 13 && buf[i] < 32)) {
-        nonPrintableCount++;
-      }
-    }
-    // If >30% non-printable characters, consider it binary
-    return nonPrintableCount / bytesRead > 0.3;
+    return isBinarySample(buf.subarray(0, bytesRead));
   } catch (error) {
     debugLogger.warn(
       `Failed to check if file is binary: ${filePath}`,
@@ -564,6 +589,16 @@ export async function isBinaryFile(filePath: string): Promise<boolean> {
       }
     }
   }
+}
+
+function isBinarySample(bytes: Buffer): boolean {
+  if (bytes.length === 0 || detectBOM(bytes.subarray(0, 4))) return false;
+  let nonPrintableCount = 0;
+  for (const byte of bytes) {
+    if (byte === 0) return true;
+    if (byte < 9 || (byte > 13 && byte < 32)) nonPrintableCount++;
+  }
+  return nonPrintableCount / bytes.length > 0.3;
 }
 
 export type FileType =
@@ -818,21 +853,42 @@ function isTextMime(lookedUpMimeType: string): boolean {
 }
 
 /**
- * Video containers whose MIME type `mime/lite` does not carry in its default
- * "standard" database. `.m4v`'s `video/x-m4v` mapping lives only in the
- * non-default "other" set, so `mime.getType('clip.m4v')` returns null and —
- * without this override — {@link detectFileType} falls through to the content
- * sampler and misclassifies a real video as binary.
+ * Media containers whose MIME type `mime/lite` does not carry in its default
+ * "standard" database (the mappings below live only in the non-default
+ * "other" set), so `mime.getType()` returns null and — without this
+ * override — {@link detectFileType} falls through to the content sampler and
+ * misclassifies a real video/audio file as binary. Scope rule: only list
+ * extensions whose bytes the omni recognizer can also sniff-confirm
+ * (Matroska/EBML, RIFF/AVI, FLAC, ADTS AAC), so a lie-by-extension still
+ * falls back to the legacy path instead of entering media delivery.
  */
-const MIME_LITE_MISSING_VIDEO_TYPES: ReadonlyMap<string, string> = new Map([
+const MIME_LITE_MISSING_MEDIA_TYPES: ReadonlyMap<string, string> = new Map([
   ['.m4v', 'video/x-m4v'],
+  ['.mkv', 'video/x-matroska'],
+  ['.avi', 'video/x-msvideo'],
+  ['.flac', 'audio/x-flac'],
+  ['.aac', 'audio/x-aac'],
 ]);
 
 async function classifyImageContent(
   filePath: string,
   mimeType: string,
+  source?: DescriptorFileReadSource,
+  signal?: AbortSignal,
 ): Promise<FileType> {
   if (!SNIFFABLE_IMAGE_MIME_TYPES.has(mimeType)) return 'image';
+  if (source) {
+    if (source.stats.size > IMAGE_MAX_SOURCE_BYTES) return 'image';
+    return classifyImageSample(
+      await readFileHandleBytes(
+        source.fileHandle,
+        Math.min(IMAGE_SNIFF_BYTES, source.stats.size),
+        signal,
+      ),
+      filePath,
+      mimeType,
+    );
+  }
 
   let handle: fs.promises.FileHandle | undefined;
   try {
@@ -847,28 +903,7 @@ async function classifyImageContent(
     const sample = Buffer.alloc(IMAGE_SNIFF_BYTES);
     const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
     const bytes = sample.subarray(0, bytesRead);
-    if (bytes.length === 0) return 'image';
-
-    const sniffed = sniffFileKind(bytes, mimeType, '', `file://${filePath}`);
-    let result: FileType;
-    if (sniffed.magicMatched) {
-      result =
-        sniffed.extension === extensionForMimeType(mimeType) ||
-        CANONICAL_IMAGE_EXTENSIONS.has(sniffed.extension)
-          ? 'image'
-          : 'binary';
-    } else {
-      result =
-        bytes.length < 3 || !(detectBOM(bytes) || looksLikeText(bytes))
-          ? 'binary'
-          : 'text';
-    }
-    if (result !== 'image') {
-      debugLogger.debug(
-        `classifyImageContent: ${filePath} -> ${result} (mime ${mimeType})`,
-      );
-    }
-    return result;
+    return classifyImageSample(bytes, filePath, mimeType);
   } catch (error) {
     debugLogger.debug(
       `Unable to sniff image content for ${filePath}; preserving extension classification`,
@@ -880,13 +915,42 @@ async function classifyImageContent(
   }
 }
 
+function classifyImageSample(
+  bytes: Buffer,
+  filePath: string,
+  mimeType: string,
+): FileType {
+  if (bytes.length === 0) return 'image';
+  const sniffed = sniffFileKind(bytes, mimeType, '', `file://${filePath}`);
+  const result: FileType = sniffed.magicMatched
+    ? sniffed.extension === extensionForMimeType(mimeType) ||
+      CANONICAL_IMAGE_EXTENSIONS.has(sniffed.extension)
+      ? 'image'
+      : 'binary'
+    : bytes.length < 3 || !(detectBOM(bytes) || looksLikeText(bytes))
+      ? 'binary'
+      : 'text';
+  if (result !== 'image') {
+    debugLogger.debug(
+      `classifyImageContent: ${filePath} -> ${result} (mime ${mimeType})`,
+    );
+  }
+  return result;
+}
+
 /**
  * Detects the type of file based on extension and content.
  * @param filePath Path to the file.
  * @returns Promise that resolves to a FileType string.
  */
-export async function detectFileType(filePath: string): Promise<FileType> {
+export async function detectFileType(
+  filePath: string,
+  source?: FileReadSource,
+  signal?: AbortSignal,
+): Promise<FileType> {
   const ext = path.extname(filePath).toLowerCase();
+  const contentPath = source?.kind === 'path' ? source.path : filePath;
+  const descriptor = source?.kind === 'descriptor' ? source : undefined;
 
   // The mimetype for various TypeScript extensions (ts, mts, cts, tsx) can be
   // MPEG transport stream (a video format), but we want to assume these are
@@ -907,14 +971,19 @@ export async function detectFileType(filePath: string): Promise<FileType> {
   }
 
   // Returns null if not found, or the mime type string. `mime/lite` omits a
-  // few video containers (see MIME_LITE_MISSING_VIDEO_TYPES), so fall back to
+  // few media containers (see MIME_LITE_MISSING_MEDIA_TYPES), so fall back to
   // that override before giving up — otherwise a real video falls through to
   // the content sampler and is misclassified as binary.
   const lookedUpMimeType =
-    mime.getType(filePath) ?? MIME_LITE_MISSING_VIDEO_TYPES.get(ext) ?? null;
+    mime.getType(filePath) ?? MIME_LITE_MISSING_MEDIA_TYPES.get(ext) ?? null;
   if (lookedUpMimeType) {
     if (lookedUpMimeType.startsWith('image/')) {
-      return classifyImageContent(filePath, lookedUpMimeType);
+      return classifyImageContent(
+        contentPath,
+        lookedUpMimeType,
+        descriptor,
+        signal,
+      );
     }
     if (lookedUpMimeType.startsWith('audio/')) {
       return 'audio';
@@ -975,7 +1044,7 @@ export async function detectFileType(filePath: string): Promise<FileType> {
 
   // Fall back to content-based check if mime type wasn't conclusive for image/pdf
   // and it's not a known binary or known text extension.
-  if (await isBinaryFile(filePath)) {
+  if (await isBinaryFile(contentPath, descriptor, signal)) {
     return 'binary';
   }
 
@@ -983,6 +1052,7 @@ export async function detectFileType(filePath: string): Promise<FileType> {
 }
 
 export interface ProcessedFileReadResult {
+  codeModeData?: import('../tools/tools.js').ToolResult['codeModeData'];
   // string for text; a single Part for image / native-PDF / unreadable binary;
   // an array of image Parts when a PDF is rendered page-by-page (vision
   // fallback / bridge transcription).
@@ -990,9 +1060,11 @@ export interface ProcessedFileReadResult {
   returnDisplay: string;
   error?: string; // Optional error message for the LLM if file processing failed
   errorType?: ToolErrorType; // Structured error type
+  emptyTextRange?: true;
   originalLineCount?: number; // For text files, the total number of lines in the original file
   originalLineCountExact?: boolean; // False when a large range read stopped before EOF
   isTruncated?: boolean; // Indicates if displayed content was truncated
+  nextLineOffset?: number;
   linesShown?: [number, number]; // For text files [startLine, endLine] (1-based for display)
   /**
    * The Stats taken at the start of the read pipeline, before the
@@ -1011,6 +1083,14 @@ export interface ProcessedFileReadResult {
   pdfVisionBridgeCandidate?: PDFVisionBridgeCandidate;
   /** User-only disclosure attached after a prepared PDF candidate runs. */
   pdfVisionBridgeNotice?: string;
+  /**
+   * Raw-resource token estimate for omni-delivered media (the single
+   * storage location for the estimate — design doc §6.4). Absent for
+   * non-omni reads; `status: 'unavailable'` when required metadata was
+   * missing. No consumer reads it yet — surfaces (context accounting,
+   * telemetry) land with the S4 limits slice.
+   */
+  tokenEstimate?: import('../omni/estimation.js').OmniTokenEstimate;
 }
 
 export interface PDFVisionBridgeFallback {
@@ -1061,12 +1141,14 @@ export interface ProcessSingleFileContentOptions {
    */
   preparePdfForVisionBridge?: boolean;
   signal?: AbortSignal;
+  mediaLimits?: ReadFileMediaLimits;
   /**
    * Large full-PDF text fallback returns a tool error by default. `@`-attached
    * PDFs use `reference` so the model gets guidance without a failed read.
    */
   largePdfBehavior?: 'error' | 'reference';
   displayPath?: string;
+  readSource?: FileReadSource;
   textFileHandle?: FileHandle;
   textFileStats?: import('node:fs').Stats;
   textFileMaxScanBytes?: number;
@@ -1147,15 +1229,54 @@ export async function processSingleFileContent(
     preserveUnsupportedImage = false,
     preparePdfForVisionBridge = false,
     signal,
+    mediaLimits,
     largePdfBehavior = 'error',
     displayPath = filePath,
   } = options;
   const rootDirectory = config.getTargetDir();
+  const source = options.readSource;
+  const descriptor = source?.kind === 'descriptor' ? source : undefined;
+  const contentPath = source?.kind === 'path' ? source.path : filePath;
+  const pdfSource = descriptor?.fileHandle ?? contentPath;
+  let contentBytes: Promise<Buffer> | undefined;
+  const readBytes = () =>
+    (contentBytes ??= descriptor
+      ? readFileHandleBytes(
+          descriptor.fileHandle,
+          descriptor.stats.size,
+          signal,
+        )
+      : fs.promises.readFile(contentPath, signal ? { signal } : undefined));
+  const readMediaBytes = async () => {
+    if (!mediaLimits) return readBytes();
+    if (!descriptor) {
+      return readFileWithinBase64Limit(
+        contentPath,
+        mediaLimits.maxInlineMediaBase64Bytes,
+        signal,
+      );
+    }
+    if (
+      base64ByteLength(descriptor.stats.size) >
+      mediaLimits.maxInlineMediaBase64Bytes
+    ) {
+      return undefined;
+    }
+    return readBytes();
+  };
   const relativePathForDisplay = (
     path.isAbsolute(displayPath)
       ? path.relative(rootDirectory, displayPath)
       : displayPath
   ).replace(/\\/g, '/');
+  const mediaTooLarge = (
+    message = "File exceeds the inline media byte limit. For PDFs, use 'pages' with a narrower range; otherwise use a smaller file.",
+  ): ProcessedFileReadResult => ({
+    llmContent: message,
+    returnDisplay: message,
+    error: message,
+    errorType: ToolErrorType.FILE_TOO_LARGE,
+  });
   try {
     signal?.throwIfAborted();
     let stats: import('node:fs').Stats;
@@ -1163,16 +1284,13 @@ export async function processSingleFileContent(
       // Async stat doubles as the existence check — ENOENT is handled below
       // and surfaces the same FILE_NOT_FOUND error type as the old explicit
       // existsSync gate, with one fewer sync syscall on the hot path.
-      stats = options.textFileStats ?? (await fs.promises.stat(filePath));
+      stats =
+        descriptor?.stats ??
+        options.textFileStats ??
+        (await fs.promises.stat(contentPath));
     } catch (error: unknown) {
       if (isNodeError(error) && error.code === 'ENOENT') {
-        return {
-          llmContent:
-            'Could not read file because no file was found at the specified path.',
-          returnDisplay: 'File not found.',
-          error: `File not found: ${displayPath}`,
-          errorType: ToolErrorType.FILE_NOT_FOUND,
-        };
+        return getFileReadErrorResult(error, displayPath, rootDirectory);
       }
       throw error;
     }
@@ -1202,7 +1320,7 @@ export async function processSingleFileContent(
 
     const mediaMimeType =
       mime.getType(filePath) ??
-      MIME_LITE_MISSING_VIDEO_TYPES.get(path.extname(filePath).toLowerCase()) ??
+      MIME_LITE_MISSING_MEDIA_TYPES.get(path.extname(filePath).toLowerCase()) ??
       'application/octet-stream';
     // Bridge callers (`preserveUnsupportedImage`) contract for the raw bytes so
     // a vision model can transcribe them; content sniffing must not reroute
@@ -1214,14 +1332,27 @@ export async function processSingleFileContent(
     const fileType = options.textFileHandle
       ? 'text'
       : (options.fileType ??
-        (bridgePreservesImage ? 'image' : await detectFileType(filePath)));
+        (bridgePreservesImage
+          ? 'image'
+          : await detectFileType(filePath, source, signal)));
+    if (fileType === 'pdf' && config.getShellExecutionSandbox?.()) {
+      const message =
+        'PDF processing is unavailable in this sandbox mode. Use a PDF utility through the sandboxed Shell tool.';
+      return {
+        llmContent: message,
+        returnDisplay: message,
+        error: message,
+        errorType: ToolErrorType.READ_CONTENT_FAILURE,
+      };
+    }
     const shouldRenderImageOverview =
       fileType === 'image' && CANONICAL_IMAGE_MIME_TYPES.has(mediaMimeType);
     const displayName = path.basename(displayPath);
-    // Use optional call (`?.()`) so mock Configs that don't implement
-    // getContentGeneratorConfig still work for non-media file types.
+    // An empty effective view is authoritative; only legacy mocks fall back.
     const modalities: InputModalities =
-      config.getContentGeneratorConfig?.()?.modalities ?? {};
+      typeof config.getEffectiveInputModalities === 'function'
+        ? config.getEffectiveInputModalities()
+        : (config.getContentGeneratorConfig?.()?.modalities ?? {});
 
     // Vision-capable main model, explicit read (not `@`-reference): when text
     // extraction overflows or fails, render pages to images for the model
@@ -1309,7 +1440,8 @@ export async function processSingleFileContent(
       };
     }
     if (willExtractPdfText && !pageRange) {
-      pdfPageCount = await getPDFPageCount(filePath);
+      pdfPageCount = await getPDFPageCount(pdfSource, signal);
+      signal?.throwIfAborted();
       const requirement = shouldRequirePDFPageRange(pdfPageCount, stats.size);
       // A vision render can hold up to PDF_MAX_PAGES_PER_READ pages, so only
       // require an explicit range past that ceiling; the text path keeps the
@@ -1322,7 +1454,11 @@ export async function processSingleFileContent(
         `PDF full-text fallback gate: file=${relativePathForDisplay}, sizeMB=${fileSizeInMB.toFixed(2)}, pageCount=${pdfPageCount ?? 'unknown'}, required=${requirement.required}, rangeRequired=${rangeRequired}, effectivePageCount=${requirement.effectivePageCount}, hadPdfInfo=${requirement.hadPdfInfo}, behavior=${largePdfBehavior}`,
       );
       if (rangeRequired) {
-        if (largePdfBehavior === 'error' && !(await isPdftotextAvailable())) {
+        const textAvailable =
+          largePdfBehavior !== 'error' ||
+          (await isPdftotextAvailable(descriptor?.fileHandle, signal));
+        signal?.throwIfAborted();
+        if (largePdfBehavior === 'error' && !textAvailable) {
           return {
             llmContent: `[Cannot extract text from PDF: "${displayName}". ${PDF_TEXT_EXTRACTION_UNAVAILABLE_MESSAGE}]`,
             returnDisplay: `Failed to read pdf: ${relativePathForDisplay}`,
@@ -1349,7 +1485,58 @@ export async function processSingleFileContent(
         };
       }
     }
-    if (shouldRenderImageOverview && stats.size > IMAGE_MAX_SOURCE_BYTES) {
+    // Omni experiment: when active, local media files (image/audio/video)
+    // are delivered via the DashScope upload channel instead of inline
+    // base64, with a 1 GiB per-file ceiling replacing the 10MB inline cap
+    // below. Content is uploaded AS-IS (no resize/transcode — degradation
+    // is the job of omni policies, which must disclose). Dynamic import
+    // keeps the omni module (which reaches into the provider layer) out of
+    // the utility layer's dependency graph. Gated per-modality on the same
+    // `modalities` config the converter uses, so the omni path never
+    // swallows a file the vision bridge would otherwise transcribe
+    // (bridge only activates when modalities.image is false).
+    let omniModule: typeof import('../omni/index.js') | undefined;
+    if (
+      ((fileType === 'video' && modalities.video) ||
+        (fileType === 'audio' && modalities.audio) ||
+        (fileType === 'image' && modalities.image)) &&
+      // Cheap gate BEFORE the dynamic import: the import itself touches
+      // the filesystem (vitest SSR transforms), which breaks mock-fs
+      // suites and wastes a module load for every non-omni user.
+      config.isOmniEnabled?.()
+    ) {
+      if (descriptor) {
+        throw new Error(
+          'Descriptor-bound file reads cannot use Omni pathname delivery.',
+        );
+      }
+      const omni = await config.loadOmniMediaReader();
+      if (omni.isOmniDeliveryActive(config)) {
+        // Cheap content pre-sniff decides omni-vs-legacy BEFORE committing
+        // to the fail-closed pipeline: formats the recognizer does not
+        // support (bmp/tiff/heic images, exotic containers) must keep the
+        // baseline inline behavior instead of hard-failing, and a file
+        // whose bytes sniff as a DIFFERENT modality than its extension
+        // suggests also falls back (the legacy path sends it inline under
+        // its extension-derived type, exactly as before omni).
+        const sniffedModality = await omni.sniffFileModality(contentPath);
+        if (sniffedModality === fileType) {
+          omniModule = omni;
+        }
+      }
+    }
+
+    // 100 MB source cap protects the overview DECODER, so it only applies
+    // when the overview will actually decode — i.e. when omni is not taking
+    // this file. The omni path uploads original bytes without decoding and
+    // enforces its own maxUploadFileBytes ceiling (1 GiB default);
+    // gating it here too would reject a 150 MB PNG while delivering a
+    // 500 MB GIF, purely on whether the format has an overview renderer.
+    if (
+      shouldRenderImageOverview &&
+      omniModule === undefined &&
+      stats.size > IMAGE_MAX_SOURCE_BYTES
+    ) {
       return {
         llmContent: 'Image file exceeds the 100 MB source limit.',
         returnDisplay: 'Image file exceeds the 100 MB source limit.',
@@ -1357,11 +1544,13 @@ export async function processSingleFileContent(
         errorType: ToolErrorType.FILE_TOO_LARGE,
       };
     }
+
     if (
       fileSizeInMB > 9.9 &&
       !willExtractPdfText &&
       fileType !== 'text' &&
-      !shouldRenderImageOverview
+      !shouldRenderImageOverview &&
+      omniModule === undefined
     ) {
       return {
         llmContent: 'File size exceeds the 10MB limit.',
@@ -1417,7 +1606,9 @@ export async function processSingleFileContent(
             stats,
           };
         }
-        const content = await readFileWithEncoding(filePath);
+        const content = descriptor
+          ? (await decodeBufferWithEncodingInfoAsync(await readBytes())).content
+          : await readFileWithEncoding(contentPath, signal);
         // Populate `originalLineCount` and `isTruncated` so the
         // ReadFile cache treats this exactly like a successful text
         // read: ReadFileToolInvocation derives `cacheable` from
@@ -1440,34 +1631,76 @@ export async function processSingleFileContent(
         const fileSystemService = config.getFileSystemService();
         const maxOutputBytes = getRangeReadByteLimit(config);
         const readTextFileFromHandle = fileSystemService.readTextFileFromHandle;
-        const { content, _meta } = options.textFileHandle
-          ? await readTextFileFromHandle!.call(fileSystemService, {
-              fileHandle: options.textFileHandle,
+        let readResult: ReadTextFileResponse;
+        if (descriptor) {
+          const { content, ...metadata } = await readTextContentRangeFromHandle(
+            descriptor.fileHandle,
+            {
               fileSize: stats.size,
+              offset,
               limit: limit ?? config.getTruncateToolOutputLines(),
-              line: offset,
               maxOutputBytes,
-              maxScanBytes: options.textFileMaxScanBytes ?? maxOutputBytes,
-              ...(signal !== undefined ? { signal } : {}),
-            })
-          : await fileSystemService.readTextFile({
-              path: filePath,
-              limit: limit ?? config.getTruncateToolOutputLines(),
-              line: offset,
-              maxOutputBytes,
-              stats,
-              ...(signal !== undefined ? { signal } : {}),
-            });
+              maxScanBytes: stats.size,
+              signal,
+            },
+          );
+          readResult = { content, _meta: metadata };
+        } else if (options.textFileHandle) {
+          readResult = await readTextFileFromHandle!.call(fileSystemService, {
+            fileHandle: options.textFileHandle,
+            fileSize: stats.size,
+            limit: limit ?? config.getTruncateToolOutputLines(),
+            line: offset,
+            maxOutputBytes,
+            maxScanBytes: options.textFileMaxScanBytes ?? maxOutputBytes,
+            ...(signal !== undefined ? { signal } : {}),
+          });
+        } else {
+          readResult = await fileSystemService.readTextFile({
+            path: contentPath,
+            limit: limit ?? config.getTruncateToolOutputLines(),
+            line: offset,
+            maxOutputBytes,
+            stats,
+            ...(signal !== undefined ? { signal } : {}),
+          });
+        }
+        const { content, _meta } = readResult;
         const selectedLines = content.split('\n').map((line) => line.trimEnd());
         const startLine = offset || 0;
         const selectedLineCount =
           content.length === 0 ? 0 : selectedLines.length;
-        const hasOriginalLineCount = _meta?.originalLineCount !== undefined;
+        const reportedLines = _meta?.originalLineCount;
+        const hasOriginalLineCount = reportedLines !== undefined;
+        // A remote editor can return an empty selection from an unsaved buffer.
+        // Only the reader's own line count can distinguish a blank line from EOF.
+        if (
+          content === '' &&
+          !_meta?.truncatedByBytes &&
+          (reportedLines === undefined || startLine >= reportedLines)
+        ) {
+          const exact =
+            reportedLines !== undefined &&
+            _meta?.originalLineCountExact !== false;
+          return {
+            llmContent: '',
+            returnDisplay: exact
+              ? `Read 0 lines at offset ${startLine} (EOF, ${reportedLines} total lines).`
+              : `No text returned at offset ${startLine}. The total line count is unknown.`,
+            emptyTextRange: true,
+            ...(exact && {
+              originalLineCount: reportedLines,
+              originalLineCountExact: true,
+            }),
+            isTruncated: true,
+            stats,
+          };
+        }
         const originalLineCount =
-          _meta?.originalLineCount ??
+          reportedLines ??
           (stats.size >= TEXT_RANGE_FAST_PATH_MAX_SIZE
             ? startLine + selectedLineCount
-            : await countFileLines(filePath));
+            : await countFileLines(contentPath));
         const originalLineCountExact =
           _meta?.originalLineCountExact === false
             ? false
@@ -1530,6 +1763,10 @@ export async function processSingleFileContent(
         }
 
         const actualEndLine = startLine + linesIncluded;
+        // If the last line was clipped, a continuation must reread that line.
+        const nextLineOffset = contentLengthTruncated
+          ? actualEndLine - 1
+          : actualEndLine;
         const contentRangeTruncated =
           startLine > 0 ||
           !originalLineCountExact ||
@@ -1557,24 +1794,87 @@ export async function processSingleFileContent(
           originalLineCount,
           originalLineCountExact,
           linesShown: [startLine + 1, actualEndLine],
+          ...(!_meta?.truncatedByBytes &&
+            nextLineOffset > startLine &&
+            (contentLengthTruncated ||
+              !originalLineCountExact ||
+              nextLineOffset < originalLineCount) && { nextLineOffset }),
           stats,
         };
       }
       case 'image': {
+        if (omniModule) {
+          // Omni: upload the ORIGINAL bytes — no local resize (that is a
+          // lossy transform reserved for omni policies with disclosure).
+          // renderImageOverview is skipped entirely on this path.
+          return await omniModule.readMediaViaOmniDelivery({
+            filePath: contentPath,
+            config,
+            displayName,
+            relativePathForDisplay,
+            expectedModality: 'image',
+            signal,
+          });
+        }
         if (shouldRenderImageOverview) {
           try {
-            const view = await renderImageOverview(
-              filePath,
-              signal ?? new AbortController().signal,
+            const viewSignal = signal ?? new AbortController().signal;
+            const view = descriptor
+              ? await renderImageBufferOverview(
+                  await readBytes(),
+                  filePath,
+                  viewSignal,
+                )
+              : await renderImageOverview(contentPath, viewSignal);
+            signal?.throwIfAborted();
+            if (
+              mediaLimits &&
+              base64ByteLength(view.bytes.length) >
+                mediaLimits.maxInlineMediaBase64Bytes
+            ) {
+              return mediaTooLarge();
+            }
+            const registry = config.getToolRegistry?.();
+            const codeModeOnly = config.getCodeModeOnly?.();
+            const declaredTools = new Set(
+              registry
+                ?.getFunctionDeclarations()
+                .map((declaration) => declaration.name),
             );
+            const zoomDeclared = declaredTools.has('zoom_image');
+            // Reachability, not existence (#12271): advertising a tool the
+            // session cannot call costs the model a turn. Checking
+            // `tool_search` alone is enough even though invoking a deferred
+            // tool also needs `tool_call` — when either bridge tool is
+            // unavailable, deferred tools are declared eagerly, which
+            // `zoomDeclared` already covers.
+            const zoomAvailable = codeModeOnly
+              ? registry
+                  ?.getCodeModeBindingPlan()
+                  .bindings.some((binding) => binding.name === 'zoom_image')
+              : zoomDeclared ||
+                (declaredTools.has('tool_search') &&
+                  registry
+                    ?.getDeferredToolSummary()
+                    .some((tool) => tool.name === 'zoom_image'));
+            let zoomHint = '';
+            if (zoomAvailable) {
+              // CodeModeOnly calls zoom_image through `exec`, never `tool_call`;
+              // if its schema is deferred, exec's own guidance points the model
+              // at tool_search.
+              const toolName = codeModeOnly ? 'tools.zoom_image' : 'zoom_image';
+              zoomHint =
+                codeModeOnly || zoomDeclared
+                  ? ` If details are too small, call ${toolName} with coordinates normalized from 0 to 1000.`
+                  : ' If details are too small, review zoom_image with tool_search and invoke it through tool_call, with coordinates normalized from 0 to 1000.';
+            }
             return {
               llmContent: [
                 {
                   text:
                     `Image overview: ${view.outputWidth}x${view.outputHeight}; ` +
-                    `oriented source: ${view.sourceWidth}x${view.sourceHeight}. ` +
-                    `If details are too small, use tool_search for "zoom image", then ` +
-                    `call zoom_image with coordinates normalized from 0 to 1000.`,
+                    `oriented source: ${view.sourceWidth}x${view.sourceHeight}.` +
+                    zoomHint,
                 },
                 {
                   inlineData: {
@@ -1650,21 +1950,88 @@ export async function processSingleFileContent(
             returnDisplay: `Omitted unsupported image format: ${relativePathForDisplay} (${mediaMimeType})`,
           };
         }
-        const contentBuffer = await fs.promises.readFile(filePath);
+        const contentBuffer = await readMediaBytes();
+        if (contentBuffer === undefined) return mediaTooLarge();
+        signal?.throwIfAborted();
         if (mediaMimeType === 'image/gif') {
-          // GIFs skip the overview renderer, so nothing has validated the
-          // bytes yet: a corrupt or mislabeled .gif would reach the provider
-          // and trip the same request-validation 400 that aborts the session
-          // (#9291). Validate decodability before forwarding; when sharp is
-          // unavailable, keep the legacy forward-verbatim behaviour.
+          // GIFs skip the canonical overview renderer (which rejects GIF so
+          // zoom_image never treats it as static crop-eligible media). Validate
+          // decodability here (#9291) and downscale oversized GIFs to the same
+          // visual budget as JPEG/PNG/WebP so a high-resolution GIF cannot
+          // exceed provider pixel limits and trigger a 400 (#20115). Small
+          // GIFs stay verbatim to preserve animation and original bytes; when
+          // sharp is unavailable, keep the legacy forward-verbatim behaviour.
           const sharpModule = await import('sharp').catch(() => undefined);
           if (sharpModule) {
             try {
-              await sharpModule
+              const metadata = await sharpModule
                 .default(contentBuffer, {
                   failOn: 'error',
                 })
                 .metadata();
+              const { width, height } = orientedSize(metadata);
+              if (
+                !preserveUnsupportedImage &&
+                width > 0 &&
+                height > 0 &&
+                !fitsVisualBudget({ width, height })
+              ) {
+                const target = boundedSize(width, height, 1);
+                const resized = await sharpModule
+                  .default(contentBuffer, {
+                    failOn: 'error',
+                    limitInputPixels: true,
+                  })
+                  .rotate()
+                  .resize(target.width, target.height, {
+                    fit: 'fill',
+                    kernel: sharpModule.default.kernel.lanczos3,
+                  })
+                  .flatten({ background: '#ffffff' })
+                  .jpeg({
+                    quality: 92,
+                    chromaSubsampling: '4:4:4',
+                  })
+                  .toBuffer();
+                signal?.throwIfAborted();
+                const resizedBase64 = resized.toString('base64');
+                if (
+                  mediaLimits &&
+                  resizedBase64.length > mediaLimits.maxInlineMediaBase64Bytes
+                ) {
+                  return mediaTooLarge();
+                }
+                const resizedSizeInMB = resizedBase64.length / (1024 * 1024);
+                if (resizedSizeInMB > 9.9) {
+                  return {
+                    llmContent: `File exceeds the 10MB data URI limit after base64 encoding (${resizedSizeInMB.toFixed(2)}MB encoded).`,
+                    returnDisplay: `File exceeds the 10MB data URI limit after base64 encoding.`,
+                    error: `File exceeds the 10MB data URI limit after base64 encoding: ${displayPath} (${resizedSizeInMB.toFixed(2)}MB encoded)`,
+                    errorType: ToolErrorType.FILE_TOO_LARGE,
+                  };
+                }
+                const frameNote =
+                  (metadata.pages ?? 1) > 1
+                    ? ' (first frame of animated GIF)'
+                    : '';
+                return {
+                  llmContent: [
+                    {
+                      text:
+                        `Image overview: ${target.width}x${target.height}; ` +
+                        `source: ${width}x${height}${frameNote}.`,
+                    },
+                    {
+                      inlineData: {
+                        data: resizedBase64,
+                        mimeType: 'image/jpeg',
+                        displayName,
+                      },
+                    },
+                  ],
+                  returnDisplay: `Read image file: ${relativePathForDisplay}`,
+                };
+              }
             } catch {
               signal?.throwIfAborted();
               if (!preserveUnsupportedImage) {
@@ -1704,7 +2071,20 @@ export async function processSingleFileContent(
       }
       case 'audio':
       case 'video': {
-        const contentBuffer = await fs.promises.readFile(filePath);
+        if (omniModule) {
+          // Delegated to the omni module: fail-closed delivery via the
+          // DashScope upload channel; user aborts are rethrown and land in
+          // this function's outer abort handling.
+          return await omniModule.readMediaViaOmniDelivery({
+            filePath: contentPath,
+            config,
+            displayName,
+            relativePathForDisplay,
+            expectedModality: fileType,
+            signal,
+          });
+        }
+        const contentBuffer = await readBytes();
         const base64Data = contentBuffer.toString('base64');
         const base64SizeInMB = base64Data.length / (1024 * 1024);
         // Use 9.9MB instead of 10MB to leave margin for small overhead (#1880)
@@ -1733,7 +2113,9 @@ export async function processSingleFileContent(
         // Otherwise, fall back to pdftotext for text extraction.
         if (!pageRange && modalities.pdf) {
           // Model supports PDF natively — send as base64
-          const contentBuffer = await fs.promises.readFile(filePath);
+          const contentBuffer = await readMediaBytes();
+          if (contentBuffer === undefined) return mediaTooLarge();
+          signal?.throwIfAborted();
           const base64Data = contentBuffer.toString('base64');
           const base64SizeInMB = base64Data.length / (1024 * 1024);
           if (base64SizeInMB > 9.9) {
@@ -1760,7 +2142,11 @@ export async function processSingleFileContent(
         // without native PDF support). Only when the text overflows the token
         // budget or extraction fails (scanned / no text layer) do we fall back
         // to rendering pages as images.
-        const pdfResult = await extractPDFText(filePath, pageRange);
+        const pdfResult = await extractPDFText(pdfSource, {
+          ...pageRange,
+          signal,
+        });
+        signal?.throwIfAborted();
         const estimatedTokens = pdfResult.success
           ? estimatePDFTextOutputTokens(pdfResult.text)
           : 0;
@@ -1797,12 +2183,61 @@ export async function processSingleFileContent(
         //     page range, render from the start up to the per-read ceiling.
         if (willRenderPdfImages) {
           const startPage = pageRange?.firstPage ?? 1;
-          const render = await renderPDFPagesToImages(
-            filePath,
-            pageRange ?? { firstPage: 1, lastPage: PDF_MAX_PAGES_PER_READ },
-          );
+          const render = await renderPDFPagesToImages(pdfSource, {
+            ...(pageRange ?? {
+              firstPage: 1,
+              lastPage: PDF_MAX_PAGES_PER_READ,
+            }),
+            signal,
+            ...(mediaLimits && {
+              maxTotalBase64Bytes: mediaLimits.maxInlineMediaBase64Bytes,
+            }),
+          });
+          signal?.throwIfAborted();
+          if (
+            (!render.success && render.tooLarge) ||
+            (mediaLimits &&
+              pageRange &&
+              render.success &&
+              render.bytesTruncated)
+          ) {
+            return mediaTooLarge(!render.success ? render.error : undefined);
+          }
           if (render.success && render.images.length > 0) {
+            if (
+              mediaLimits &&
+              pageRange &&
+              render.images.length !== pageRange.lastPage - startPage + 1
+            ) {
+              pdfPageCount = await getPDFPageCount(pdfSource, signal);
+              signal?.throwIfAborted();
+              const lastPage = Math.min(
+                pageRange.lastPage,
+                pdfPageCount ?? pageRange.lastPage,
+              );
+              if (render.images.length !== lastPage - startPage + 1) {
+                const message =
+                  'The requested PDF page range was not fully rendered. Use a range within the document.';
+                return {
+                  llmContent: message,
+                  returnDisplay: message,
+                  error: message,
+                  errorType: ToolErrorType.READ_CONTENT_FAILURE,
+                };
+              }
+            }
             const parts = toImageParts(render.images, startPage);
+            const reportedPageCount =
+              pageRange &&
+              pdfPageCount != null &&
+              pageRange.lastPage > pdfPageCount
+                ? pdfPageCount
+                : undefined;
+            if (reportedPageCount !== undefined) {
+              parts.push({
+                text: `[The document has ${pdfPageCount} pages; rendered pages ${startPage}-${startPage + render.images.length - 1}.]`,
+              });
+            }
             // Never drop pages silently. Two ways a no-page-range read can be
             // partial: the byte cap kicked in, or the render filled the page
             // ceiling (the page count was unknown/underestimated upstream, so
@@ -1821,6 +2256,23 @@ export async function processSingleFileContent(
             }
             return {
               llmContent: parts,
+              ...(parts.length > render.images.length &&
+                codeModeFields(() => {
+                  const lastPage = startPage + render.images.length - 1;
+                  return {
+                    firstPage: startPage,
+                    lastPage,
+                    ...(reportedPageCount !== undefined && {
+                      totalPages: reportedPageCount,
+                    }),
+                    ...((render.bytesTruncated ||
+                      (!pageRange &&
+                        render.images.length >= PDF_MAX_PAGES_PER_READ)) && {
+                      nextPage: lastPage + 1,
+                      morePages: render.bytesTruncated ? 'known' : 'possible',
+                    }),
+                  };
+                })),
               returnDisplay: `Read pdf as ${render.images.length} image(s): ${relativePathForDisplay}`,
               stats,
             };
@@ -1849,7 +2301,8 @@ export async function processSingleFileContent(
           isSinglePageRead;
         if (renderForBridge && (!pdfResult.success || singlePageTextOverflow)) {
           if (pageRange && pdfPageCount === undefined) {
-            pdfPageCount = await getPDFPageCount(filePath);
+            pdfPageCount = await getPDFPageCount(pdfSource, signal);
+            signal?.throwIfAborted();
           }
           const firstPage = pageRange?.firstPage ?? 1;
           const requestedLastPage =
@@ -1866,14 +2319,28 @@ export async function processSingleFileContent(
           );
           const render =
             lastPage >= firstPage
-              ? await renderPDFPagesToImages(filePath, {
+              ? await renderPDFPagesToImages(pdfSource, {
                   firstPage,
                   lastPage,
+                  signal,
+                  ...(mediaLimits && {
+                    maxTotalBase64Bytes: mediaLimits.maxInlineMediaBase64Bytes,
+                  }),
                 })
               : {
                   success: false as const,
                   error: 'The requested page range is outside the PDF.',
                 };
+          signal?.throwIfAborted();
+          if (
+            (!render.success && 'tooLarge' in render && render.tooLarge) ||
+            (mediaLimits &&
+              pageRange &&
+              render.success &&
+              render.bytesTruncated)
+          ) {
+            return mediaTooLarge(!render.success ? render.error : undefined);
+          }
           if (render.success && render.images.length > 0) {
             const parts = toImageParts(render.images, firstPage);
             const renderedLastPage = firstPage + render.images.length - 1;
@@ -1971,6 +2438,13 @@ export async function processSingleFileContent(
             }
             return {
               llmContent: parts,
+              ...(continuation &&
+                codeModeFields(() => ({
+                  firstPage,
+                  lastPage: renderedLastPage,
+                  nextPage: continuation.firstPage,
+                  morePages: continuation.certainty,
+                }))),
               returnDisplay: `Rendered ${render.images.length} page(s) for transcription: ${relativePathForDisplay}`,
               stats,
               ...(candidate && { pdfVisionBridgeCandidate: candidate }),
@@ -2024,10 +2498,12 @@ export async function processSingleFileContent(
       }
       case 'notebook': {
         try {
-          const { content, isTruncated } =
-            await readNotebookWithMetadata(filePath);
+          const { content, isTruncated, codeModeData } = descriptor
+            ? formatNotebookWithMetadata((await readBytes()).toString('utf8'))
+            : await readNotebookWithMetadata(contentPath);
           return {
             llmContent: content,
+            ...(codeModeData && { codeModeData }),
             returnDisplay: `Read notebook: ${relativePathForDisplay}`,
             isTruncated,
             stats,
@@ -2064,6 +2540,32 @@ export async function processSingleFileContent(
       errorType: ToolErrorType.READ_CONTENT_FAILURE,
     };
   }
+}
+
+export function getFileReadErrorResult(
+  error: unknown,
+  displayPath: string,
+  rootDirectory: string,
+): ProcessedFileReadResult & { error: string } {
+  if (isNodeError(error) && error.code === 'ENOENT') {
+    return {
+      llmContent:
+        'Could not read file because no file was found at the specified path.',
+      returnDisplay: 'File not found.',
+      error: `File not found: ${displayPath}`,
+      errorType: ToolErrorType.FILE_NOT_FOUND,
+    };
+  }
+  const relativePath = path
+    .relative(rootDirectory, displayPath)
+    .replace(/\\/g, '/');
+  const message = `Error reading file ${relativePath}: ${getErrorMessage(error)}`;
+  return {
+    llmContent: message,
+    returnDisplay: message,
+    error: message,
+    errorType: ToolErrorType.READ_CONTENT_FAILURE,
+  };
 }
 
 export function getRangeReadByteLimit(config: Config): number {

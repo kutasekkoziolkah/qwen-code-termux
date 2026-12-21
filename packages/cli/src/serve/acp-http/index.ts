@@ -4,27 +4,46 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { ExecutionSandboxSettings } from '@qwen-code/settings/config/execution-sandbox-settings.js';
 import type { IncomingMessage } from 'node:http';
+import { TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import type { Application, Request, Response } from 'express';
-import { WebSocketServer, type WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import type { HttpAcpBridge } from '@qwen-code/acp-bridge/bridgeTypes';
-import {
-  RUNTIME_MCP_IF_ABSENT_CONFIG_FLAG,
-  Storage,
-} from '@qwen-code/qwen-code-core';
-import { normalizeSessionIdForLookup } from '../../config/session-id.js';
-import { writeStderrLine } from '../../utils/stdioHelpers.js';
+import { RUNTIME_MCP_IF_ABSENT_CONFIG_FLAG } from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { normalizeSessionIdForLookup } from '@qwen-code/serve/support/config/session-id.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
 import type { DaemonWorkspaceService } from '../workspace-service/types.js';
 import {
   singleTokenCredentials,
+  type DesktopRelayCredentialClaim,
   type ListenerScopedCredentials,
 } from '../local-control/credentials.js';
-import { listenerIdentityOfSocket } from '../local-control/listener-identity.js';
+import {
+  listenerIdentityOf,
+  listenerIdentityOfSocket,
+} from '../local-control/listener-identity.js';
+import type { SseAdmissionCaps } from '../daemon-status.js';
+import {
+  checkSseAdmission,
+  countSseStream,
+  evaluateSseAdmission,
+} from '../sse-occupancy.js';
 import type { WorkspaceFileSystemFactory } from '../fs/index.js';
 import { resolveAcpHttpEnabled } from '../acp-http-enabled.js';
 import type { DeviceFlowRegistry } from '../auth/device-flow.js';
-import type { ParsedAllowOriginPatterns } from '../auth.js';
+import type { AuthenticatedBrowserSession } from '../remote-oauth/types.js';
+import {
+  originIsExplicitlyAllowed,
+  type ParsedAllowOriginPatterns,
+} from '../auth.js';
+import {
+  canonicalHost,
+  formatHostForAuthority,
+  isLoopbackBind,
+} from '../loopback-binds.js';
 import {
   AcpDispatcher,
   type LegacyStandaloneSessionRestorer,
@@ -200,6 +219,8 @@ function pluralWorkspaceRawSelector(
  */
 const CDP_BRIDGE_CLIENT_NAME = 'qwen-cdp-bridge';
 const CHROME_DEVTOOLS_MCP_SERVER_NAME = 'chrome-devtools';
+const DESKTOP_RELAY_CLIENT_NAME = 'qwen-desktop-relay';
+const DESKTOP_RELAY_SERVER_NAME = 'desktop-node-repl';
 const RUNTIME_MCP_RETRY_DELAY_MS = 250;
 const RUNTIME_MCP_RETRY_ATTEMPTS = 20;
 
@@ -323,7 +344,11 @@ const WS_READ_METHODS = new Set([
   '_qwen/session/supported_commands',
   '_qwen/session/context_usage',
   '_qwen/session/tasks',
+  '_qwen/session/agents',
+  '_qwen/session/agent_trace',
+  '_qwen/session/attachments',
   '_qwen/session/lsp',
+  '_qwen/session/saved_workflow',
   '_qwen/session/artifacts',
   '_qwen/workspace/mcp',
   '_qwen/workspace/skills',
@@ -352,7 +377,11 @@ const WS_READ_METHODS = new Set([
   '_qwen/file/glob',
 ]);
 
-function isSameLoopbackOrigin(origin: string, localPort?: number): boolean {
+function isSameLoopbackOrigin(
+  origin: string,
+  localPort?: number,
+  hostname?: string,
+): boolean {
   if (!localPort) return false;
   const parsed = new URL(origin);
   // Both schemes: under `--tls-cert/--tls-key` the loopback ACP client
@@ -365,13 +394,29 @@ function isSameLoopbackOrigin(origin: string, localPort?: number): boolean {
     `https://127.0.0.1:${localPort}`,
     `https://[::1]:${localPort}`,
   ]);
+  const boundHost =
+    hostname && isLoopbackBind(hostname)
+      ? formatHostForAuthority(hostname)
+      : undefined;
+  if (boundHost) {
+    allowed.add(`http://${boundHost}:${localPort}`);
+    allowed.add(`https://${boundHost}:${localPort}`);
+  }
   // RFC 7230 §5.4: browsers omit the port in the Origin header when it
-  // matches the scheme default (http→80, https→443). Accept the port-less
-  // forms so the check doesn't fail on default ports.
-  if (localPort === 80 || localPort === 443) {
+  // matches the scheme default (http→80, https→443).
+  if (localPort === 80) {
     for (const host of ['localhost', '127.0.0.1', '[::1]']) {
       allowed.add(`http://${host}`);
+    }
+    if (boundHost) {
+      allowed.add(`http://${boundHost}`);
+    }
+  } else if (localPort === 443) {
+    for (const host of ['localhost', '127.0.0.1', '[::1]']) {
       allowed.add(`https://${host}`);
+    }
+    if (boundHost) {
+      allowed.add(`https://${boundHost}`);
     }
   }
   return allowed.has(parsed.origin.toLowerCase());
@@ -395,6 +440,12 @@ export interface MountAcpHttpOptions {
   enabled?: boolean;
   path?: string;
   maxConnections?: number;
+  /**
+   * Daemon-wide stream admission caps (issue #17554), shared with the REST
+   * surfaces. Absent means unlimited (direct embeds / unit fixtures). The
+   * per-mount ACP connection cap remains as the protocol-level bound.
+   */
+  sseAdmissionCaps?: SseAdmissionCaps;
   /** Bearer token for WS auth (WS bypasses Express middleware). */
   token?: string;
   /**
@@ -410,7 +461,11 @@ export interface MountAcpHttpOptions {
    * so a browser extension (`chrome-extension://<id>`) can open the reverse
    * tool channel. Mirrors the REST CORS allowlist (`allowOriginCors`).
    */
-  allowedOrigins?: ParsedAllowOriginPatterns;
+  allowedOrigins?:
+    | ParsedAllowOriginPatterns
+    | {
+        allowsExplicit(origin: string, opts?: { webSocket?: boolean }): boolean;
+      };
   /** Hostname the daemon is listening on; used by local MCP child processes. */
   hostname?: string;
   /** Effective direct session shell policy for ACP initialize/dispatch. */
@@ -481,6 +536,16 @@ export interface MountAcpHttpOptions {
    * upgrade listener's security checks. Matched paths skip the ACP init flow.
    */
   extraWsRoutes?: readonly ExtraWsRoute[];
+  /** Java's one-time terminal ticket replaces daemon bearer verification. */
+  managedTerminalUpgrade?: {
+    matches: (rawPath: string) => boolean;
+    forward: (
+      req: IncomingMessage,
+      socket: Duplex,
+      head: Buffer,
+      tracked: Set<Duplex>,
+    ) => void;
+  };
   workspaceVoiceConnection?: (
     runtime: WorkspaceRuntime,
     ws: WebSocket,
@@ -488,6 +553,7 @@ export interface MountAcpHttpOptions {
   ) => void;
   liveSessionIsolation?: LiveSessionIsolation;
   standaloneSessionService?: LegacyStandaloneSessionRestorer;
+  executionSandbox?: ExecutionSandboxSettings;
 }
 
 /**
@@ -498,6 +564,8 @@ export interface MountAcpHttpOptions {
  */
 export interface ExtraWsRoute {
   path: string;
+  /** The route resolves its own workspace lifecycle instead of using primary. */
+  bypassPrimaryDrain?: boolean;
   onConnection: (ws: WebSocket, req: IncomingMessage) => void;
 }
 
@@ -550,6 +618,8 @@ export interface AcpHttpMountSnapshot {
   connectionCount: number;
   wsStreams: number;
   preAttachGuardFailures: number;
+  /** Number of live ACP child shards currently serving this workspace mount. */
+  activeAcpChildren?: number;
 }
 
 export interface AcpHttpConnectionDiagnostic extends AcpConnectionDiagnostic {
@@ -879,6 +949,10 @@ export function mountAcpHttp(
             sessionRuntimeBaseDir: primarySessionRuntimeBaseDir,
           };
     },
+    undefined,
+    (cwd) => opts.workspaceRegistry?.getByWorkspaceCwd(cwd) !== undefined,
+    opts.workspaceRegistry,
+    opts.executionSandbox,
   );
   dispatcherRef.current = dispatcher;
 
@@ -914,11 +988,11 @@ export function mountAcpHttp(
       res.status(400).json({ error: 'Missing Acp-Connection-Id' });
       return;
     }
-    // NOTE: like every other route, DELETE is gated only by the bearer
-    // token — the daemon's trust boundary is "holds the token for this
-    // daemon", so any token-holder may tear down any connection (same posture
+    // NOTE: like every other route, DELETE is gated by deployment-level
+    // operator authority, not by ownership of this ACP connection. Any
+    // authorized caller may therefore tear down any connection (same posture
     // as the REST `DELETE /session/:id`). A per-connection secret would add
-    // intra-token isolation; deferred with the rest of the multi-tenant
+    // intra-operator isolation; deferred with the rest of the multi-tenant
     // hardening (design §7).
     const existed = mount.registry.delete(connectionId);
     if (existed) {
@@ -974,6 +1048,9 @@ export function mountAcpHttp(
     // `initialize` mints a connection and replies inline (200 + JSON).
     if (isRequest(message) && message.method === 'initialize') {
       const conn = mount.registry.create(isLoopbackReq(req));
+      if (conn)
+        conn.preserveRunningPromptsOnDisconnect =
+          listenerIdentityOf(req).kind === 'remote-access';
       if (!conn) {
         // Connection cap reached — shed load rather than grow unbounded.
         writeStderrLine(
@@ -1133,6 +1210,30 @@ export function mountAcpHttp(
       ? normalizeSessionIdForLookup(rawSessionId)
       : undefined;
 
+    // Authorization BEFORE resource admission (review R1-3): a foreign
+    // session id must keep its terminal 403 even at saturation — a retryable
+    // 503 would send the client into an endless back-off against a request
+    // that can never succeed, and log a refusal for a request that would
+    // have consumed no slot.
+    if (sessionId && !conn.ownsSession(sessionId)) {
+      res.status(403).json({ error: 'Session not owned by this connection' });
+      return;
+    }
+
+    // Shared stream admission (issue #17554): ACP SSE pins a listener slot
+    // exactly like the REST event stream, so it counts against the same
+    // aggregate cap and per-listener clamps.
+    if (
+      !checkSseAdmission({
+        surface: 'acpSse',
+        req,
+        res,
+        caps: opts.sseAdmissionCaps,
+      })
+    ) {
+      return;
+    }
+
     if (!sessionId) {
       // Connection-scoped stream. onClose logs the disconnect so a
       // half-dead connection (conn stream gone, replies silently buffering)
@@ -1184,18 +1285,15 @@ export function mountAcpHttp(
         },
         () => conn.touch(),
       );
+      countSseStream('acpSse', req, res);
       stream.open();
       conn.attachConnStream(stream);
       return;
     }
 
-    // Session-scoped stream — only for a session THIS connection owns
-    // (created via session/new or attached via session/load|resume). Stops
-    // one connection eavesdropping on another's session event stream.
-    if (!conn.ownsSession(sessionId)) {
-      res.status(403).json({ error: 'Session not owned by this connection' });
-      return;
-    }
+    // Session-scoped stream — ownership was verified above the admission
+    // gate (created via session/new or attached via session/load|resume).
+    // Stops one connection eavesdropping on another's session event stream.
 
     // Fresh controller per stream so a reconnect gets a live (non-aborted)
     // signal; `attachSessionStream` installs it and tears down any prior
@@ -1237,6 +1335,7 @@ export function mountAcpHttp(
     }
     // Open (write SSE headers + `retry:`) BEFORE attaching, so the protocol
     // handshake precedes any buffered frames the attach flushes.
+    countSseStream('acpSse', req, res);
     stream.open();
     // Pass the resume cursor INTO attach: when resuming, attach skips flushing
     // id-bearing buffered frames because the ring replay below redelivers every
@@ -1380,6 +1479,9 @@ export function mountAcpHttp(
       rt.provenance === 'live-conversation'
         ? opts.standaloneSessionService
         : undefined,
+      (cwd) => opts.workspaceRegistry?.getByWorkspaceCwd(cwd) === rt,
+      opts.workspaceRegistry,
+      opts.executionSandbox,
     );
     secondaryDispatcherRef.current = secondaryDispatcher;
     return {
@@ -1522,6 +1624,7 @@ export function mountAcpHttp(
   // its own `'upgrade'` registration. The `ExtraWsRoute` invariant is
   // unchanged — still exactly ONE listener per server, and still this one.
   const upgradeServers = new Set<import('node:http').Server>();
+  const managedTerminalSockets = new Set<Duplex>();
   const upgradeCredentials =
     opts.credentials ?? singleTokenCredentials(opts.token);
 
@@ -1586,6 +1689,11 @@ export function mountAcpHttp(
         opts.cdpTunnelOverWs === true &&
         opts.cdpTunnelRegistry !== undefined &&
         rawPath === CDP_PATH;
+      const managedTerminalUpgrade = opts.managedTerminalUpgrade?.matches(
+        rawPath,
+      )
+        ? opts.managedTerminalUpgrade
+        : undefined;
       const extraRoute = opts.extraWsRoutes?.find(
         (route) => route.path === rawPath,
       );
@@ -1600,6 +1708,7 @@ export function mountAcpHttp(
       if (
         rawPath !== path &&
         !isCdpPath &&
+        !managedTerminalUpgrade &&
         !extraRoute &&
         !isPluralAcpShape &&
         !isPluralVoiceShape
@@ -1612,13 +1721,18 @@ export function mountAcpHttp(
       const fromLoopback = isLoopbackSocket(socket);
       const upgradeListenerIdentity = listenerIdentityOfSocket(socket);
       const host = (req.headers['host'] ?? '').toLowerCase();
+      const authenticatedRemoteBind =
+        upgradeListenerIdentity.kind === 'primary' &&
+        opts.hostname !== undefined &&
+        !isLoopbackBind(canonicalHost(opts.hostname)) &&
+        !upgradeCredentials.isOpen(upgradeListenerIdentity);
 
       // Host allowlist: mirror REST surface's hostAllowlist middleware
       // (auth.ts:196). Prevents DNS-rebinding attacks where a malicious
       // domain resolves to 127.0.0.1 and the browser sends the
       // attacker's Host header. Match the full host:port string like
       // the REST middleware does; extract port from the socket.
-      if (upgradeListenerIdentity.kind === 'local-control') {
+      if (upgradeListenerIdentity.kind !== 'primary') {
         const authority = upgradeListenerIdentity.authority;
         const browserHost =
           upgradeListenerIdentity.origin === undefined
@@ -1633,13 +1747,16 @@ export function mountAcpHttp(
           socket.destroy();
           return;
         }
-      } else if (fromLoopback) {
+      } else if (fromLoopback && !authenticatedRemoteBind) {
         const allowed = new Set([
           `localhost:${localPort}`,
           `127.0.0.1:${localPort}`,
           `[::1]:${localPort}`,
           `host.docker.internal:${localPort}`,
         ]);
+        if (opts.hostname && isLoopbackBind(opts.hostname)) {
+          allowed.add(`${formatHostForAuthority(opts.hostname)}:${localPort}`);
+        }
         // RFC 7230 §5.4: browsers omit the port suffix when it matches the
         // scheme default (http→80, https→443). On TLS/port 443 the browser
         // sends `Host: localhost`, which won't match `localhost:443` and
@@ -1650,6 +1767,9 @@ export function mountAcpHttp(
           allowed.add('127.0.0.1');
           allowed.add('[::1]');
           allowed.add('host.docker.internal');
+          if (opts.hostname && isLoopbackBind(opts.hostname)) {
+            allowed.add(formatHostForAuthority(opts.hostname));
+          }
         }
         if (!allowed.has(host)) {
           logReject(`host-not-allowed ${host || '(missing)'}`);
@@ -1663,20 +1783,48 @@ export function mountAcpHttp(
       // to 127.0.0.1 carry the external origin, so this check must apply
       // to loopback too (CSWSH defence).
       const origin = req.headers['origin'];
+      const trustedOAuthOrigin = upgradeCredentials.trustedBrowserOrigin?.(
+        upgradeListenerIdentity,
+      );
+      let isSameOriginForCookie = false;
       if (origin) {
         try {
-          const isLoopbackOrigin = isSameLoopbackOrigin(origin, localPort);
-          // `--allow-origin` allowlist (same match semantics as the REST
-          // `allowOriginCors`): lets an explicitly permitted non-loopback
-          // origin — e.g. a browser extension's `chrome-extension://<id>`
-          // opening the reverse tool channel — past the CSWSH wall.
+          const isLoopbackOrigin = isSameLoopbackOrigin(
+            origin,
+            localPort,
+            opts.hostname,
+          );
+          // `--allow-origin` allowlist, shared with the REST matcher: static
+          // origins and loopback port wildcards let an explicitly permitted
+          // origin — a browser extension's `chrome-extension://<id>`, or the
+          // desktop shell's `http://127.0.0.1:<ephemeral>` — past the CSWSH
+          // wall. The `*` literal stays REST-only by design.
           const isAllowlistedOrigin =
             opts.allowedOrigins !== undefined &&
-            opts.allowedOrigins.origins.has(origin.toLowerCase());
+            ('allowsExplicit' in opts.allowedOrigins
+              ? opts.allowedOrigins.allowsExplicit(origin, { webSocket: true })
+              : originIsExplicitlyAllowed(opts.allowedOrigins, origin));
           const isListenerOrigin =
             upgradeListenerIdentity.kind === 'local-control' &&
             upgradeListenerIdentity.origin === origin.toLowerCase();
-          if (!isLoopbackOrigin && !isAllowlistedOrigin && !isListenerOrigin) {
+          const scheme =
+            socket instanceof TLSSocket && socket.encrypted ? 'https' : 'http';
+          const isPrimaryOrigin =
+            authenticatedRemoteBind &&
+            new URL(`${scheme}://${host}`).origin === origin;
+          const isOAuthPublicOrigin =
+            trustedOAuthOrigin !== undefined && origin === trustedOAuthOrigin;
+          isSameOriginForCookie =
+            isLoopbackOrigin || isPrimaryOrigin || isOAuthPublicOrigin;
+          const allowed =
+            upgradeListenerIdentity.kind === 'remote-access'
+              ? upgradeListenerIdentity.allowedOrigins?.allows(origin) === true
+              : isLoopbackOrigin ||
+                isAllowlistedOrigin ||
+                isListenerOrigin ||
+                isPrimaryOrigin ||
+                isOAuthPublicOrigin;
+          if (!allowed) {
             logReject(`origin-not-allowed ${origin}`);
             socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
             socket.destroy();
@@ -1690,6 +1838,25 @@ export function mountAcpHttp(
         }
       }
 
+      if (managedTerminalUpgrade) {
+        if (
+          upgradeListenerIdentity.kind !== 'primary' ||
+          (!fromLoopback && !authenticatedRemoteBind)
+        ) {
+          logReject('managed-terminal-primary-loopback-required');
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        managedTerminalUpgrade.forward(
+          req,
+          socket,
+          head,
+          managedTerminalSockets,
+        );
+        return;
+      }
+
       // Auth: WS bypasses Express middleware. Same posture as REST:
       // loopback without token = allow; non-loopback/token-mismatch = reject.
       //
@@ -1698,15 +1865,39 @@ export function mountAcpHttp(
       // credential, and the runtime token does not satisfy it. Without this
       // the subprotocol path would be a way around the scoping that
       // `bearerAuth` enforces for plain HTTP.
+      let desktopRelayClaim: DesktopRelayCredentialClaim | undefined;
+      let browserSession: AuthenticatedBrowserSession | undefined;
       if (!upgradeCredentials.isOpen(upgradeListenerIdentity)) {
         // Accept the token from `Authorization` (non-browser clients) or the
         // `qwen-bearer.*` subprotocol (browsers, which can't set Authorization
-        // on a WebSocket). Hash-compare in constant time, same posture as REST.
+        // on a WebSocket), or an OAuth browser session cookie paired with a
+        // verified same-origin `Origin` header (CSWSH defense).
         const presented = extractUpgradeBearer(req);
-        if (
-          !presented ||
-          !upgradeCredentials.verify(presented, upgradeListenerIdentity)
-        ) {
+        desktopRelayClaim =
+          presented && upgradeListenerIdentity.kind === 'primary'
+            ? upgradeCredentials.consumeDesktopRelayCredential?.(
+                presented,
+                rawPath,
+              )
+            : undefined;
+        let authenticated = Boolean(desktopRelayClaim);
+        if (!authenticated && presented) {
+          if (
+            upgradeCredentials.allowsBearer?.(upgradeListenerIdentity) !== false
+          ) {
+            authenticated = upgradeCredentials.verify(
+              presented,
+              upgradeListenerIdentity,
+            );
+          }
+        } else if (!authenticated && !presented && isSameOriginForCookie) {
+          browserSession = upgradeCredentials.verifyBrowserSession?.(
+            req.headers.cookie,
+            upgradeListenerIdentity,
+          );
+          authenticated = Boolean(browserSession);
+        }
+        if (!authenticated) {
           logReject('auth-mismatch');
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
@@ -1719,9 +1910,57 @@ export function mountAcpHttp(
         return;
       }
 
+      let browserSessionWs: WebSocket | undefined;
+      let browserSessionRevoked = false;
+      let unregisterBrowserSessionConnection: (() => void) | undefined;
+      // Send the 4401 Close frame, then force teardown if the peer never
+      // completes the Close handshake. Without this a revoked session keeps
+      // its socket, ACP connection and admission slot for ws's default 30s
+      // close timeout. The grace timer is unref'd and cleared on close.
+      const teardownRevokedWs = (ws: WebSocket): void => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(4401, 'Session revoked');
+          const timer = setTimeout(() => ws.terminate(), 1_000);
+          timer.unref?.();
+          ws.once('close', () => clearTimeout(timer));
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          socket.destroy();
+        }
+      };
+      if (browserSession) {
+        unregisterBrowserSessionConnection =
+          upgradeCredentials.registerBrowserSessionConnection?.(
+            browserSession.id,
+            () => {
+              browserSessionRevoked = true;
+              const ws = browserSessionWs;
+              if (!ws) {
+                socket.destroy();
+                return;
+              }
+              teardownRevokedWs(ws);
+            },
+            upgradeListenerIdentity,
+          );
+        if (unregisterBrowserSessionConnection) {
+          socket.once('close', unregisterBrowserSessionConnection);
+        }
+      }
+      const bindBrowserSessionWs = (ws: WebSocket): void => {
+        if (!browserSession) return;
+        browserSessionWs = ws;
+        if (unregisterBrowserSessionConnection) {
+          ws.once('close', unregisterBrowserSessionConnection);
+        }
+        if (browserSessionRevoked) {
+          teardownRevokedWs(ws);
+        }
+      };
+
       // ── /cdp branch: hand the upgraded socket to the CDP-tunnel glue ──
       if (isCdpPath) {
         wss!.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+          bindBrowserSessionWs(ws);
           if (disposed) {
             ws.close(1012, 'Server shutting down');
             return;
@@ -1770,6 +2009,7 @@ export function mountAcpHttp(
           return;
         }
         wss!.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+          bindBrowserSessionWs(ws);
           if (disposed) {
             ws.close(1012, 'Server shutting down');
             return;
@@ -1852,7 +2092,7 @@ export function mountAcpHttp(
         activeMount = resolvedMount;
       }
 
-      if (activeMount.draining) {
+      if (extraRoute?.bypassPrimaryDrain !== true && activeMount.draining) {
         logReject(`workspace-draining ${activeMount.routeLabel}`);
         socket.write(
           'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n',
@@ -1861,7 +2101,29 @@ export function mountAcpHttp(
         return;
       }
 
+      // Shared stream admission (issue #17554): an ACP WS connection pins a
+      // listener slot exactly like an SSE stream. Refuse BEFORE the upgrade
+      // so the client sees an HTTP 503, not a successful 101 followed by a
+      // close. Extra WS routes (voice etc.) keep their own gates.
+      if (!extraRoute) {
+        const refusal = evaluateSseAdmission(
+          listenerIdentityOfSocket(socket).kind,
+          opts.sseAdmissionCaps,
+        );
+        if (refusal) {
+          logReject(
+            `sse-connection-limit scope=${refusal.scope} active=${refusal.active} limit=${refusal.limit}`,
+          );
+          socket.write(
+            'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n',
+          );
+          socket.destroy();
+          return;
+        }
+      }
+
       wss!.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        bindBrowserSessionWs(ws);
         if (disposed) {
           ws.close(1012, 'Server shutting down');
           return;
@@ -1872,6 +2134,12 @@ export function mountAcpHttp(
           extraRoute.onConnection(ws, req);
           return;
         }
+        // The upgrade req is a raw IncomingMessage; occupancy only reads
+        // its socket to resolve the listener tag.
+        const releaseWsOccupancy = countSseStream(
+          'acpWs',
+          req as unknown as Request,
+        );
         activeMount.webSockets.add(ws);
         activeMount.pendingWebSockets.add(ws);
         let initialized = false;
@@ -1914,6 +2182,7 @@ export function mountAcpHttp(
         // the socket goes away. WsStream's onClose handles ACP teardown.
         ws.on('close', () => {
           clearTimeout(initTimer);
+          releaseWsOccupancy();
           activeMount.webSockets.delete(ws);
           activeMount.pendingWebSockets.delete(ws);
           if (clientMcp) {
@@ -1942,6 +2211,11 @@ export function mountAcpHttp(
         async function handleWsMessage(
           rawData: Buffer | string,
         ): Promise<void> {
+          // A revoked session must not keep driving ACP work while the Close
+          // handshake (or the forced-teardown grace timer) is still pending.
+          if (browserSessionRevoked) {
+            return;
+          }
           if (disposed) {
             ws.close(1012, 'Server shutting down');
             return;
@@ -1978,6 +2252,32 @@ export function mountAcpHttp(
             parsed !== null && typeof parsed === 'object'
               ? (parsed as { type?: unknown }).type
               : undefined;
+          const isClientMcpFrame =
+            parsed !== null &&
+            typeof parsed === 'object' &&
+            ClientMcpWsConnection.isClientMcpFrameType(frameType);
+          if (desktopRelayClaim && initialized && !isClientMcpFrame) {
+            ws.close(1008, 'Desktop relay credential scope violation');
+            return;
+          }
+          if (desktopRelayClaim && isClientMcpFrame) {
+            const frame = parsed as Record<string, unknown>;
+            if (
+              frame['server'] !== DESKTOP_RELAY_SERVER_NAME ||
+              (frameType === 'mcp_register' &&
+                frame['sessionId'] !== desktopRelayClaim.sessionId)
+            ) {
+              ws.send(
+                JSON.stringify({
+                  type: 'mcp_error',
+                  code: 'credential_scope_violation',
+                  message:
+                    'desktop relay credential is scoped to one server and session',
+                }),
+              );
+              return;
+            }
+          }
           if (
             activeMount.draining &&
             frameType === 'mcp_message' &&
@@ -2036,9 +2336,7 @@ export function mountAcpHttp(
             opts.clientMcpOverWs === true &&
             parsed !== null &&
             typeof parsed === 'object' &&
-            ClientMcpWsConnection.isClientMcpFrameType(
-              (parsed as { type?: unknown }).type,
-            )
+            isClientMcpFrame
           ) {
             // Client-MCP requires an initialized connection (the ACP handshake
             // establishes the connection identity + stream first).
@@ -2239,7 +2537,34 @@ export function mountAcpHttp(
               return;
             }
 
+            const clientName =
+              message.params &&
+              typeof message.params === 'object' &&
+              !Array.isArray(message.params)
+                ? (
+                    (message.params as Record<string, unknown>)[
+                      'clientInfo'
+                    ] as { name?: string } | undefined
+                  )?.name
+                : undefined;
+            if (desktopRelayClaim && clientName !== DESKTOP_RELAY_CLIENT_NAME) {
+              ws.send(
+                JSON.stringify(
+                  rpcError(
+                    message.id,
+                    RPC.INVALID_REQUEST,
+                    'Desktop relay credential requires the desktop relay client',
+                  ),
+                ),
+              );
+              ws.close(1008, 'Desktop relay credential scope violation');
+              return;
+            }
+
             const conn = activeMount.registry.create(fromLoopback);
+            if (conn)
+              conn.preserveRunningPromptsOnDisconnect =
+                upgradeListenerIdentity.kind === 'remote-access';
             if (!conn) {
               ws.send(
                 JSON.stringify(
@@ -2268,7 +2593,27 @@ export function mountAcpHttp(
                 writeStderrLine(
                   `qwen serve: ${activeMount.routeLabel} WS closed (${conn.connectionId.slice(0, 8)})`,
                 );
-                activeMount.registry.delete(conn.connectionId);
+                if (!conn.preserveRunningPromptsOnDisconnect) {
+                  activeMount.registry.delete(conn.connectionId);
+                  return;
+                }
+                conn.onSessionGraceExpired = () => {
+                  if (
+                    !conn.hasLiveSessionStream() &&
+                    !conn.hasRecoverableSession()
+                  ) {
+                    activeMount.registry.delete(conn.connectionId);
+                  }
+                };
+                for (const binding of conn.sessions.values()) {
+                  if (binding.stream)
+                    conn.detachSessionStream(
+                      binding.sessionId,
+                      binding.stream,
+                      SESSION_GRACE_MS,
+                    );
+                }
+                conn.onSessionGraceExpired();
               },
               () => conn.touch(),
             );
@@ -2299,16 +2644,6 @@ export function mountAcpHttp(
             // Gate on `clientInfo.name`: web UI / Zed agents share this `/acp`
             // endpoint, and an un-gated last-writer-wins would let an agent steal
             // the bridge with `cdp_*` frames it can't answer.
-            const clientName =
-              message.params &&
-              typeof message.params === 'object' &&
-              !Array.isArray(message.params)
-                ? (
-                    (message.params as Record<string, unknown>)[
-                      'clientInfo'
-                    ] as { name?: string } | undefined
-                  )?.name
-                : undefined;
             if (
               activeMount.primary &&
               opts.cdpTunnelOverWs === true &&
@@ -2460,6 +2795,8 @@ export function mountAcpHttp(
         mount.registry.dispose();
       }
       drainingWorkspaceIds.clear();
+      for (const socket of managedTerminalSockets) socket.destroy();
+      managedTerminalSockets.clear();
       if (wss) {
         for (const client of wss.clients) {
           client.close(1012, 'Server shutting down');

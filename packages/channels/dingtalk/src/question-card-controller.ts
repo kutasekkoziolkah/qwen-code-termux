@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  ChannelUserInputRequestContext,
-  UserInputPresentationResult,
+import {
+  formatChannelRecommendedLabel,
+  type ChannelUserInputRequestContext,
+  type UserInputPresentationResult,
 } from '@qwen-code/channel-base';
 import {
   QUESTION_CARD_TEMPLATE_ID,
@@ -11,6 +12,7 @@ import type {
   DingtalkCardCallback,
   DingtalkCardCallbackResult,
 } from './interactive-card-types.js';
+import { escapeDingTalkMarkdown } from './markdown.js';
 
 type QuestionState = 'reserved' | 'pending' | 'claimed' | 'terminal';
 type QuestionTerminalState =
@@ -40,7 +42,11 @@ interface QuestionRecord {
 export interface QuestionCardControllerOptions {
   client: DingtalkInteractiveCardClient;
   timeoutMs: number;
-  sendFallback(chatId: string, text: string): Promise<void>;
+  sendFallback(
+    chatId: string,
+    text: string,
+    sourceLabel?: string,
+  ): Promise<void>;
   reserveRunProjection?(
     runId: string,
   ): ((operation: () => Promise<void>) => Promise<void>) | undefined;
@@ -117,6 +123,7 @@ export class QuestionCardController {
         await this.options.sendFallback(
           context.target.chatId,
           this.fallbackText(context),
+          ...(context.sourceLabel ? [context.sourceLabel] : []),
         );
       } catch (fallbackError) {
         this.options.onError?.('question fallback delivery', fallbackError);
@@ -302,22 +309,28 @@ export class QuestionCardController {
     > = {
       submitted: {
         card_status: 'submitted',
-        question_desc: 'Submitted.',
+        question_desc: this.withSourceLabel(record.context, 'Submitted.'),
         form_btn_text: 'Submitted',
       },
       expired: {
         card_status: 'expired',
-        question_desc: 'This question expired. Please retry.',
+        question_desc: this.withSourceLabel(
+          record.context,
+          'This question expired. Please retry.',
+        ),
         form_btn_text: 'Expired',
       },
       resolved_outside_presenter: {
         card_status: 'expired',
-        question_desc: 'Resolved outside this card.',
+        question_desc: this.withSourceLabel(
+          record.context,
+          'Resolved outside this card.',
+        ),
         form_btn_text: 'Expired',
       },
       cancelled: {
         card_status: 'cancelled',
-        question_desc: 'Cancelled.',
+        question_desc: this.withSourceLabel(record.context, 'Cancelled.'),
         form_btn_text: 'Cancelled',
       },
     };
@@ -327,7 +340,12 @@ export class QuestionCardController {
         cardParamMap: {
           ...cardParamMap[record.terminalState],
           ...(record.terminalDescription
-            ? { question_desc: record.terminalDescription }
+            ? {
+                question_desc: this.withSourceLabel(
+                  record.context,
+                  record.terminalDescription,
+                ),
+              }
             : {}),
         },
       });
@@ -405,7 +423,7 @@ export class QuestionCardController {
     return {
       question_id: context.requestId,
       question_title: first.header,
-      question_desc: first.question,
+      question_desc: this.withSourceLabel(context, first.question),
       card_status: 'pending',
       form_btn_text: 'Submit',
       selected_text: '',
@@ -422,7 +440,7 @@ export class QuestionCardController {
             options: [
               ...question.options.map((option) => ({
                 value: option.label,
-                text: option.label,
+                text: this.formatOptionLabel(option.label, option.recommended),
               })),
               { value: OTHER_OPTION_VALUE, text: 'Other' },
             ],
@@ -439,15 +457,35 @@ export class QuestionCardController {
     };
   }
 
+  private formatOptionLabel(label: string, recommended?: boolean): string {
+    return formatChannelRecommendedLabel(
+      label,
+      recommended,
+      '(Recommended)',
+      ' ',
+    );
+  }
+
   private fallbackText(context: ChannelUserInputRequestContext): string {
     const questions = context.questions
       .map(
         (question) =>
           `- ${question.question}: ${question.options
-            .map((option) => option.label)
+            .map((option) =>
+              this.formatOptionLabel(option.label, option.recommended),
+            )
             .join(', ')}`,
       )
       .join('\n');
     return `The interactive question could not be delivered, so this request was cancelled. Please retry.\n${questions}`;
+  }
+
+  private withSourceLabel(
+    context: ChannelUserInputRequestContext,
+    text: string,
+  ): string {
+    if (!context.sourceLabel) return text;
+    const label = escapeDingTalkMarkdown(context.sourceLabel);
+    return `${label}\n\n${text}`;
   }
 }

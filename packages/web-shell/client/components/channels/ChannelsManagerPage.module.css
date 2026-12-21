@@ -5,6 +5,11 @@
   margin: -16px -20px 0;
 }
 
+.pageEmbedded {
+  min-height: 0;
+  margin: 0;
+}
+
 .pageHeader {
   display: flex;
   min-height: 46px;
@@ -25,7 +30,10 @@
 .title {
   min-width: 0;
   color: var(--foreground);
-  font-size: 14px;
+  font-size: var(
+    --web-shell-text-base,
+    calc(14px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 600;
   line-height: 1.35;
   outline: none;
@@ -39,55 +47,39 @@
   padding: 20px 24px 32px;
 }
 
-.intro {
-  color: var(--muted-foreground);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
 .toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
-}
-
-.count {
-  min-width: 0;
-  color: var(--foreground);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.toolbarActions {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 8px;
 }
 
 .workspacePicker {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.workspacePickerLabel {
-  color: var(--muted-foreground);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
+.workspacePicker :global([data-slot='badge']) {
+  min-height: 20px;
+  height: auto;
+  padding-block: 2px;
+  line-height: 1.35;
 }
 
 .workspacePickerTrigger {
   width: 220px;
+  min-width: 0;
   min-height: 34px;
   background: var(--background);
 }
 
 .refreshButton {
   min-height: 34px;
+  margin-inline-start: auto;
 }
 
 .loadingState {
@@ -97,7 +89,10 @@
   justify-content: center;
   gap: 8px;
   color: var(--muted-foreground);
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
 }
 
 .section {
@@ -116,20 +111,26 @@
 
 .sectionTitle {
   color: var(--foreground);
-  font-size: 14px;
+  font-size: var(
+    --web-shell-text-base,
+    calc(14px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 600;
   line-height: 1.4;
 }
 
 .sectionDescription {
   color: var(--muted-foreground);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   line-height: 1.5;
 }
 
 .emptyState {
   min-height: 140px;
-  border: 0;
+  border: 1px solid var(--border);
   background: transparent;
 }
 
@@ -176,7 +177,10 @@
   overflow: hidden;
   min-width: 0;
   color: var(--foreground);
-  font-size: 14px;
+  font-size: var(
+    --web-shell-text-base,
+    calc(14px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -188,13 +192,22 @@
   flex-wrap: wrap;
   gap: 4px;
   margin-block-start: 2px;
-  font-size: 11px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
 }
 
 .runtimeBadge {
-  height: 19px;
+  min-height: 19px;
+  height: auto;
+  padding-block: 2px;
   padding-inline: 7px;
-  font-size: 10px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
+  line-height: 1.3;
 }
 
 .runtimeBadge[data-runtime-state='connected'] {
@@ -236,14 +249,20 @@
 
 .startupLabel {
   color: var(--foreground);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 500;
   line-height: 1.35;
 }
 
 .startupDescription {
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   line-height: 1.4;
 }
 
@@ -290,15 +309,21 @@
 
 .platformMark {
   display: inline-flex;
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
+  min-width: calc(36px * var(--web-shell-font-scale, 1));
+  min-height: calc(36px * var(--web-shell-font-scale, 1));
+  width: auto;
+  height: auto;
+  padding-inline: 4px;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   border-radius: 11px;
   background: var(--muted);
   color: var(--foreground);
-  font-size: 12px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 700;
   letter-spacing: -0.03em;
 }
@@ -314,7 +339,10 @@
 .platformName {
   overflow: hidden;
   color: var(--foreground);
-  font-size: 13px;
+  font-size: var(
+    --web-shell-text-sm,
+    calc(13px * var(--web-shell-font-scale, 1))
+  );
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -322,7 +350,10 @@
 
 .platformHint {
   color: var(--muted-foreground);
-  font-size: 11px;
+  font-size: var(
+    --web-shell-text-xs,
+    calc(12px * var(--web-shell-font-scale, 1))
+  );
 }
 
 .platformAction {
@@ -340,49 +371,51 @@
   height: 14px;
 }
 
-@container panel-body (max-width: 760px) {
-  .platformGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container panel-body (max-width: 620px) {
-  .pageBody {
-    padding-inline: 20px;
+@supports (container-type: inline-size) {
+  @container panel-body (max-width: 760px) {
+    .platformGrid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
-  .toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
+  @container panel-body (max-width: 620px) {
+    .pageBody {
+      padding-inline: 20px;
+    }
 
-  .toolbarActions {
-    align-items: stretch;
-    flex-wrap: wrap;
-  }
+    .toolbar {
+      align-items: stretch;
+      flex-direction: column;
+    }
 
-  .workspacePicker {
-    min-width: 0;
-    flex: 1 1 100%;
-  }
+    .refreshButton {
+      margin-inline-start: 0;
+    }
 
-  .workspacePickerTrigger {
-    width: 100%;
-  }
+    .workspacePicker {
+      min-width: 0;
+      flex: 1 1 100%;
+    }
 
-  .channelHeader {
-    display: flex;
-    align-items: stretch;
-    flex-direction: column;
-  }
+    .workspacePickerTrigger {
+      width: 100%;
+    }
 
-  .cardActionGroup {
-    width: 100%;
-    justify-content: flex-end;
-  }
+    .channelHeader {
+      display: flex;
+      align-items: stretch;
+      flex-direction: column;
+    }
 
-  .platformGrid {
-    grid-template-columns: 1fr;
+    .cardActionGroup {
+      width: 100%;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .platformGrid {
+      grid-template-columns: 1fr;
+    }
   }
 }
 

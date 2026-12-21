@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  enrichScheduledTasksByTurn,
   getArtifactsByTurn,
   getFileChangesByTurn,
   getScheduledTasksByTurn,
@@ -22,6 +23,127 @@ function toolGroup(id: string, tools: ACPToolCall[]): ToolGroupMessage {
 }
 
 describe('turnOutputSelectors', () => {
+  it('associates a slash-command export with its turn through transcript metadata', () => {
+    const descriptor = {
+      kind: 'html',
+      storage: 'workspace',
+      title: 'export.html',
+      workspacePath: 'export.html',
+    };
+    const blocks: DaemonTranscriptBlock[] = [
+      { id: 'export-user', kind: 'user', text: '/export html' },
+      {
+        id: 'export-result',
+        kind: 'assistant',
+        text: 'Session exported to HTML: export.html',
+        meta: { source: 'slash_command', sessionArtifacts: [descriptor] },
+      },
+      { id: 'next-user', kind: 'user', text: 'Next turn' },
+    ].map((block) => ({
+      ...block,
+      createdAt: 1,
+      updatedAt: 1,
+      clientReceivedAt: 1,
+    })) as DaemonTranscriptBlock[];
+    const messages = transcriptBlocksToDaemonMessages(blocks);
+    const artifact: DaemonSessionArtifact = {
+      ...descriptor,
+      kind: 'html',
+      storage: 'workspace',
+      id: 'export-artifact',
+      source: 'client',
+      status: 'available',
+      retention: 'ephemeral',
+      clientRetained: false,
+      createdAt: '2026-09-16',
+      updatedAt: '2026-09-16',
+    };
+    const byTurn = getArtifactsByTurn(messages, [artifact], '/workspace');
+    expect(byTurn.get('export-user')).toEqual([artifact]);
+    expect(byTurn.has('next-user')).toBe(false);
+    expect(getArtifactsByTurn(messages, [], '/workspace').size).toBe(0);
+  });
+
+  it('keeps each saved version in its original turn and omits the matching local latest card', () => {
+    const latestUrl = 'file:///tmp/publications/latest/index.html';
+    const messages = [
+      userMessage('u1', 'build'),
+      toolGroup('t1', [
+        { callId: 'publish-1', toolName: 'Artifact', status: 'completed' },
+      ]),
+      userMessage('u2', 'update'),
+      toolGroup('t2', [
+        { callId: 'publish-2', toolName: 'Artifact', status: 'completed' },
+      ]),
+      userMessage('u3', 'record latest link'),
+      toolGroup('t3', [
+        {
+          callId: 'record',
+          toolName: 'record_artifact',
+          status: 'completed',
+          args: { url: latestUrl },
+        },
+      ]),
+    ];
+    const first = {
+      id: 'first',
+      toolCallId: 'publish-1',
+      storage: 'published',
+      metadata: {
+        artifactType: 'web_preview_snapshot',
+        publishedUrl: latestUrl,
+      },
+    } as DaemonSessionArtifact;
+    const second = { ...first, id: 'second', toolCallId: 'publish-2' };
+    const latest = {
+      id: 'latest',
+      toolCallId: 'publish-2',
+      storage: 'published',
+      url: latestUrl,
+    } as DaemonSessionArtifact;
+    expect(
+      getArtifactsByTurn(messages.slice(0, 4), [first, second, latest]).get(
+        'u2',
+      ),
+    ).toEqual([second]);
+    const grouped = getArtifactsByTurn(messages, [first, second, latest]);
+    expect(grouped.get('u1')).toEqual([first]);
+    expect(grouped.get('u2')).toEqual([second]);
+    expect(grouped.get('u3')).toEqual([latest]);
+  });
+
+  it('keeps the matching latest card when its published page is browser-openable', () => {
+    const messages = [
+      userMessage('u1', 'build'),
+      toolGroup('t1', [
+        { callId: 'publish-1', toolName: 'Artifact', status: 'completed' },
+      ]),
+      userMessage('u2', 'update'),
+      toolGroup('t2', [
+        { callId: 'publish-2', toolName: 'Artifact', status: 'completed' },
+      ]),
+    ];
+    const first = {
+      id: 'first',
+      toolCallId: 'publish-1',
+      storage: 'published',
+      metadata: {
+        artifactType: 'web_preview_snapshot',
+        publishedUrl: 'https://example.com/latest',
+      },
+    } as DaemonSessionArtifact;
+    const second = { ...first, id: 'second', toolCallId: 'publish-2' };
+    const latest = {
+      id: 'latest',
+      toolCallId: 'publish-2',
+      storage: 'published',
+      url: 'https://example.com/latest',
+    } as DaemonSessionArtifact;
+    const grouped = getArtifactsByTurn(messages, [first, second, latest]);
+    expect(grouped.get('u1')).toEqual([first]);
+    expect(grouped.get('u2')).toEqual([second, latest]);
+  });
+
   it('attaches expanded directory files to the recorded folder turn', () => {
     const messages = [
       userMessage('u1', 'export excel'),
@@ -193,6 +315,70 @@ describe('turnOutputSelectors', () => {
     );
   });
 
+  it('also shows a recorded workspace artifact in the turn that last wrote it', () => {
+    const messages = [
+      userMessage('u1', 'record notes'),
+      toolGroup('tg1', [
+        {
+          callId: 'record-1',
+          toolName: 'record_artifact',
+          status: 'completed',
+          args: { workspacePath: 'notes.md' },
+        },
+      ]),
+      userMessage('u2', 'tidy notes'),
+      toolGroup('tg2', [
+        {
+          callId: 'edit-2',
+          toolName: 'edit',
+          status: 'completed',
+          args: { file_path: 'notes.md' },
+        },
+      ]),
+    ];
+    const artifact = {
+      id: 'notes',
+      storage: 'workspace',
+      workspacePath: 'notes.md',
+      toolCallId: 'edit-2',
+    } as DaemonSessionArtifact;
+
+    const byTurn = getArtifactsByTurn(messages, [artifact]);
+    expect(byTurn.get('u1')).toEqual([artifact]);
+    expect(byTurn.get('u2')).toEqual([artifact]);
+    expect(getFileChangesByTurn(messages, byTurn).get('u2')).toEqual([
+      expect.objectContaining({ path: 'notes.md', isArtifact: true }),
+    ]);
+  });
+
+  it('keeps a recorded published artifact out of the turn that produced it', () => {
+    const messages = [
+      userMessage('u1', 'publish'),
+      toolGroup('tg1', [
+        { callId: 'publish-1', toolName: 'Artifact', status: 'completed' },
+      ]),
+      userMessage('u2', 'record link'),
+      toolGroup('tg2', [
+        {
+          callId: 'record-2',
+          toolName: 'record_artifact',
+          status: 'completed',
+          args: { url: 'https://example.com/page' },
+        },
+      ]),
+    ];
+    const artifact = {
+      id: 'page',
+      storage: 'published',
+      url: 'https://example.com/page',
+      toolCallId: 'publish-1',
+    } as DaemonSessionArtifact;
+
+    const byTurn = getArtifactsByTurn(messages, [artifact]);
+    expect(byTurn.has('u1')).toBe(false);
+    expect(byTurn.get('u2')).toEqual([artifact]);
+  });
+
   it('merges multiple edits for the same file in one turn', () => {
     const messages = [
       userMessage('u1', 'edit file'),
@@ -309,6 +495,86 @@ describe('turnOutputSelectors', () => {
       { oldText: 'one\n', newText: 'one\ntwo\n' },
       { oldText: 'one\ntwo\n', newText: 'one\n' },
     ]);
+  });
+
+  it('keeps an intact unified patch when saved file bodies were truncated', () => {
+    const fileDiff =
+      '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new';
+    const messages = [
+      userMessage('u1', 'edit large file'),
+      toolGroup('tg1', [
+        {
+          callId: 'edit-1',
+          toolName: 'edit',
+          status: 'completed',
+          args: { file_path: 'src/app.ts' },
+          rawOutput: { fileName: 'src/app.ts', fileDiff },
+        },
+      ]),
+    ];
+
+    const change = getFileChangesByTurn(messages, new Map()).get('u1')?.[0];
+    expect(change).toMatchObject({ additions: 1, deletions: 1 });
+    expect(change?.diffs).toEqual([{ oldText: '', newText: '', fileDiff }]);
+  });
+
+  it('counts a saved patch after a full-content write', () => {
+    const fileDiff =
+      '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-one\n+two';
+    const messages = [
+      userMessage('u1', 'write then edit a large file'),
+      toolGroup('tg1', [
+        {
+          callId: 'write-1',
+          toolName: 'write_file',
+          status: 'completed',
+          args: { file_path: 'src/app.ts', content: 'one\n' },
+        },
+        {
+          callId: 'edit-1',
+          toolName: 'edit',
+          status: 'completed',
+          args: { file_path: 'src/app.ts' },
+          rawOutput: { fileName: 'src/app.ts', fileDiff },
+        },
+      ]),
+    ];
+
+    const change = getFileChangesByTurn(messages, new Map()).get('u1')?.[0];
+    expect(change).toMatchObject({ additions: 2, deletions: 1 });
+  });
+
+  it('sums line stats from multiple saved patches', () => {
+    const patch = (oldText: string, newText: string) =>
+      `--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-${oldText}\n+${newText}`;
+    const messages = [
+      userMessage('u1', 'edit a large file twice'),
+      toolGroup('tg1', [
+        {
+          callId: 'edit-1',
+          toolName: 'edit',
+          status: 'completed',
+          args: { file_path: 'src/app.ts' },
+          rawOutput: {
+            fileName: 'src/app.ts',
+            fileDiff: patch('one', 'two'),
+          },
+        },
+        {
+          callId: 'edit-2',
+          toolName: 'edit',
+          status: 'completed',
+          args: { file_path: 'src/app.ts' },
+          rawOutput: {
+            fileName: 'src/app.ts',
+            fileDiff: patch('two', 'three'),
+          },
+        },
+      ]),
+    ];
+
+    const change = getFileChangesByTurn(messages, new Map()).get('u1')?.[0];
+    expect(change).toMatchObject({ additions: 2, deletions: 2 });
   });
 
   it('keeps partial diffs after a full-content diff', () => {
@@ -711,6 +977,28 @@ describe('turnOutputSelectors', () => {
     ]);
   });
 
+  it('uses normalized newText only when write_file content is unavailable', () => {
+    const messages = [
+      userMessage('u1', 'write from preview'),
+      toolGroup('tg1', [
+        {
+          callId: 'write-preview',
+          toolName: 'write_file',
+          status: 'completed',
+          args: {
+            path: 'src/preview.ts',
+            newText: 'preview only\n',
+          },
+        },
+      ]),
+    ];
+
+    const change = getFileChangesByTurn(messages, new Map()).get('u1')?.[0];
+    expect(change?.diffs).toEqual([
+      { oldText: '', newText: 'preview only\n', fullContent: true },
+    ]);
+  });
+
   it('keeps empty and whitespace-only file contents', () => {
     const messages = [
       userMessage('u1', 'write blank files'),
@@ -833,5 +1121,128 @@ describe('turnOutputSelectors', () => {
       id: 'cron-call',
       title: 'standup',
     });
+  });
+});
+
+describe('live scheduled-task labels', () => {
+  const syntheticOnly = {
+    id: 'tool-cron-1',
+    toolCallId: 'tool-cron-1',
+    title: 'poll',
+    cron: '*/5 * * * *',
+    prompt: 'poll build',
+    recurring: true,
+    durable: false,
+  } as const;
+  const knownId = {
+    id: 'cron-known',
+    toolCallId: 'tool-cron-2',
+    title: 'report',
+    cron: '0 9 * * *',
+    prompt: 'daily report',
+    recurring: true,
+    durable: false,
+  } as const;
+  const knownPaused = {
+    id: 'durable-paused',
+    toolCallId: 'tool-cron-3',
+    title: 'weekly report',
+    cron: '0 9 * * 1',
+    prompt: 'weekly report',
+    recurring: true,
+    durable: true,
+  } as const;
+  const byTurn = new Map([['turn-1', [syntheticOnly, knownId, knownPaused]]]);
+
+  it('keeps the historical snapshot for a consumed one-shot rather than calling it cancelled', () => {
+    const knownGone = { ...knownId, id: 'cron-gone', recurring: false };
+    const merged = enrichScheduledTasksByTurn(
+      new Map([
+        ['turn-1', [knownId, knownPaused]],
+        ['turn-2', [knownGone]],
+      ]),
+      {
+        taskStatusById: new Map([
+          ['["session","cron","cron-known"]', 'active'],
+          ['["session","wakeup","cron-known"]', 'paused'],
+          ['durable-paused', 'paused'],
+        ]),
+        hasLiveDurableSnapshot: true,
+        hasLiveSessionSnapshot: true,
+      },
+    );
+    expect(merged.get('turn-1')?.map((task) => task.liveStatus)).toEqual([
+      'active',
+      'paused',
+    ]);
+    expect(merged.get('turn-2')?.[0]?.liveStatus).toBeUndefined();
+  });
+
+  it('never infers cancellation from a synthetic tool-call id fallback', () => {
+    const merged = enrichScheduledTasksByTurn(byTurn, {
+      taskStatusById: new Map(),
+      hasLiveDurableSnapshot: true,
+      hasLiveSessionSnapshot: true,
+    });
+    // Known ids are labeled; an unidentifiable historical tool call is not.
+    expect(merged.get('turn-1')?.[0]).toEqual(syntheticOnly);
+    expect(merged.get('turn-1')?.[0]).not.toHaveProperty('liveStatus');
+  });
+
+  it('does not infer cancellation from absence in a session-filtered durable snapshot', () => {
+    const unboundOrConsumed = {
+      ...knownId,
+      durable: true as const,
+      recurring: false as const,
+    };
+    const merged = enrichScheduledTasksByTurn(
+      new Map([['turn-unbound', [unboundOrConsumed]]]),
+      {
+        taskStatusById: new Map(),
+        hasLiveDurableSnapshot: true,
+        hasLiveSessionSnapshot: false,
+      },
+    );
+    expect(merged.get('turn-unbound')?.[0]?.liveStatus).toBeUndefined();
+  });
+
+  it('marks default durable cron_create cards as unboundCreation and omits the flag for current-session or session-only tasks', () => {
+    const messages = [
+      userMessage('u-cron', 'schedule tasks'),
+      toolGroup('tg-cron', [
+        {
+          callId: 'call-default-durable',
+          toolName: 'cron_create',
+          status: 'completed',
+          args: { cron: '0 9 * * *', prompt: 'default durable', durable: true },
+          rawOutput: { returnDisplay: 'Created durable job abc12345' },
+        },
+        {
+          callId: 'call-current-durable',
+          toolName: 'cron_create',
+          status: 'completed',
+          args: {
+            cron: '0 10 * * *',
+            prompt: 'current durable',
+            durable: true,
+            sessionMode: 'current',
+          },
+          rawOutput: { returnDisplay: 'Created durable job def67890' },
+        },
+        {
+          callId: 'call-session-only',
+          toolName: 'cron_create',
+          status: 'completed',
+          args: { cron: '*/5 * * * *', prompt: 'session only', durable: false },
+          rawOutput: { returnDisplay: 'Created session job ghi11111' },
+        },
+      ]),
+    ];
+
+    const byTurn = getScheduledTasksByTurn(messages).get('u-cron') ?? [];
+    expect(byTurn).toHaveLength(3);
+    expect(byTurn[0]?.unboundCreation).toBe(true);
+    expect(byTurn[1]?.unboundCreation).toBeUndefined();
+    expect(byTurn[2]?.unboundCreation).toBeUndefined();
   });
 });

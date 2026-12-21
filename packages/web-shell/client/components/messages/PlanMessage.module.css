@@ -1,9 +1,11 @@
 .message {
-  margin: 0 0 12px 14px;
+  margin-block: 0 12px;
+  margin-inline: 14px 0;
   padding: 2px 0;
 }
 
-.header {
+.header,
+.headerStatic {
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -12,9 +14,12 @@
   margin-bottom: 4px;
   background: none;
   border: none;
-  cursor: pointer;
-  text-align: left;
+  text-align: start;
   font: inherit;
+}
+
+.header {
+  cursor: pointer;
 }
 
 .chevron {

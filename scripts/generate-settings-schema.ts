@@ -23,9 +23,9 @@ import type {
   SettingDefinition,
   SettingItemDefinition,
   SettingsSchema,
-} from '../packages/cli/src/config/settingsSchema.js';
-import { getSettingsSchema } from '../packages/cli/src/config/settingsSchema.js';
-import { SETTINGS_VERSION } from '../packages/cli/src/config/settings.js';
+} from '../packages/settings/src/config/settingsSchema.js';
+import { getSettingsSchema } from '../packages/settings/src/config/settingsSchema.js';
+import { SETTINGS_VERSION } from '../packages/settings/src/config/settings.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +40,7 @@ interface JsonSchemaProperty {
   default?: unknown;
   minimum?: number;
   maximum?: number;
+  not?: JsonSchemaProperty;
   additionalProperties?: boolean | JsonSchemaProperty;
   required?: string[];
   oneOf?: JsonSchemaProperty[];
@@ -200,6 +201,9 @@ function convertSettingToJsonSchema(
     setting.maximum !== undefined
   ) {
     schema.maximum = setting.maximum;
+  }
+  if (setting.excludedValues && setting.excludedValues.length > 0) {
+    schema.not = { enum: [...setting.excludedValues] };
   }
 
   // If the field accepts a legacy primitive shape (e.g. a boolean that was

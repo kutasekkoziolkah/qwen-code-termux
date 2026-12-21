@@ -16,7 +16,9 @@
 
 import * as net from 'node:net';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import type { PeerDropReason } from './peer-admission.js';
 import {
+  buildAuthLine,
   buildDeliveryStatusFrame,
   encodePeerFrame,
   MAX_FRAME_BYTES,
@@ -47,7 +49,25 @@ export const SEND_TIMEOUT_MS = 5_000;
  */
 export const MAX_CONCURRENT_SENDS = 64;
 
+/**
+ * How long a reachability probe waits for a connection.
+ *
+ * Discovery probes every registered session concurrently, so this bounds
+ * the cost of a `list_agents` call to about one probe however many
+ * sessions are registered. A local socket accepts in microseconds; a
+ * quarter second is already generous for a machine under load.
+ */
+export const PROBE_TIMEOUT_MS = 250;
+
 let inFlightSends = 0;
+let sendCapacity: { ready: Promise<void>; release: () => void } | undefined;
+
+function releaseSendSlot(): void {
+  inFlightSends -= 1;
+  const capacity = sendCapacity;
+  sendCapacity = undefined;
+  capacity?.release();
+}
 
 export class PeerSendError extends Error {
   constructor(
@@ -57,6 +77,20 @@ export class PeerSendError extends Error {
     super(message);
     this.name = 'PeerSendError';
   }
+}
+
+export interface SendPeerFrameOptions {
+  timeoutMs?: number;
+  /** Wait for a local send slot instead of rejecting with EBUSY. */
+  waitForCapacity?: boolean;
+  /**
+   * The receiver's inbox token, sent as an auth line ahead of the frame.
+   * Omitted when the receiver's record advertises none — an inbox that
+   * requires one then drops the connection, which is the documented
+   * old-sender/new-receiver break; an inbox that requires none skips the
+   * line as unparseable, so leading with it is always safe.
+   */
+  authToken?: string;
 }
 
 /**
@@ -74,11 +108,22 @@ export class PeerSendError extends Error {
  * address is worth retrying; ETIMEDOUT means it accepted the connection
  * and then stopped servicing it.
  */
-export function sendPeerFrame(
+export async function sendPeerFrame(
   socketPath: string,
   frame: PeerFrame,
-  timeoutMs: number = SEND_TIMEOUT_MS,
+  options: SendPeerFrameOptions = {},
 ): Promise<void> {
+  while (options.waitForCapacity && inFlightSends >= MAX_CONCURRENT_SENDS) {
+    if (!sendCapacity) {
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      sendCapacity = { ready, release };
+    }
+    await sendCapacity.ready;
+  }
+  const timeoutMs = options.timeoutMs ?? SEND_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     if (!isLocalIpcPath(socketPath)) {
       reject(
@@ -122,7 +167,7 @@ export function sendPeerFrame(
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
-      inFlightSends -= 1;
+      releaseSendSlot();
       socket.destroy();
       reject(new PeerSendError(error.message, error.code));
     };
@@ -139,13 +184,20 @@ export function sendPeerFrame(
     }, timeoutMs);
     socket.on('error', fail);
     socket.on('connect', () => {
-      socket.end(encoded);
+      // The auth line rides in the same write as the frame: the receiver
+      // reads lines in order, and a separate write would only open a
+      // window for a partial flush to strand the frame unauthenticated.
+      socket.end(
+        options.authToken !== undefined
+          ? buildAuthLine(options.authToken) + encoded
+          : encoded,
+      );
     });
     socket.on('close', () => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
-      inFlightSends -= 1;
+      releaseSendSlot();
       debugLogger.debug(`sent ${frame.type} frame to ${socketPath}`);
       resolve();
     });
@@ -161,10 +213,21 @@ export function sendPeerFrame(
  */
 export async function sendDeliveryStatus(
   socketPath: string,
-  fields: { status: PeerDeliveryStatus; origMsgId: string; from?: string },
+  fields: {
+    status: PeerDeliveryStatus;
+    origMsgId: string;
+    from?: string;
+    dropReason?: PeerDropReason;
+    droppedMsgIds?: string[];
+  },
+  authToken?: string,
+  options?: Pick<SendPeerFrameOptions, 'waitForCapacity'>,
 ): Promise<void> {
   try {
-    await sendPeerFrame(socketPath, buildDeliveryStatusFrame(fields));
+    await sendPeerFrame(socketPath, buildDeliveryStatusFrame(fields), {
+      ...options,
+      ...(authToken !== undefined ? { authToken } : {}),
+    });
   } catch (error) {
     debugLogger.debug(
       `delivery-status (${fields.status}) to ${socketPath} failed: ${
@@ -172,4 +235,88 @@ export async function sendDeliveryStatus(
       }`,
     );
   }
+}
+
+/**
+ * What a probe of `socketPath` established.
+ *
+ * `unknown` is the load-bearing member. A probe that timed out, or that this
+ * process was not permitted to make, has established nothing at all — and a
+ * caller that deletes on the verdict must not spend "could not tell" as proof
+ * of death. Only `dead` is a definitive negative: the dial reached the path
+ * and nothing was there.
+ */
+export type PeerSocketVerdict = 'alive' | 'dead' | 'unknown';
+
+/**
+ * Dial `socketPath` and report what that established.
+ *
+ * `alive` means a listener answered, or the dial hit a full listen backlog
+ * (EAGAIN on POSIX, EBUSY on Windows named pipes) — a busy session, not a
+ * dead one. `dead` means the path was reached and nothing held it: no file
+ * (ENOENT), or a socket inode a crashed process left behind (ECONNREFUSED).
+ * A stale inode still stats fine, so only a dial can tell those apart, which
+ * is the point of probing at all.
+ *
+ * Everything else is `unknown`: the 250 ms deadline (a slow peer and a
+ * stalled prober are indistinguishable from here), local descriptor
+ * exhaustion (EMFILE, and ENFILE which a neighbouring process can cause
+ * while this one is healthy), permission errors, and any errno not
+ * enumerated above.
+ */
+export function probePeerSocketVerdict(
+  socketPath: string,
+): Promise<PeerSocketVerdict> {
+  return new Promise((resolve) => {
+    if (!isLocalIpcPath(socketPath)) {
+      resolve('unknown');
+      return;
+    }
+    const socket = net.connect({ path: socketPath });
+    let settled = false;
+    const settle = (verdict: PeerSocketVerdict) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      socket.destroy();
+      resolve(verdict);
+    };
+    // An absolute deadline rather than socket.setTimeout, for the same
+    // reason sendPeerFrame uses one: an idle timer is reset by any byte.
+    const deadline = setTimeout(() => settle('unknown'), PROBE_TIMEOUT_MS);
+    deadline.unref();
+    socket.on('connect', () => settle('alive'));
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      const code = error.code;
+      if (code === 'EAGAIN' || code === 'EBUSY') {
+        settle('alive');
+        return;
+      }
+      if (code === 'ENOENT' || code === 'ECONNREFUSED') {
+        settle('dead');
+        return;
+      }
+      settle('unknown');
+    });
+  });
+}
+
+/**
+ * True when something is listening on `socketPath`.
+ *
+ * Only a definitive `alive` reads as true, so an inconclusive probe is not
+ * reachable — which is what a read-only listing wants. Callers that DELETE
+ * on the answer must use {@link probePeerSocketVerdict} and require `dead`:
+ * this collapse maps `unknown` and `dead` onto the same `false`, and acting
+ * destructively on that would treat "could not tell" as "provably gone".
+ *
+ * Kept for callers outside this package; nothing in this repository uses
+ * it. The read-only listing it was written for moved to the verdict so
+ * its own tests could tell `unknown` from `dead`, and this wrapper's
+ * suite in `uds-client.test.ts` is now what pins the collapse.
+ */
+export function probePeerSocket(socketPath: string): Promise<boolean> {
+  return probePeerSocketVerdict(socketPath).then(
+    (verdict) => verdict === 'alive',
+  );
 }

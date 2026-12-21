@@ -5,6 +5,7 @@
  */
 
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { isHookDisabledByList } from './hook-key.js';
 import type {
   CommandHookConfig,
   HttpHookConfig,
@@ -16,6 +17,7 @@ import type {
 } from './types.js';
 import { HookType } from './types.js';
 import { getHookMatcherTarget, getToolMatcherTargets } from './hookPlanner.js';
+import { matchesHookPattern } from './hook-matcher.js';
 
 const debugLogger = createDebugLogger('SESSION_HOOKS_MANAGER');
 
@@ -41,6 +43,16 @@ export interface SessionHookEntry {
   sequential?: boolean;
   /** Optional skill root path for skill-scoped hooks */
   skillRoot?: string;
+  /**
+   * Registered from repository-controlled configuration — a project
+   * skill's frontmatter — and therefore executed only while the folder is
+   * trusted: the event handler re-reads `Config.isTrustedFolder()` at fire
+   * time, so a trust revoked mid-session silences the hook without a
+   * restart, and a trust granted again lets it fire.
+   */
+  trustGated?: boolean;
+  /** Removed after its first successful run (skill frontmatter `once`). */
+  once?: boolean;
 }
 
 /**
@@ -56,6 +68,19 @@ interface SessionHooksStorage {
  */
 export class SessionHooksManager {
   private readonly sessions: Map<string, SessionHooksStorage> = new Map();
+  private disabledHookEntries: ReadonlySet<string> = new Set();
+  private projectDisabledHookEntries: ReadonlySet<string> = new Set();
+
+  constructor(private readonly onHooksChanged?: (sessionId: string) => void) {}
+
+  /** Share the trusted settings scopes' disable lists with execution paths. */
+  setDisabledHookEntries(
+    disabled: ReadonlySet<string>,
+    projectDisabled = disabled,
+  ): void {
+    this.disabledHookEntries = disabled;
+    this.projectDisabledHookEntries = projectDisabled;
+  }
 
   /**
    * Get or create session storage
@@ -121,6 +146,7 @@ export class SessionHooksManager {
     const eventHooks = storage.hooks.get(event) || [];
     eventHooks.push(entry);
     storage.hooks.set(event, eventHooks);
+    this.onHooksChanged?.(sessionId);
 
     debugLogger.debug(
       `Added function hook ${hookId} for session ${sessionId} on event ${event}`,
@@ -142,7 +168,13 @@ export class SessionHooksManager {
     event: HookEventName,
     matcher: string,
     hook: CommandHookConfig | HttpHookConfig,
-    options?: { sequential?: boolean; skillRoot?: string },
+    options?: {
+      sequential?: boolean;
+      skillRoot?: string;
+      trustGated?: boolean;
+      once?: boolean;
+      beforeHookId?: string;
+    },
   ): string {
     const hookId = generateHookId();
 
@@ -153,12 +185,21 @@ export class SessionHooksManager {
       config: hook,
       sequential: options?.sequential,
       skillRoot: options?.skillRoot,
+      ...(options?.trustGated ? { trustGated: true } : {}),
+      ...(options?.once ? { once: true } : {}),
     };
 
     const storage = this.getSessionStorage(sessionId);
     const eventHooks = storage.hooks.get(event) || [];
-    eventHooks.push(entry);
+    const before = options?.beforeHookId;
+    const index =
+      before === undefined
+        ? -1
+        : eventHooks.findIndex((hook) => hook.hookId === before);
+    if (index === -1) eventHooks.push(entry);
+    else eventHooks.splice(index, 0, entry);
     storage.hooks.set(event, eventHooks);
+    this.onHooksChanged?.(sessionId);
 
     debugLogger.debug(
       `Added session hook ${hookId} for session ${sessionId} on event ${event}`,
@@ -195,6 +236,7 @@ export class SessionHooksManager {
     }
 
     eventHooks.splice(index, 1);
+    this.onHooksChanged?.(sessionId);
     debugLogger.debug(
       `Removed hook ${hookId} from session ${sessionId} on event ${event}`,
     );
@@ -218,6 +260,7 @@ export class SessionHooksManager {
       const index = eventHooks.findIndex((entry) => entry.hookId === hookId);
       if (index !== -1) {
         eventHooks.splice(index, 1);
+        this.onHooksChanged?.(sessionId);
         debugLogger.debug(
           `Removed hook ${hookId} from session ${sessionId} on event ${event}`,
         );
@@ -229,10 +272,12 @@ export class SessionHooksManager {
   }
 
   /**
-   * Get all hooks for a session and event
+   * Get all executable (enabled) hooks for a session and event.
+   * Listings read {@link getAllSessionHooks} instead so disabled session
+   * hooks remain visible.
    * @param sessionId Session ID
    * @param event Hook event name
-   * @returns Array of session hook entries
+   * @returns Array of enabled session hook entries
    */
   getHooksForEvent(
     sessionId: string,
@@ -243,22 +288,60 @@ export class SessionHooksManager {
       return [];
     }
 
-    return storage.hooks.get(event) || [];
+    return (storage.hooks.get(event) || []).filter(
+      (entry) => !this.isSessionHookDisabledBySettings(entry),
+    );
+  }
+
+  /** Whether settings switched this runtime hook off (including enabled:false). */
+  isSessionHookDisabledBySettings(entry: SessionHookEntry): boolean {
+    if ('enabled' in entry.config && entry.config.enabled === false) {
+      return true;
+    }
+    if (
+      isHookDisabledByList(
+        entry.config,
+        entry.eventName,
+        entry.matcher,
+        this.disabledHookEntries,
+      )
+    ) {
+      return true;
+    }
+    // Only repo-controlled/session trusted entries are affected by a project
+    // scope disable. It cannot cross scope and silence ordinary user ones.
+    return (
+      entry.trustGated === true &&
+      isHookDisabledByList(
+        entry.config,
+        entry.eventName,
+        entry.matcher,
+        this.projectDisabledHookEntries,
+      )
+    );
   }
 
   /**
    * Returns true when any session (or just `sessionId`, when provided) has at
-   * least one hook registered for `event`. Used as the fast-path skip check by
-   * the turn engine so it knows to actually fire the event for session-scoped
-   * hooks like `/goal`.
+   * least one enabled hook registered for `event`. Used as the fast-path skip
+   * check by the turn engine so it knows to actually fire the event for
+   * session-scoped hooks, such as a skill's.
    */
   hasHooksForEvent(event: HookEventName, sessionId?: string): boolean {
     if (sessionId !== undefined) {
       const storage = this.sessions.get(sessionId);
-      return (storage?.hooks.get(event)?.length ?? 0) > 0;
+      return (storage?.hooks.get(event) || []).some(
+        (entry) => !this.isSessionHookDisabledBySettings(entry),
+      );
     }
     for (const storage of this.sessions.values()) {
-      if ((storage.hooks.get(event)?.length ?? 0) > 0) return true;
+      if (
+        (storage.hooks.get(event) || []).some(
+          (entry) => !this.isSessionHookDisabledBySettings(entry),
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -277,70 +360,12 @@ export class SessionHooksManager {
   ): SessionHookEntry[] {
     const hooks = this.getHooksForEvent(sessionId, event);
 
-    return hooks.filter((entry) => {
-      if (isToolMatcherEvent(event)) {
-        return this.matchesToolPattern(entry.matcher, target);
-      }
-      return this.matchesPattern(entry.matcher, target);
-    });
-  }
-
-  private matchesToolPattern(pattern: string, toolName: string): boolean {
-    if (
-      pattern.includes('|') &&
-      !pattern.startsWith('^') &&
-      !pattern.startsWith('(')
-    ) {
-      const alternatives = pattern.split('|').map((s) => s.trim());
-      return alternatives.some((alt) => this.matchesToolPattern(alt, toolName));
-    }
-
-    const targets = getToolMatcherTargets(toolName);
-    if (targets.includes(pattern)) {
-      return true;
-    }
-
-    return this.matchesPattern(pattern, toolName);
-  }
-
-  /**
-   * Check if a target matches a pattern
-   * Supports: exact match, '*' wildcard, '|' for alternatives, regex syntax
-   *
-   * Matching priority:
-   * 1. '*' - matches everything
-   * 2. Pipe-separated alternatives (e.g., 'Write|Edit|Read')
-   * 3. Regex syntax (e.g., '^Bash.*', 'Write|Edit')
-   * 4. Exact match (fallback)
-   */
-  private matchesPattern(pattern: string, target: string): boolean {
-    if (pattern === '*') {
-      return true;
-    }
-
-    // Handle pipe-separated alternatives
-    if (
-      pattern.includes('|') &&
-      !pattern.startsWith('^') &&
-      !pattern.startsWith('(')
-    ) {
-      const alternatives = pattern.split('|').map((s) => s.trim());
-      return alternatives.some((alt) => this.matchesPattern(alt, target));
-    }
-
-    // Try regex match
-    try {
-      const regex = new RegExp(`^${pattern}$`);
-      return regex.test(target);
-    } catch {
-      // Invalid regex, fall back to exact match
-      debugLogger.debug(
-        `Invalid regex pattern "${pattern}", falling back to exact match`,
-      );
-    }
-
-    // Exact match (fallback)
-    return pattern === target;
+    const aliases = isToolMatcherEvent(event)
+      ? getToolMatcherTargets(target)
+      : undefined;
+    return hooks.filter((entry) =>
+      matchesHookPattern(entry.matcher, target, { aliases }),
+    );
   }
 
   /**
@@ -369,6 +394,7 @@ export class SessionHooksManager {
    */
   clearSessionHooks(sessionId: string): void {
     this.sessions.delete(sessionId);
+    this.onHooksChanged?.(sessionId);
     debugLogger.debug(`Cleared all hooks for session ${sessionId}`);
   }
 
@@ -412,4 +438,68 @@ export class SessionHooksManager {
     }
     return allHooks;
   }
+}
+
+/**
+ * Returns true when `manager` has at least one session hook for `sessionId`
+ * that is not switched off by per-hook `enabled: false` or `hooks.disabled`.
+ * Accepts partial test doubles that implement only `getAllSessionHooks`.
+ */
+export function hasExecutableSessionHooks(
+  manager:
+    | (Pick<SessionHooksManager, 'getAllSessionHooks'> &
+        Partial<Pick<SessionHooksManager, 'isSessionHookDisabledBySettings'>>)
+    | undefined,
+  sessionId: string,
+): boolean {
+  if (!manager) {
+    return false;
+  }
+  return manager.getAllSessionHooks(sessionId).some((entry) => {
+    if (
+      entry?.config &&
+      'enabled' in entry.config &&
+      entry.config.enabled === false
+    ) {
+      return false;
+    }
+    return !manager.isSessionHookDisabledBySettings?.(entry);
+  });
+}
+
+/**
+ * Returns true when `config` currently has any enabled host hook (either in
+ * the registry or registered for the active session).
+ */
+export function hasEnabledHostHooks(config: {
+  getDisableAllHooks?: () => boolean;
+  getSessionId: () => string;
+  getHookSystem?: () =>
+    | {
+        getRegistry(): { getAllHooks(): Array<{ enabled: boolean }> };
+        getSessionHooksManager(): Pick<
+          SessionHooksManager,
+          'getAllSessionHooks'
+        > &
+          Partial<Pick<SessionHooksManager, 'isSessionHookDisabledBySettings'>>;
+      }
+    | undefined;
+}): boolean {
+  if (config.getDisableAllHooks?.()) {
+    return false;
+  }
+  const hookSystem = config.getHookSystem?.();
+  if (!hookSystem) {
+    return false;
+  }
+  return (
+    hookSystem
+      .getRegistry()
+      .getAllHooks()
+      .some((entry) => entry.enabled) ||
+    hasExecutableSessionHooks(
+      hookSystem.getSessionHooksManager(),
+      config.getSessionId(),
+    )
+  );
 }

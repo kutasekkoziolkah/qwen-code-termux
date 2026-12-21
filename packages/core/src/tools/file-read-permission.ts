@@ -6,6 +6,7 @@
 
 import path from 'node:path';
 import type { Config } from '../config/config.js';
+import { getTurnSkillSourcePath } from '../skills/turn-skill-snapshot.js';
 import { Storage } from '../config/storage.js';
 import { isAnyAutoMemPath } from '../memory/paths.js';
 import type { PermissionDecision } from '../permissions/types.js';
@@ -20,7 +21,10 @@ export function getFileReadDefaultPermission(
   // with no prompt. Keep the leading path.resolve: it collapses `..` before any
   // link is followed, matching how the read tools resolve before opening, so
   // the decision and the open agree on which bytes are meant.
-  const filePath = realpathNearestExisting(path.resolve(requestedPath));
+  const request = path.resolve(requestedPath);
+  const filePath = realpathNearestExisting(
+    getTurnSkillSourcePath(request) ?? request,
+  );
   const workspaceContext = config.getWorkspaceContext();
 
   // SYNC: Keep these base roots and the auto-memory check below aligned with
@@ -45,6 +49,13 @@ export function getFileReadDefaultPermission(
     // back must not stall on a confirmation prompt. The dir holds only
     // session plan files, never credentials or settings.
     config.getPlansDir(),
+    // User-scope saved workflows are also named in resume instructions.
+    Storage.getUserWorkflowsDir(),
+    // Workflow run artifacts: the resume journal the model is told to read before
+    // diagnosing a result, the terminal snapshots, and the persisted copy of
+    // a script the model wrote itself. Nothing else is written there, and
+    // run-artifact paths are named in workflow results and notifications.
+    config.storage.getWorkflowRunsDir(),
   ].map(realpathNearestExisting);
 
   if (
@@ -61,7 +72,11 @@ export function getFileReadDefaultPermission(
     // `.qwen -> /outside` relocate the allowed root — see
     // getAutoMemoryTrustedAnchor. Candidate-only is fail-closed and still
     // refuses a link planted inside the root.
-    isAnyAutoMemPath(filePath, config.getTargetDir())
+    isAnyAutoMemPath(
+      filePath,
+      config.getTargetDir(),
+      config.getProjectMemoryOwner?.(),
+    )
   ) {
     return 'allow';
   }

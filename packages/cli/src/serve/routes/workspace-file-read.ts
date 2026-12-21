@@ -6,7 +6,7 @@
 
 import * as path from 'node:path';
 import type { Application, Request, Response } from 'express';
-import { writeStderrLine } from '../../utils/stdioHelpers.js';
+import { writeStderrLine } from '@qwen-code/serve/support/utils/stdioHelpers.js';
 import {
   FsError,
   MAX_READ_BYTES,
@@ -508,7 +508,7 @@ async function handleGetGlob(
       includeIgnored,
       maxResults: cap + 1,
     });
-    const truncated = probe.length > cap;
+    const truncated = probe.truncated === true || probe.length > cap;
     const trimmed = truncated ? probe.slice(0, cap) : probe;
     // Use the shared `workspaceRelative` helper so a root match
     // (e.g. `pattern=.` resolving to the workspace itself) renders

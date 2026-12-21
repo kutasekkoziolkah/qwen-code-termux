@@ -6,7 +6,7 @@
 
 import { execSync } from 'node:child_process';
 import process from 'node:process';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 const debugLogger = createDebugLogger('THEME_DETECT');
 
@@ -17,7 +17,7 @@ export type DetectedTheme = 'dark' | 'light';
 // ---------------------------------------------------------------------------
 
 /** Timeout (ms) for the OSC 11 query. */
-const OSC11_TIMEOUT_MS = 200;
+export const OSC11_TIMEOUT_MS = 200;
 
 interface Rgb {
   r: number;

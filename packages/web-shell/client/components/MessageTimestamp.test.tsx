@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MessageTimestamp, formatTimestamp } from './MessageTimestamp';
+import {
+  MessageBookmarkButton,
+  TurnBookmarksProvider,
+  useMessageBookmarkAction,
+} from './MessageBookmarkButton';
+import type { Message } from '../adapters/types';
+import { I18nProvider } from '../i18n';
+import { TranscriptRenderModeProvider } from '../transcriptRenderMode';
 import styles from './MessageTimestamp.module.css';
 
 (
@@ -22,9 +30,29 @@ function render(node: ReactNode): HTMLElement {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
-  act(() => root.render(node));
+  act(() => root.render(<I18nProvider language="en">{node}</I18nProvider>));
   mounted.push({ root, container });
   return container;
+}
+
+function openMenu(container: HTMLElement) {
+  const trigger = container.querySelector<HTMLButtonElement>(
+    'button[aria-label="More message actions"]',
+  );
+  expect(trigger).not.toBeNull();
+  act(() => {
+    trigger!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+    );
+  });
+}
+
+function menuItem(label: string): HTMLElement {
+  const item = [
+    ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+  ].find((element) => element.textContent === label);
+  expect(item).toBeDefined();
+  return item!;
 }
 
 describe('formatTimestamp', () => {
@@ -50,6 +78,24 @@ describe('formatTimestamp', () => {
 });
 
 describe('MessageTimestamp', () => {
+  it('omits the action row and menu in document mode', () => {
+    const container = render(
+      <TranscriptRenderModeProvider value="document">
+        <MessageTimestamp
+          timestamp={1}
+          chatMode
+          copyText="hello"
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+        >
+          <div>body</div>
+        </MessageTimestamp>
+      </TranscriptRenderModeProvider>,
+    );
+    expect(container.textContent).toBe('body');
+    expect(container.querySelector('button')).toBeNull();
+  });
+
   it('reveals the wall-clock time as a hover tooltip when a timestamp is set', () => {
     const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
     const container = render(
@@ -97,5 +143,221 @@ describe('MessageTimestamp', () => {
     expect(toolRow.firstElementChild?.classList).toContain(
       styles.toolGroupSpacing,
     );
+  });
+
+  it('keeps only copy and overflow in the row and edits through the menu', () => {
+    const onEdit = vi.fn();
+    const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
+    const container = render(
+      <MessageTimestamp
+        timestamp={ts}
+        chatMode
+        copyText="hello"
+        copyTitle="Copy"
+        onEdit={onEdit}
+        editTitle="Edit message"
+      >
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+
+    const actions = container.querySelectorAll(`.${styles.chatActions} button`);
+    expect(
+      [...actions].map((button) => button.getAttribute('aria-label')),
+    ).toEqual(['Copy', 'More message actions']);
+    openMenu(container);
+    act(() => menuItem('Edit message').click());
+    expect(onEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves tool calls and edit into the overflow menu', () => {
+    const onOpenTurnCalls = vi.fn();
+    const container = render(
+      <MessageTimestamp
+        timestamp={1}
+        chatMode
+        copyText="hello"
+        copyTitle="Copy"
+        onOpenTurnCalls={onOpenTurnCalls}
+        onEdit={vi.fn()}
+        editTitle="Edit message"
+      >
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+    expect(
+      [...container.querySelectorAll(`.${styles.chatActions} button`)].map(
+        (button) => button.getAttribute('aria-label'),
+      ),
+    ).toEqual(['Copy', 'More message actions']);
+    openMenu(container);
+    const toolCalls = menuItem('View tool calls');
+    expect(toolCalls.querySelector('.lucide-wrench')).not.toBeNull();
+    act(() => toolCalls.click());
+    expect(onOpenTurnCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { timestamp: undefined },
+    { timestamp: 1, hideTimestamp: true },
+    { timestamp: 1, chatMode: true },
+    { timestamp: 1 },
+  ])('deletes through the menu with timestamp options %j', (options) => {
+    const onDelete = vi.fn();
+    const container = render(
+      <MessageTimestamp {...options} onDelete={onDelete}>
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+    expect(container.querySelector('[role="menuitem"]')).toBeNull();
+    openMenu(container);
+    const trigger = container.querySelector('[aria-haspopup="menu"]')!;
+    expect(
+      document.querySelector('[role="menu"]')?.getAttribute('aria-labelledby'),
+    ).toBe(trigger.id);
+    act(() => menuItem('Delete messages').click());
+    expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it('keeps a disabled deletion entry visible without dispatching it', () => {
+    const onDelete = vi.fn();
+    const container = render(
+      <MessageTimestamp onDelete={onDelete} deleteDisabled>
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+    openMenu(container);
+    const item = menuItem('Delete messages');
+    expect(item.getAttribute('aria-disabled')).toBe('true');
+    act(() => item.click());
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('omits the edit action when no handler is given', () => {
+    const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
+    const container = render(
+      <MessageTimestamp timestamp={ts} chatMode copyText="hello">
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+
+    expect(
+      container.querySelector('button[aria-label="More message actions"]'),
+    ).toBeNull();
+  });
+
+  it('renders a trailing bookmark toggle with active bookmarked state and omits it in document mode', () => {
+    const onToggleBookmark = vi.fn();
+    const ts = new Date(2026, 5, 13, 9, 8, 7).getTime();
+    const unbookmarked = render(
+      <MessageTimestamp
+        timestamp={ts}
+        chatMode
+        copyText="hello"
+        copyTitle="Copy"
+        trailingAction={
+          <MessageBookmarkButton
+            bookmarked={false}
+            onToggleBookmark={onToggleBookmark}
+          />
+        }
+      >
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+    const toggleBtn = unbookmarked.querySelector<HTMLButtonElement>(
+      '[data-message-bookmark-toggle]',
+    )!;
+    expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(toggleBtn.getAttribute('aria-label')).toBe('Bookmark');
+    expect(toggleBtn.getAttribute('data-bookmarked')).toBeNull();
+    act(() => toggleBtn.click());
+    expect(onToggleBookmark).toHaveBeenCalledTimes(1);
+
+    const bookmarked = render(
+      <MessageTimestamp
+        chatMode
+        copyText="hello"
+        copyTitle="Copy"
+        trailingAction={
+          <MessageBookmarkButton
+            bookmarked
+            onToggleBookmark={onToggleBookmark}
+          />
+        }
+      >
+        <div>body</div>
+      </MessageTimestamp>,
+    );
+    const actionsRow = bookmarked.querySelector('[data-message-chat-actions]');
+    expect(actionsRow).not.toBeNull();
+    const activeBtn = bookmarked.querySelector<HTMLButtonElement>(
+      '[data-message-bookmark-toggle]',
+    )!;
+    expect(activeBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(activeBtn.getAttribute('aria-label')).toBe('Bookmark');
+    expect(activeBtn.getAttribute('data-bookmarked')).toBe('true');
+
+    const docMode = render(
+      <TranscriptRenderModeProvider value="document">
+        <MessageTimestamp
+          timestamp={ts}
+          chatMode
+          trailingAction={
+            <MessageBookmarkButton
+              bookmarked
+              onToggleBookmark={onToggleBookmark}
+            />
+          }
+        >
+          <div>body</div>
+        </MessageTimestamp>
+      </TranscriptRenderModeProvider>,
+    );
+    expect(docMode.querySelector('[data-message-bookmark-toggle]')).toBeNull();
+  });
+
+  it('resolves and toggles user turn bookmarks through TurnBookmarksProvider', () => {
+    const onToggle = vi.fn();
+    const userMessage: Message = {
+      id: 'm-1',
+      role: 'user',
+      content: 'hello',
+      timestamp: 1,
+    };
+    function Probe({ enabled }: { enabled: boolean }) {
+      return <>{useMessageBookmarkAction(userMessage, enabled)}</>;
+    }
+    const active = render(
+      <TurnBookmarksProvider
+        value={{
+          bookmarkedTurnIds: new Set(['turn-1']),
+          resolveTurnId: () => 'turn-1',
+          onToggle,
+        }}
+      >
+        <Probe enabled />
+      </TurnBookmarksProvider>,
+    );
+    const button = active.querySelector<HTMLButtonElement>(
+      '[data-message-bookmark-toggle]',
+    )!;
+    expect(button.getAttribute('data-bookmarked')).toBe('true');
+    act(() => button.click());
+    expect(onToggle).toHaveBeenCalledWith('turn-1', userMessage, button);
+
+    const disabled = render(
+      <TurnBookmarksProvider
+        value={{
+          bookmarkedTurnIds: new Set(['turn-1']),
+          resolveTurnId: () => 'turn-1',
+          onToggle,
+        }}
+      >
+        <Probe enabled={false} />
+      </TurnBookmarksProvider>,
+    );
+    expect(disabled.querySelector('[data-message-bookmark-toggle]')).toBeNull();
   });
 });

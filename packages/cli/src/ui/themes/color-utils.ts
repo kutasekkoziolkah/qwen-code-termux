@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 // Mapping from common CSS color names (lowercase) to hex codes (lowercase)
 // Excludes names directly supported by Ink
@@ -261,7 +261,7 @@ const INK_NAME_TO_HEX: Readonly<Record<string, string>> = {
  * Resolves any accepted color string to a 6-digit hex (#rrggbb), or undefined
  * if it cannot be parsed into RGB.
  */
-function toHex(color: string): string | undefined {
+export function toHex(color: string): string | undefined {
   const resolved = (resolveColor(color) ?? color).toLowerCase();
   if (resolved.startsWith('#')) {
     if (/^#[0-9a-f]{3}$/.test(resolved)) {
