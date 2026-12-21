@@ -169,6 +169,21 @@ describe('Termux postinstall', () => {
     expect(isTermux('linux', { PREFIX: '/usr/local' })).toBe(false);
   });
 
+  it('stays a no-op outside Termux', () => {
+    const fixture = createFixture();
+    const wrapper = legacyWrapperContents(fixture.legacyTargetPath)[0];
+    writeFileSync(fixture.wrapperPath, wrapper, { mode: 0o755 });
+
+    // No filesystem inspection happens when the host is not Termux: the npm
+    // postinstall entry point returns before touching the legacy wrapper.
+    expect(isTermux('linux', {})).toBe(false);
+    expect(isTermux('android', {})).toBe(true);
+    expect(isTermux('linux', { TERMUX_VERSION: '0.118' })).toBe(true);
+    expect(isTermux('linux', { PREFIX: '/data/data/com.termux/files/usr' })).toBe(
+      true,
+    );
+  });
+
   function createFixture() {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'qwen-postinstall-'));
     tempDirs.push(rootDir);
